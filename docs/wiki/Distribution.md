@@ -1,0 +1,93 @@
+# Signed distribution
+
+[Home](Home.md) · [Architecture](Architecture.md) · [Troubleshooting](Troubleshooting.md)
+
+Development preview. The [changelog](../../CHANGELOG.md) tracks work in progress.
+Check the intended repository's Releases page for an actual published version.
+A workflow file or green test run alone gives no assurance of publication or live readiness.
+
+## Verify a release
+
+Use Bash, GitHub CLI, Cosign 3 and GNU coreutils on Linux. These commands contact
+GitHub, Sigstore and GHCR. Use a clean directory and a trusted repository name,
+including its original capitalization. Substitute the desired stable version and
+the full commit SHA from an independent review. The values below are examples.
+For a fork, use its own trusted repository and lower-case GHCR path.
+
+```bash
+(
+set -eu
+repo=the-peretz/Cloud-Jit-Access
+version=v1.2.3
+sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+cd "$(mktemp -d)"
+pwd
+gh release download "$version" --repo "$repo" \
+  -p "project-$version.zip" -p "notes-$version.md" -p sbom.spdx.json \
+  -p SHA256SUMS -p SHA256SUMS.sigstore.json
+identity=(--certificate-identity "https://github.com/$repo/.github/workflows/distribution.yml@refs/heads/main"
+          --certificate-oidc-issuer https://token.actions.githubusercontent.com)
+cosign verify-blob "${identity[@]}" --bundle SHA256SUMS.sigstore.json SHA256SUMS
+printf '%s\n' "notes-$version.md" sbom.spdx.json "project-$version.zip" > expected
+cut -c67- SHA256SUMS > listed
+diff -u expected listed
+sha256sum --check --strict SHA256SUMS
+grep -Fx "Commit \`$sha\`" "notes-$version.md"
+image=$(awk '$1 == "Image" {print $2}' "notes-$version.md" | tr -d '`')
+prefix="ghcr.io/${repo,,}@sha256:"
+[[ "$image" == "$prefix"* && "${image#"$prefix"}" =~ ^[a-f0-9]{64}$ ]] || exit 1
+cosign verify "${identity[@]}" "$image"
+)
+```
+
+The printed directory contains the verified source archive, release notes and
+SPDX image inventory if all steps succeed. GitHub's automatic source downloads
+are outside the signed list. Stop on any failure. Check package visibility and
+read permissions, version, signer and commit. Never bypass verification.
+Report suspected substitution [privately](../../SECURITY.md).
+
+Review changes and migration requirements with the [upgrade runbook](../runbooks/upgrades.md).
+Keep the previous deployment digest and state backups. Follow [installation](../setup.md)
+from a reviewed checkout for the AWS build and ECR promotion. A new build needs
+its own review and digest. A GHCR signature covers only the signed image.
+
+## Maintainers and forks
+
+The [distribution workflow](../../.github/workflows/distribution.yml) and
+[release script](../../scripts/distribution.py) publish independently of
+[AWS image publication](../../.github/workflows/image.yml) and [deployment](../release.md).
+Runtime operators can skip the entire [infrastructure/github root](../../infrastructure/github).
+
+```mermaid
+flowchart TD
+    A[Manual dispatch on protected main] --> B[Check reviewed SHA and Offline checks]
+    B --> C[Build amd64 image and scan with Trivy]
+    C --> D[Save image and SPDX inventory]
+    D --> E{Distribution environment approval}
+    E -->|Approved| F[Push version to GHCR and check digest]
+    F --> G[Sign and verify image with Cosign]
+    G --> H[Sign and verify checksums for source, notes and SPDX]
+    H --> I[Stage draft release]
+    I --> J[Recheck registry and draft assets]
+    J --> K[Publish release]
+```
+
+1. On a fork, leave publishing disabled. Review Actions permissions and package
+   visibility. Run `make github-check` for mock plans. Follow the
+   [adoption guide](../../infrastructure/github/README.md) with separate state,
+   including importing existing controls. Confirm protected main requires
+   independent review and the current `verify` check. Restrict the `distribution`
+   environment to main with independent reviewers and bypass disabled.
+2. Review the [Offline checks](../../.github/workflows/checks.yml) push run for
+   the exact main SHA. Confirm the publishing job can write contents and packages
+   and request an OIDC token. Only then explicitly enable `DISTRIBUTION_ENABLED=true`
+   through the default-off Terraform input `distribution_enabled`.
+3. Review migration notes with `python -m scripts.upgrade notes` on full history.
+   Dispatch **Public distribution** on main with `reviewed_sha` and a higher
+   unused stable `version` such as `v1.2.3`. Review commit subjects for disclosure.
+   The previous highest stable tag must be an ancestor with new commits since it.
+   Inspect the build before approval. HIGH or CRITICAL findings block publication.
+4. Verify the release as a consumer. If publication stalls, suspend the variable
+   and inspect active runs, GHCR tags, signatures, drafts and release assets.
+   A pushed image can survive a later failure. Preserve evidence, reconcile
+   partial output and choose a fresh version after review. Never overwrite tags.

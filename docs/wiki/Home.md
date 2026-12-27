@@ -22,3 +22,7 @@ Cloud JIT Access manages time-limited access from the first request through remo
 Start with one non-production target, a read-only role and separate requester and approver identities. Record existing permissions before the test. After expiry, compare the provider's assignments with that baseline. An audit entry alone cannot establish that access ended.
 
 [Terraform installation](../setup.md) · [Release checklist](../release.md) · [Security reporting](../../SECURITY.md)
+
+## Installation and releases
+
+[Diagnose installation problems](Troubleshooting.md) or [verify signed distribution files and images](Distribution.md).

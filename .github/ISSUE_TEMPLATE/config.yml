@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Private security reporting
+    url: https://github.com/the-peretz/Cloud-Jit-Access/blob/main/SECURITY.md
+    about: Read the private disclosure instructions before sharing any details.
+  - name: Installation help
+    url: https://github.com/the-peretz/Cloud-Jit-Access/blob/main/docs/wiki/Troubleshooting.md
+    about: Check prerequisites, access settings and release signatures.

@@ -50,3 +50,31 @@ Terraform creates a private state backend in a separate bootstrap step. The main
 GitHub workers use dedicated credentials and share the deployment image and Terraform state. Restrict both to trusted maintainers. Google and Oracle have separate executors so an operator can stop intake while keeping revocation available.
 
 For a guide to what each Terraform root owns, see [Providers](Providers.md).
+
+## Deployment boundaries
+
+```mermaid
+flowchart LR
+    Browser --> CDN
+    Browser --> Gateway
+    Slack --> Gateway
+    subgraph AWS hosting account
+        CDN[CloudFront] --> Assets[Console assets]
+        Gateway[API Gateway] --> App[Lambda handlers]
+        App --> DB[(DynamoDB)]
+        App --> Secrets[SSM SecureString]
+        App --> Queue[Work queues]
+        Queue --> Workers[Provider workers]
+        Workers --> DB
+        ECR[ECR image digest] --> App
+        ECR --> Workers
+    end
+    App --> IdP[External identity provider]
+    Workers --> Target[Managed accounts and directories]
+```
+
+Arrows show dependencies. Operators use [bootstrap](../../infrastructure/bootstrap) and
+[platform](../../infrastructure/terraform) state separately. The optional
+[GitHub controls](../../infrastructure/github) govern publication outside this account.
+See [signed distribution](Distribution.md) for the build and signing diagram and
+[troubleshooting](Troubleshooting.md) for deployment checks.

@@ -92,6 +92,8 @@ Playwright opens an offline browser with synthetic administrator data at a loopb
 
 ## Operate and contribute
 
+- [Troubleshooting](docs/wiki/Troubleshooting.md) covers installation and recovery.
+- [Signed distribution](docs/wiki/Distribution.md) explains how to verify release artifacts when available. Publication is opt-in and separate from AWS deployment.
 - [Platform setup](docs/setup.md#guided-first-install) covers profiles, live connection checks and catalog ownership.
 - [Upgrade runbook](docs/runbooks/upgrades.md) covers release notes, preflight, smoke checks and isolated recovery.
 - [Release guide](docs/release.md) covers protected manual releases, independent GitHub workers, rollback and emergency promotion.

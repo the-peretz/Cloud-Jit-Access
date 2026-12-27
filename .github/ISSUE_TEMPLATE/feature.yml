@@ -1,0 +1,33 @@
+name: Feature proposal
+description: Describe a use case and its access boundaries.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For suspected vulnerabilities follow [SECURITY.md](https://github.com/the-peretz/Cloud-Jit-Access/blob/main/SECURITY.md) privately.
+        See [Troubleshooting](https://github.com/the-peretz/Cloud-Jit-Access/blob/main/docs/wiki/Troubleshooting.md) before posting.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Who needs this and where does the current workflow fall short?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What change do you suggest and how could we test it?
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: How would this affect permissions, expiry, recovery and existing installations?
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Public disclosure check
+      options:
+        - label: I used synthetic examples and excluded credentials, state, plans, logs and production data.
+          required: true

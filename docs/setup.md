@@ -170,3 +170,11 @@ See [release recovery](release.md#recover-one-alias) for protected rollback and 
 Disable new intake first. Keep workers, provider credentials, expiry schedules and queues available. For GitHub retain the worker flag, and for GCP and OCI retain the provisioning toggles. Inspect failed operations, dead-letter queues and audit events. Reconcile with provider state before retrying uncertain grants. Roll back to a previously reviewed image digest and compatible configuration if necessary. Check expiry again.
 
 Before teardown, drain requests and outstanding grants, verify removals with each provider and preserve required audit records. Review a destroy plan separately. Protected resources including the GCP role may block removal by design. Retire federation and integrations before removing those protections. Revoke credentials, uninstall the Slack app and retire DNS, artifacts and state according to retention requirements.
+
+## Release inputs
+
+Before installing from a release, [verify signed artifacts](wiki/Distribution.md).
+The optional [GitHub administration root](../infrastructure/github) is for repository maintainers.
+Skip it for runtime installation, including installations that use GitHub JIT.
+The platform still requires its own ECR image digest. For lock, provider or identity
+failures see [Troubleshooting](wiki/Troubleshooting.md).

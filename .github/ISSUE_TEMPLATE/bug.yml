@@ -1,0 +1,39 @@
+name: Bug report
+description: Report unexpected behavior using a synthetic reproduction.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For suspected vulnerabilities follow [SECURITY.md](https://github.com/the-peretz/Cloud-Jit-Access/blob/main/SECURITY.md) privately.
+        See [Troubleshooting](https://github.com/the-peretz/Cloud-Jit-Access/blob/main/docs/wiki/Troubleshooting.md) before posting.
+  - type: input
+    id: version
+    attributes:
+      label: Which version or commit, operating system and tool versions did you use?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can someone reproduce this from a clean checkout with synthetic data?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened? Summarize errors in your own words.
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Public disclosure check
+      options:
+        - label: I used synthetic examples and excluded credentials, state, plans, logs and production data.
+          required: true
