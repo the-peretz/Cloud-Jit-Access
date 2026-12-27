@@ -53,6 +53,8 @@ jobs:
           terraform validate
           terraform test
         working-directory: infrastructure/terraform
+      - name: Validate GitHub controls with a mock provider
+        run: make github-check
       - name: Validate optional vendor roots
         run: |
           for root in infrastructure/vendors/*; do

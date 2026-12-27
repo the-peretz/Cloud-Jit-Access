@@ -1,0 +1,29 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+  - package-ecosystem: terraform
+    directories:
+      - /infrastructure/bootstrap
+      - /infrastructure/github
+      - /infrastructure/terraform
+      - /infrastructure/vendors/alicloud
+      - /infrastructure/vendors/gcp
+      - /infrastructure/vendors/oci
+      - /infrastructure/vendors/tencent
+    schedule:
+      interval: weekly

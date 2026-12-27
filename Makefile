@@ -1,13 +1,13 @@
 .NOTPARALLEL:
-.PHONY: help build check tf-lint upgrade-check
+.PHONY: help build check tf-lint github-check upgrade-check
 
 PYTHON ?= python3
-TF_ROOTS := infrastructure/bootstrap infrastructure/terraform $(wildcard infrastructure/vendors/*/)
+TF_ROOTS := infrastructure/bootstrap infrastructure/github infrastructure/terraform $(wildcard infrastructure/vendors/*/)
 # Portable wall-clock limit, including on macOS without GNU timeout.
 bounded = $(PYTHON) scripts/timeout.py
 
 help:
-	@echo 'Local targets: build, check, tf-lint, upgrade-check'
+	@echo 'Local targets: build, check, tf-lint, github-check, upgrade-check'
 
 build:
 	$(bounded) 900 docker build --platform linux/amd64 --provenance=false --build-arg GIT_SHA="$(shell git rev-parse HEAD)" -t cloud-access-bot:local .
@@ -16,13 +16,20 @@ check: export AWS_EC2_METADATA_DISABLED = true
 check: export AWS_ACCESS_KEY_ID = dummy
 check: export AWS_SECRET_ACCESS_KEY = dummy
 check: export CHECKPOINT_DISABLE = 1
-check: tf-lint
+check: tf-lint github-check
 	$(bounded) 60 actionlint
 	$(bounded) 2400 $(PYTHON) -m pytest -q
 	$(bounded) 600 npm --prefix web run test:run -- --maxWorkers=1
 	$(bounded) 300 npm --prefix web run build
 	$(bounded) 60 terraform fmt -check -recursive infrastructure
 	$(bounded) 300 terraform -chdir=infrastructure/terraform test
+
+github-check: export CHECKPOINT_DISABLE = 1
+github-check:
+	$(bounded) 60 terraform -chdir=infrastructure/github fmt -check -recursive
+	$(bounded) 120 terraform -chdir=infrastructure/github init -backend=false -input=false -lockfile=readonly
+	$(bounded) 60 terraform -chdir=infrastructure/github validate
+	$(bounded) 120 terraform -chdir=infrastructure/github test
 
 tf-lint:
 	@set -e; for root in $(TF_ROOTS); do \
