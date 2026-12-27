@@ -114,6 +114,7 @@ def test_smoke(review, tmp_path):
     functions = up.release.ALL_FUNCTIONS
     review["versions"] = dict.fromkeys(functions, "4")
     observed = dict(
+        providers=review["providers"],
         functions={f: dict(version="4", weights={}, digest=DIGEST, ready_sha=SHA) for f in functions},
         integrations=dict.fromkeys([*up.ops.registered_ids(), "github_identity", "github_catalog"], "healthy"),
     )
@@ -151,7 +152,30 @@ def test_live(tmp_path, review, clients, monkeypatch, capsys):
     path.write_text(json.dumps(review))
     client = clients["lambda"]
     client.get_alias.return_value = {"FunctionVersion": "4"}
-    client.get_function.return_value = {"Code": {"ResolvedImageUri": "repo@" + DIGEST}}
+
+    def get_function(FunctionName, Qualifier):
+        assert Qualifier == "4"
+        env = dict(
+            JIT_PROVIDERS="alicloud,aws,tencent",
+            FLAG_PROVIDER_AWS_GOV="true",
+            FLAG_PROVIDER_GCP="true",
+            FLAG_PROVIDER_OCI="true",
+            FLAG_GITHUB_JIT_ACCEPT_REQUESTS="false",
+            PRIVATE="private",
+        )
+        for lane in ("gcp", "oci"):
+            env[lane.upper() + "_LANE_FUNCTION_NAME"] = (
+                f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:{up.release.PROJECT}-{lane}-lane:live"
+            )
+        return {
+            "Code": {"ResolvedImageUri": "repo@" + DIGEST},
+            "Configuration": {"Environment": {"Variables": env}},
+        }
+
+    client.get_function.side_effect = get_function
+    client.get_function_configuration.return_value = {
+        "Environment": {"Variables": {"FLAG_GITHUB_JIT_WORKERS_ENABLED": "true"}}
+    }
     client.invoke.side_effect = lambda **kwargs: {
         "Payload": io.BytesIO(json.dumps(dict(ok=True, git_sha=SHA)).encode())
     }
@@ -172,6 +196,33 @@ def test_live(tmp_path, review, clients, monkeypatch, capsys):
     assert all(json.loads(c.kwargs["Payload"]) == {"action": "readiness"} for c in client.invoke.call_args_list)
     db.scan.assert_not_called()
     assert client.invoke.call_count == len(review["versions"])
+    for omitted in ["tencent", "github", "aws-gov"]:
+        path.write_text(json.dumps(dict(review, providers=[p for p in review["providers"] if p != omitted])))
+        assert up.main(args) != 0
+    path.write_text(json.dumps(review))
+
+    def drift(**kwargs):
+        function = get_function(**kwargs)
+        if kwargs["FunctionName"] == up.release.API:
+            function["Configuration"]["Environment"]["Variables"]["JIT_PROVIDERS"] = "alicloud,aws"
+        return function
+
+    client.get_function.side_effect = drift
+    assert up.main(args) != 0
+    client.get_function.side_effect = get_function
+
+    class Absent(Exception):
+        pass
+
+    client.exceptions.ResourceNotFoundException = Absent
+    client.get_function_configuration.side_effect = Absent()
+    assert up.main(args) != 0
+    path.write_text(json.dumps(dict(review, providers=[p for p in review["providers"] if p != "github"])))
+    assert up.main(args) == 0
+    client.get_function_configuration.side_effect = RuntimeError("private")
+    assert up.main(args) != 0
+    client.get_function_configuration.side_effect = None
+    path.write_text(json.dumps(review))
     db.get_item.return_value = {}
     assert up.main(args) != 0
     client.invoke.side_effect = RuntimeError("private")

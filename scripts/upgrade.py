@@ -105,19 +105,75 @@ def review(record):
     return functions, integrations
 
 
-def observe(args, versions, integrations):
+def enabled(env, flag):
+    require(env[flag] in ("true", "false"))
+    return env[flag] == "true"
+
+
+def deployed_providers(client, settings, args, versions):
+    """Match Terraform's six shared environments and separately gated GitHub authority."""
+    active = None
+    for name in ops.observe.configured_functions():
+        env = settings[name]
+        base = env["JIT_PROVIDERS"]
+        providers = set(base.split(",")) if base else set()
+        require(providers <= {"aws", "tencent", "alicloud"} and base == ",".join(sorted(providers)))
+        for key in ("aws-gov", "gcp", "oci"):
+            if enabled(env, "FLAG_PROVIDER_" + key.upper().replace("-", "_")):
+                providers.add(key)
+        require(active is None or providers == active)
+        active = providers
+    for lane in ("oci", "gcp"):
+        function = f"{release.PROJECT}-{lane}-lane"
+        arn = (
+            f"arn:aws:lambda:{args.region}:{args.account}:function:{function}:live" if function in versions else ""
+        )
+        for role in ("grant-worker", "revoke"):
+            require(settings[f"{release.PROJECT}-{role}"][lane.upper() + "_LANE_FUNCTION_NAME"] == arn)
+        if function in versions:
+            require(enabled(settings[function], "FLAG_PROVIDER_" + lane.upper()) == (lane in active))
+
+    # Terraform creates this unqualified worker only when enabled, even with intake closed.
+    accepting = enabled(settings[release.BOUNDARY], "FLAG_GITHUB_JIT_ACCEPT_REQUESTS")
+    try:
+        authority = client.get_function_configuration(FunctionName=f"{release.PROJECT}-github-authority")
+    except client.exceptions.ResourceNotFoundException:
+        require(not accepting)
+    else:
+        require(enabled(authority["Environment"]["Variables"], "FLAG_GITHUB_JIT_WORKERS_ENABLED"))
+        active.add("github")
+    return sorted(active)
+
+
+def observe(args, versions, integrations, expected_providers):
     ops._require_local_tables(ops.tables().values())
     ops._verify_target(args)
     client = ops._client("lambda")
     require(client.meta.region_name == args.region)
     evidence = {}
+    settings = {}
     for name in sorted(versions):
         alias = client.get_alias(FunctionName=name, Name=release.ALIAS)
         version = release.lambda_version(alias["FunctionVersion"])
         require(
             version == versions[name] and alias.get("RoutingConfig", {}).get("AdditionalVersionWeights", {}) == {}
         )
-        image = client.get_function(FunctionName=name, Qualifier=version)["Code"]["ResolvedImageUri"]
+        function = client.get_function(FunctionName=name, Qualifier=version)
+        variables = function["Configuration"]["Environment"]["Variables"]
+        settings[name] = {
+            key: variables[key]
+            for key in (
+                "JIT_PROVIDERS",
+                "FLAG_PROVIDER_AWS_GOV",
+                "FLAG_PROVIDER_GCP",
+                "FLAG_PROVIDER_OCI",
+                "FLAG_GITHUB_JIT_ACCEPT_REQUESTS",
+                "GCP_LANE_FUNCTION_NAME",
+                "OCI_LANE_FUNCTION_NAME",
+            )
+            if key in variables
+        }
+        image = function["Code"]["ResolvedImageUri"]
         require("@" in image)
         evidence[name] = dict(
             version=version,
@@ -125,6 +181,8 @@ def observe(args, versions, integrations):
             digest=image.rsplit("@", 1)[1],
             ready_sha=release.readiness_sha(client, function=name, qualifier=release.ALIAS, require_ok=True),
         )
+    providers = deployed_providers(client, settings, args, versions)
+    require(providers == sorted(expected_providers))
     health = ops.integration_health(
         ops._client("dynamodb"),
         datetime.now(UTC),
@@ -134,7 +192,7 @@ def observe(args, versions, integrations):
     statuses = {
         key: (health if key.startswith("github_") else health["sync"])[key]["status"] for key in integrations
     }
-    return dict(functions=evidence, integrations=statuses)
+    return dict(functions=evidence, integrations=statuses, providers=providers)
 
 
 def smoke(args, record, functions, integrations):
@@ -143,9 +201,10 @@ def smoke(args, record, functions, integrations):
     for version in versions.values():
         require(release.lambda_version(version) == version)
     if args.live:
-        observed = observe(args, versions, integrations)
+        observed = observe(args, versions, integrations, record["providers"])
     else:
         observed = load(args.fixture)
+        require(sorted(observed["providers"]) == sorted(record["providers"]))
     require(set(observed["functions"]) == functions)
     for name, version in versions.items():
         row = observed["functions"][name]
