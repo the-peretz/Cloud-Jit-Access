@@ -29,6 +29,14 @@ assert "id-token: write" in workflow
 - [ ] Repeat the failing tests, then run `actionlint && python -m pytest -q tests/test_distribution.py tests/test_public_export.py`. Expect all checks to pass without credentials.
 - [ ] Review the staged diff and run `git commit -m "Automate gated distribution with signed images and release assets"`.
 
+### Task 7a follow-up — Lambda image remediation
+
+Local Trivy verification found 40 high-severity Amazon Linux package findings and two vendored Python findings. Keep the release policy unchanged.
+
+- [ ] Reproduce with the saved amd64 image and `trivy image --input image.tar --scanners vuln --ignorefile /dev/null --severity HIGH,CRITICAL --exit-code 1`. Expect a failure before patching.
+- [ ] Patch the Dockerfile while retaining Python 3.11 Lambda compatibility, add regression coverage alongside `tests/terraform/test_ca_trust_floor.py` and document the patch policy.
+- [ ] Rebuild, rerun the scan and verify non-root handler imports. Expect no high or critical findings. Commit the image and test changes together.
+
 ### Task 7b — Repository controls and dependency maintenance
 
 Create `infrastructure/github/{main.tf,variables.tf,README.md,tests/repository.tftest.hcl,.terraform.lock.hcl}`, `.github/dependabot.yml`, `.github/workflows/codeql.yml`, `tests/terraform/test_distribution_controls.py`. Integrate the separate GitHub root into `Makefile` and `.github/workflows/checks.yml` offline validation.
