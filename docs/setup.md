@@ -4,6 +4,16 @@ Start with the [offline quickstart](../README.md). Use a clean checkout and a de
 
 Run the commands from the repository root with Terraform 1.9+, AWS CLI, Docker, Python 3.11, uv and Node.js 22.12+. Install the Python dependencies in .venv as shown in the quickstart. Review code and provider locks before supplying any credentials. Keep deployment permissions out of contributor CI.
 
+## Guided first install
+
+Try the [interactive walkthrough](wiki/First-install.md) with `cd web && npm run demo` after installing npm dependencies and Playwright Chromium. The demo simulates an administrator before any infrastructure exists. In a deployment, **Administration → Platform** requires an authenticated human administrator. You can prepare the initial variables directly from the Terraform examples.
+
+1. Validate offline, [prepare state](#prepare-state) and [build the image](#build-and-deploy). Leave intake closed.
+2. Configure [identity and Slack](#identity-and-slack) before approving rollout. Verify administrator access after the initial apply.
+3. Review [vendor infrastructure](#vendor-infrastructure) and [provider onboarding](#provider-onboarding). Start with the [conservative](../infrastructure/terraform/profiles/conservative.example.json) or [recommended](../infrastructure/terraform/profiles/recommended.example.json) feature values. Recommended enables three safeguards. Both leave catalog ownership for separate review.
+4. Merge the Platform draft into private Terraform variables. Preserve existing list members and map entries explicitly. The download is partial and does not load automatically. Keep secrets outside the draft. Separate provisioning from enablement for GCP and OCI even when both flags appear in the draft. Review [manual release gates](release.md) before subsequent dispatches.
+5. Run the live checks below with approved operator credentials. The checklist cannot verify deployment or connectivity. Reconfirm after edits and record independent evidence outside the browser.
+
 ## Validate offline
 
 Provider installation and npm require network access. Tests use mock AWS providers.
@@ -98,11 +108,22 @@ Only configure credentials for the providers you use. The Terraform sample enabl
 | Alibaba Cloud | Set alicloud-access-key-id, alicloud-access-key-secret and alicloud-directory-id under the same prefix. Verify directory and permission mappings. |
 | Google Cloud | Enable provision_gcp_lane first. Bind federation to the executor role ID. Set organization ID, WIF audience, service account, member domains, gcp_role_ids and gcp_role_limits. Enable flag_provider_gcp after a readiness check. |
 | Oracle Cloud | Enable provision_oci_lane first. Set tenancy SecureStrings under /cloud-access-bot/oci/tenancy/ for the configured DEFAULT and TEST keys. Supply oci_group_ids, verify SCIM group removal, then enable flag_provider_oci. |
+| AWS sandbox | Enable AWS first. Keep the ISB external ID private. Verify pool OU isolation, lease expiry and cleanup with the [sandbox runbook](runbooks/aws-sandbox-isb.md). |
 | GitHub (experimental) | Register a dedicated GitHub App, provide its private key via Secrets Manager, set the organization ID, login and app ID. Restrict the deployment identity and review shared image changes. Review the installation and duration catalogs with scripts/seed_protected_policy.py in dry-run mode. Provision workers first, verify membership, sync, authority, broker and cleanup, then separately enable grants and intake. Never repurpose an ordinary application deploy role to update privileged workers. |
 
 Use only synthetic identities in shared diagnostics. Check account sync, role visibility and directory matching before any grant. Verify rejection, approval, expiry, early revocation and audit for every enabled adapter. Confirm temporary access disappears at the provider and preexisting access survives. Simulated results do not establish live behavior.
 
+### Verify the pilot
+
+From an authorized shell with the deployed provider configuration, run `python -m scripts.platform_admin check --target "aws:$DEPLOYMENT_ACCOUNT"`. Substitute `aws-gov`, `tencent`, `alicloud`, `gcp` or `oci` for AWS, or use `"github:$ORG_ID"`. The [operator script](../scripts/platform_admin.py) attempts a bounded live read. Empty or failed reads are inconclusive. Test sandbox leases separately.
+
+Before enabling role sync, transfer ownership of both Tencent and Alibaba maps away from manual Terraform settings. After approval, use **Sync now** or `python -m scripts.platform_admin sync --target "$REVOKE_FUNCTION_ARN" --confirm` with the unqualified us-east-1 revoke function ARN. This queues writes across enabled providers. Verify the results before retrying. Review GitHub publication independently.
+
+Run `python -m scripts.operations health` and `python -m scripts.operations backups` per the [operations runbook](runbooks/operations.md). Investigate unknown or stale results. Rehearse a restore to an isolated new table. Verify approval separation, revocation and retention before widening intake.
+
 ## Recovery and removal
+
+See [release recovery](release.md#recover-one-alias) for protected rollback and emergency promotion. Use the [operations runbook](runbooks/operations.md) for targeted switches, backup inventory and isolated restore planning.
 
 Disable new intake first. Keep workers, provider credentials, expiry schedules and queues available. For GitHub retain the worker flag, and for GCP and OCI retain the provisioning toggles. Inspect failed operations, dead-letter queues and audit events. Reconcile with provider state before retrying uncertain grants. Roll back to a previously reviewed image digest and compatible configuration if necessary. Check expiry again.
 

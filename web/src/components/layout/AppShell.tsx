@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Outlet, useLocation } from "react-router";
 import { Sidebar } from "./Sidebar";
 import { SkipLink } from "./SkipLink";
@@ -6,17 +6,19 @@ import { ErrorBoundary } from "./ErrorBoundary";
 
 export function AppShell() {
   const { pathname, search } = useLocation();
+  const [menu, setMenu] = useState(false);
   const mainRef = useRef<HTMLElement>(null);
 
   // Client-side navigation does not move focus on its own. Without this, a
   // keyboard or screen-reader user stays parked on the nav link they activated
   // while the entire page content has changed underneath them.
   useEffect(() => {
+    setMenu(false);
     mainRef.current?.focus();
   }, [pathname]);
 
   return (
-    <div className="relative flex min-h-screen bg-canvas">
+    <div className="relative flex min-h-screen max-md:flex-col bg-canvas">
       {/* First in DOM order so it is the first tab stop. */}
       <SkipLink />
       {/*
@@ -30,12 +32,18 @@ export function AppShell() {
         aria-hidden="true"
         className="pointer-events-none fixed inset-0 [background-image:radial-gradient(ellipse_80%_55%_at_70%_-10%,rgba(0,128,255,0.10),transparent_60%),radial-gradient(ellipse_60%_40%_at_10%_110%,rgba(2,214,255,0.05),transparent_60%),linear-gradient(rgba(134,147,178,0.045)_1px,transparent_1px),linear-gradient(90deg,rgba(134,147,178,0.045)_1px,transparent_1px)] [background-size:auto,auto,44px_44px,44px_44px] [[data-theme='light']_&]:opacity-0"
       />
-      <Sidebar />
+      <button className="z-10 self-start px-4 py-3 text-ink md:hidden" aria-expanded={menu}
+        aria-controls="console-navigation" onClick={() => setMenu(!menu)}>
+        {menu ? "Close menu" : "Menu"}
+      </button>
+      <div id="console-navigation" className={menu ? "contents" : "hidden md:contents"}>
+        <Sidebar />
+      </div>
       <main
         id="main-content"
         ref={mainRef}
         tabIndex={-1}
-        className="relative z-[1] min-w-0 flex-1 px-9 pt-7 pb-16 outline-none"
+        className="relative z-[1] min-w-0 flex-1 px-4 md:px-9 pt-7 pb-16 outline-none"
       >
         {/*
           Inside <main>, so a crashed page is replaced in place and the Sidebar —

@@ -10,7 +10,8 @@
     "test": "vitest",
     "test:run": "vitest --run",
     "test:e2e": "playwright test",
-    "lint": "eslint . --max-warnings 0"
+    "lint": "eslint . --max-warnings 0",
+    "demo": "npm run build && playwright test --config demo.config.ts"
   },
   "dependencies": {
     "@radix-ui/react-collapsible": "^1",

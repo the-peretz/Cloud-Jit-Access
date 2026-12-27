@@ -79,19 +79,22 @@ uv pip install -r requirements.txt -r requirements-dev.txt
 .venv/bin/python -m pytest -q tests/core/test_approvals.py tests/core/test_approvals_provider_disabled_e2e.py tests/services/test_scheduler.py
 ```
 
-To see the request form and approval flow in Chromium, use Node.js 22.12+ and npm.
+To try the interactive first install, use Node.js 22.12+, npm and a desktop with Chromium. Dependency downloads need network access.
 
 ```sh
 cd web
 npm ci
 npx playwright install chromium
-npx playwright test e2e/create-request.spec.ts e2e/admin-approve.spec.ts --headed --workers=1
+npm run demo
 ```
 
-Playwright builds the console, starts a loopback server and mocks the API. A normal development session expects a local API on port 8000. See [Getting started](docs/wiki/Getting-started.md) for headless tests, screenshot generation and Terraform validation.
+Playwright opens an offline browser with synthetic administrator data at a loopback address. Close the window to exit. Follow [First install](docs/wiki/First-install.md) from bootstrap and identity through provider drafts, Terraform review and verification. Use synthetic inputs only. The checklist records manual confirmations in memory. See [Getting started](docs/wiki/Getting-started.md) for headless tests and Terraform validation.
 
 ## Operate and contribute
 
+- [Platform setup](docs/setup.md#guided-first-install) covers profiles, live connection checks and catalog ownership.
+- [Release guide](docs/release.md) covers protected manual releases, independent GitHub workers, rollback and emergency promotion.
+- [Operations runbook](docs/runbooks/operations.md) covers health evidence, emergency controls, backup inventory and isolated restore.
 - [Installation guide](docs/setup.md) covers hosting, deployment, secret references and teardown.
 - [Agent guide](docs/wiki/Agents-and-API.md) explains how to separate human requests from agent credentials.
 - [Contributing](CONTRIBUTING.md) describes the repository and test commands.

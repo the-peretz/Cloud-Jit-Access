@@ -5,6 +5,7 @@ Cloud JIT Access manages time-limited access from the first request through remo
 | I want to… | Start here |
 | --- | --- |
 | See the console without connecting a cloud account | [Getting started](Getting-started.md) |
+| Prepare and verify a pilot deployment | [First install](First-install.md) |
 | Request a role or review someone else's request | [Request and review](Request-and-review.md) |
 | Understand where identities, policies and credentials are handled | [Architecture](Architecture.md) |
 | Set up OIDC sign-in and SCIM directory sync | [Identity setup](Identity-setup.md) |

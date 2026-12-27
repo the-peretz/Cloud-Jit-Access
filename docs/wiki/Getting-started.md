@@ -12,6 +12,8 @@
 
 Start from a [checkout of the repository](https://github.com/the-peretz/Cloud-Jit-Access). Run each command block from the repository root. Dependency installation requires network access. These checks need no live credentials.
 
+For a hands-on session, follow [First install](First-install.md). The demo opens an isolated browser and waits until you close it.
+
 ## Explore the browser flows
 
 ```sh
