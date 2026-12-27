@@ -97,6 +97,8 @@ def run(tmp_path, action, review, observed=None):
 def test_preflight(review, tmp_path, monkeypatch):
     monkeypatch.setattr(up, "git", lambda *args: SHA)
     assert run(tmp_path, "preflight", review) == 0
+    assert run(tmp_path, "preflight", dict(review, providers=[])) == 0
+    assert run(tmp_path, "preflight", {k: v for k, v in review.items() if k != "providers"}) != 0
     for field, value in dict(
         commit="d" * 40,
         digest="latest",
@@ -104,7 +106,7 @@ def test_preflight(review, tmp_path, monkeypatch):
         reviewed=1,
         capacity_ok=False,
         capacity={"main": [50, 48, 2], "api": [35, 5, 5], "unreserved_after": 150},
-        providers=[],
+        providers=None,
         lanes=[],
     ).items():
         assert run(tmp_path, "preflight", dict(review, **{field: value})) != 0
@@ -146,7 +148,8 @@ def clients(monkeypatch):
     return clients
 
 
-def test_live(tmp_path, review, clients, monkeypatch, capsys):
+@pytest.fixture
+def live(tmp_path, review, clients, monkeypatch):
     review["versions"] = dict.fromkeys(up.release.ALL_FUNCTIONS, "4")
     path = tmp_path / "review.json"
     path.write_text(json.dumps(review))
@@ -161,6 +164,8 @@ def test_live(tmp_path, review, clients, monkeypatch, capsys):
             FLAG_PROVIDER_GCP="true",
             FLAG_PROVIDER_OCI="true",
             FLAG_GITHUB_JIT_ACCEPT_REQUESTS="false",
+            AUDIT_LOG_TABLE=up.ops.tables()["audit_log"],
+            GITHUB_CATALOG_TABLE=up.ops.tables()["github_catalog"],
             PRIVATE="private",
         )
         for lane in ("gcp", "oci"):
@@ -192,6 +197,52 @@ def test_live(tmp_path, review, clients, monkeypatch, capsys):
     db = clients["dynamodb"]
     db.get_item.return_value = {"Item": {"published_at": {"S": NOW.isoformat()}}}
     args = ["smoke", str(path), "--live", *TARGET]
+
+    class Absent(Exception):
+        pass
+
+    client.exceptions.ResourceNotFoundException = Absent
+    return args, path, client, db, get_function
+
+
+@pytest.mark.parametrize("field", ["AUDIT_LOG_TABLE", "GITHUB_CATALOG_TABLE"])
+def test_wrong_health_table(live, monkeypatch, field):
+    args, _, client, db, get_function = live
+
+    def mismatch(**kwargs):
+        result = get_function(**kwargs)
+        if kwargs["FunctionName"] == f"{up.release.PROJECT}-revoke":
+            result["Configuration"]["Environment"]["Variables"][field] = "wrong-table"
+        return result
+
+    client.get_function.side_effect = mismatch
+    read = Mock(wraps=up.ops.integration_health)
+    monkeypatch.setattr(up.ops, "integration_health", read)
+    assert up.main(args) != 0
+    read.assert_not_called()
+    db.get_item.assert_not_called()
+
+
+def test_idle_lanes(live, review):
+    args, path, client, db, get_function = live
+    path.write_text(json.dumps(dict(review, providers=[])))
+    client.get_function_configuration.side_effect = client.exceptions.ResourceNotFoundException()
+    assert up.main(args) != 0
+
+    def idle(**kwargs):
+        result = get_function(**kwargs)
+        result["Configuration"]["Environment"]["Variables"].update(
+            JIT_PROVIDERS="", FLAG_PROVIDER_AWS_GOV="false", FLAG_PROVIDER_OCI="false", FLAG_PROVIDER_GCP="false"
+        )
+        return result
+
+    client.get_function.side_effect = idle
+    assert up.main(args) == 0
+    db.get_item.assert_not_called()
+
+
+def test_live(live, review, capsys):
+    args, path, client, db, get_function = live
     assert up.main(args) == 0
     assert all(json.loads(c.kwargs["Payload"]) == {"action": "readiness"} for c in client.invoke.call_args_list)
     db.scan.assert_not_called()
@@ -211,11 +262,7 @@ def test_live(tmp_path, review, clients, monkeypatch, capsys):
     assert up.main(args) != 0
     client.get_function.side_effect = get_function
 
-    class Absent(Exception):
-        pass
-
-    client.exceptions.ResourceNotFoundException = Absent
-    client.get_function_configuration.side_effect = Absent()
+    client.get_function_configuration.side_effect = client.exceptions.ResourceNotFoundException()
     assert up.main(args) != 0
     path.write_text(json.dumps(dict(review, providers=[p for p in review["providers"] if p != "github"])))
     assert up.main(args) == 0

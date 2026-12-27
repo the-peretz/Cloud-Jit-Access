@@ -92,7 +92,7 @@ def review(record):
     require(type(capacity["unreserved_after"]) is int and capacity["unreserved_after"] > 100)
     providers = record["providers"]
     lanes = record["lanes"]
-    require(isinstance(providers, list) and providers and len(set(providers)) == len(providers))
+    require(isinstance(providers, list) and len(set(providers)) == len(providers))
     require(set(providers) <= set(ops.registered_ids()) | {"github"})
     require(isinstance(lanes, list) and len(set(lanes)) == len(lanes))
     require(set(providers) & {"oci", "gcp"} <= set(lanes) <= {"oci", "gcp"})
@@ -146,7 +146,8 @@ def deployed_providers(client, settings, args, versions):
 
 
 def observe(args, versions, integrations, expected_providers):
-    ops._require_local_tables(ops.tables().values())
+    tables = ops.tables()
+    ops._require_local_tables(tables.values())
     ops._verify_target(args)
     client = ops._client("lambda")
     require(client.meta.region_name == args.region)
@@ -160,6 +161,9 @@ def observe(args, versions, integrations, expected_providers):
         )
         function = client.get_function(FunctionName=name, Qualifier=version)
         variables = function["Configuration"]["Environment"]["Variables"]
+        if name in (release.BOUNDARY, f"{release.PROJECT}-revoke"):
+            require(variables["AUDIT_LOG_TABLE"] == tables["audit_log"])
+            require(variables["GITHUB_CATALOG_TABLE"] == tables["github_catalog"])
         settings[name] = {
             key: variables[key]
             for key in (
