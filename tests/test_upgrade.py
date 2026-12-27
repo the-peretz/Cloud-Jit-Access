@@ -2,7 +2,7 @@ import io
 import json
 import socket
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
@@ -66,7 +66,6 @@ DIGEST = "sha256:" + "b" * 64
 ACCOUNT = "0" * 12
 REGION = "us-east-1"
 TARGET = ["--account", ACCOUNT, "--region", REGION]
-NOW = datetime.now(UTC)
 
 
 @pytest.fixture
@@ -150,6 +149,8 @@ def clients(monkeypatch):
 
 @pytest.fixture
 def live(tmp_path, review, clients, monkeypatch):
+    # Collection can precede this fixture by more than GitHub's freshness window.
+    published_at = datetime.now(UTC).isoformat()
     review["versions"] = dict.fromkeys(up.release.ALL_FUNCTIONS, "4")
     path = tmp_path / "review.json"
     path.write_text(json.dumps(review))
@@ -189,13 +190,13 @@ def live(tmp_path, review, clients, monkeypatch):
         "account_sync_status",
         lambda: {
             "providers": [
-                {"provider": provider, "at": NOW.isoformat(), "status": "completed"}
+                {"provider": provider, "at": published_at, "status": "completed"}
                 for provider in up.ops.registered_ids()
             ]
         },
     )
     db = clients["dynamodb"]
-    db.get_item.return_value = {"Item": {"published_at": {"S": NOW.isoformat()}}}
+    db.get_item.return_value = {"Item": {"published_at": {"S": published_at}}}
     args = ["smoke", str(path), "--live", *TARGET]
 
     class Absent(Exception):
@@ -241,6 +242,17 @@ def test_idle_lanes(live, review):
     db.get_item.assert_not_called()
 
 
+def test_github_freshness_window(live, monkeypatch):
+    args, _, _, db, _ = live
+    published = datetime.fromisoformat(db.get_item.return_value["Item"]["published_at"]["S"])
+    clock = Mock()
+    monkeypatch.setattr(up, "datetime", clock)
+    clock.now.return_value = published + timedelta(minutes=15)
+    assert up.main(args) == 0
+    clock.now.return_value += timedelta(seconds=1)
+    assert up.main(args) != 0
+
+
 def test_live(live, review, capsys):
     args, path, client, db, get_function = live
     assert up.main(args) == 0
@@ -279,6 +291,7 @@ def test_live(live, review, capsys):
 
 
 def test_restore(tmp_path, clients):
+    restored_at = datetime(2026, 1, 1, tzinfo=UTC)
     db = clients["dynamodb"]
     name = up.ops.tables()["access_requests"]
     prefix = f"arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/"
@@ -287,14 +300,14 @@ def test_restore(tmp_path, clients):
         KeySchema=[dict(AttributeName="id", KeyType="HASH")],
         AttributeDefinitions=[dict(AttributeName="id", AttributeType="S")],
     )
-    summary = dict(SourceTableArn=source["TableArn"], RestoreInProgress=False, RestoreDateTime=NOW)
+    summary = dict(SourceTableArn=source["TableArn"], RestoreInProgress=False, RestoreDateTime=restored_at)
     target = dict(source, TableStatus="ACTIVE", TableArn=prefix + "recovery-test", RestoreSummary=summary)
     db.describe_table.side_effect = lambda TableName: {"Table": source if TableName == name else target}
     key = {"id": {"S": "synthetic"}}
     db.get_item.return_value = {"Item": key}
     path = tmp_path / "key.json"
     path.write_text(json.dumps(key))
-    args = ["restore", "access_requests", "recovery-test", NOW.isoformat(), str(path), "--live", *TARGET]
+    args = ["restore", "access_requests", "recovery-test", restored_at.isoformat(), str(path), "--live", *TARGET]
     for index, value in [(2, name), (2, "recovery-other"), (-1, "us-west-2"), (-3, "1" * 12)]:
         bad = args.copy()
         bad[index] = value
