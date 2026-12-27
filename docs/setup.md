@@ -26,6 +26,8 @@ terraform -chdir=infrastructure/terraform validate
 terraform -chdir=infrastructure/terraform test
 ```
 
+With the virtual environment active, install jq, Bash, GNU Make, actionlint and TFLint (tested with 0.63.1). After npm installation and backend-free Terraform initialization, run `make check` for sequential offline lint, Python tests, single-worker web tests, console build and mock Terraform checks. `make tf-lint` alone checks bootstrap, platform and every vendor root using the bundled recommended Terraform rules. No plugin download is necessary. Bare `make` shows help. Run `make build` for a local amd64 Lambda image tagged `cloud-access-bot:local`. Docker may download base images and dependencies. A timeout or failure stops the target. Inspect the failed step before retrying.
+
 ## Prepare state
 
 Check the active account with `aws sts get-caller-identity`. Use short-lived operator credentials. Set TF_VAR_aws_account_id to that account and TF_VAR_state_bucket to a globally unique private bucket name. Review every proposed change before approving. The bootstrap root uses local state initially. Secure and back up that state separately. For an existing backend, skip bootstrap and prepare backend.hcl from the [example](../examples/backend.hcl.example).
@@ -43,6 +45,35 @@ cd ../..
 ```
 
 Edit the ignored terraform.tfvars. Match the account, domains, delegated Route 53 zone, globally unique console bucket, workspace, administrator and contact information. Keep intake off. For external DNS omit route53_zone_id, target aws_acm_certificate.platform first, publish its validation records and point both names at the corresponding CloudFront distributions. Protect plans and state like credentials. They can include administrator identities, generated origin headers and StackSet external IDs. Restrict state read access and leave the optional GitHub plan role disabled unless reviewed.
+
+## Optional first-install account inventory
+
+In the private platform tfvars file, supply only reviewed, non-secret values. This synthetic example assumes the corresponding projects have already been verified.
+
+```hcl
+initial_accounts = [
+  { cloud_provider = "aws", account_id = "111111111111", account_name = "Development" },
+  { cloud_provider = "gcp", account_id = "example-demo", account_name = "Demo" },
+]
+provider_settings = {
+  aws_region   = "\"us-east-1\""
+  gcp_role_ids = "{}"
+}
+```
+
+The default list is empty. Use globally unique IDs across providers. AWS and aws-gov use 12 digits, tencent and alicloud use 6 to 20 digits, gcp uses the project ID, oci uses DEFAULT or TEST, and github uses a numeric repository ID. Each entry has exactly the three fields above. Keep credentials in the designated secret stores. Terraform continuously manages the allowlisted JSON strings in `provider_settings` through runtime.tf.
+
+On apply Terraform invokes the repository's .venv Python with boto3 using the configured aws_profile (otherwise the default credential chain) and aws_region. The operator needs STS identity verification and dynamodb:PutItem on the accounts table, including permission to return the old item on failed conditions. The caller must match aws_account_id. Each conditional insert targets the Terraform table ARN and starts with no available roles. Existing rows for that provider remain intact. A collision with another provider or an API failure stops the apply. Inspect ownership and credentials before retrying. Earlier inserts may already have succeeded.
+
+Provider sync owns later names, roles and removals. Verify sync and remove the entries from tfvars after handoff. Removing or replacing a Terraform seed marker leaves rows alone. A new seed operation can recreate a missing row. Protect the table itself separately against destruction.
+
+## Optional manual image publication
+
+After the first repository creation below, operators can replace the manual Docker build and push with the **Publish Lambda image** workflow. Require reviews on protected main and on the `image-publication` environment, restrict deployment branches to main, and prevent self-approval. Set environment variables `IMAGE_ACCOUNT_ID`, `IMAGE_REPOSITORY` (the repository name only) and `IMAGE_ROLE_ARN`. Enable with repository variable `IMAGE_PUBLISH_ENABLED=true` only after review. Remove that variable to disable new runs.
+
+Use a dedicated short-lived role with OIDC audience `sts.amazonaws.com` and exact subject `repo:OWNER/REPOSITORY:environment:image-publication`. Allow `ecr:GetAuthorizationToken` on * and only the following ECR actions on the single us-east-1 repository ARN. Grant DescribeRepositories, ListImages, DescribeImages, BatchCheckLayerAvailability, InitiateLayerUpload, UploadLayerPart, CompleteLayerUpload and PutImage. Exclude tag deletion, repository mutation, state access and deployment permissions.
+
+Dispatch manually from protected main. Check the summary's SHA tag and digest against the reviewed commit and scan results before a separate [manual release](release.md). The workflow rejects mutable repositories and used tags. If a push or verification fails, inspect ECR for a partial or completed publication. Never delete a tag to retry. Independently verify any existing artifact or publish a newly reviewed commit. Stop on any account, region or digest mismatch.
 
 ## Build and deploy
 

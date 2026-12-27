@@ -1,0 +1,56 @@
+name: Publish Lambda image
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  publish:
+    if: >-
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      vars.IMAGE_PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    environment: image-publication
+    timeout-minutes: 30
+    env:
+      ACCOUNT: ${{ vars.IMAGE_ACCOUNT_ID }}
+      REPOSITORY: ${{ vars.IMAGE_REPOSITORY }}
+      REGION: us-east-1
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build reviewed source
+        shell: bash
+        run: |
+          [[ "$ACCOUNT" =~ ^[0-9]{12}$ ]]
+          [[ "$REPOSITORY" =~ ^[a-z0-9][a-z0-9._/-]+$ ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          docker build --platform linux/amd64 --provenance=false --build-arg GIT_SHA="$GITHUB_SHA" -t "lambda:sha-$GITHUB_SHA" .
+      - uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: ${{ vars.IMAGE_ROLE_ARN }}
+          aws-region: us-east-1
+          role-duration-seconds: 900
+      - name: Verify destination and publish once
+        shell: bash
+        run: |
+          [[ "$AWS_REGION" == "$REGION" && "$AWS_DEFAULT_REGION" == "$REGION" ]]
+          [[ "$(aws sts get-caller-identity --query Account --output text)" == "$ACCOUNT" ]]
+          registry="$ACCOUNT.dkr.ecr.$REGION.amazonaws.com"
+          repo="$registry/$REPOSITORY"
+          tag="sha-$GITHUB_SHA"
+          metadata=$(aws ecr describe-repositories --repository-names "$REPOSITORY" --output json)
+          jq -e --arg repo "$repo" '.repositories[0] | .repositoryUri == $repo and .imageTagMutability == "IMMUTABLE"' <<< "$metadata"
+          images=$(aws ecr list-images --repository-name "$REPOSITORY" --filter tagStatus=TAGGED --output json)
+          jq -e --arg tag "$tag" '.imageIds | all(.imageTag != $tag)' <<< "$images"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+          trap 'docker logout "$registry"' EXIT
+          docker tag "lambda:$tag" "$repo:$tag"
+          docker push "$repo:$tag" | tee "$RUNNER_TEMP/push.log"
+          digest=$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/push.log")
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          remote=$(aws ecr describe-images --repository-name "$REPOSITORY" --image-ids imageTag="$tag" \
+            --query 'imageDetails[0].imageDigest' --output text)
+          [[ "$digest" == "$remote" ]]
+          printf 'Manual release candidate %s@%s from %s\n' "$repo" "$digest" "$tag" >> "$GITHUB_STEP_SUMMARY"
