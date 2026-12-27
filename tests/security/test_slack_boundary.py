@@ -3789,3 +3789,26 @@ class TestTheSubmitPathIsBoundedByTheIngressDeadline:
             "response_action": "errors",
             "errors": {"repository_block": "try again"},
         }
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+@pytest.mark.parametrize("signed,challenge,status", [(True, "probe", 200), (False, "probe", 401), (True, None, 400)])
+def test_slack_url_verification_stays_at_signed_boundary(encoded, signed, challenge, status):
+    from unittest import mock
+
+    import src.app_identity_boundary as boundary
+
+    body = json.dumps({"type": "url_verification", "challenge": challenge}).encode()
+    event = _slack_event(body, base64_encoded=encoded, secret=SIGNING_SECRET if signed else "wrong")
+    event["headers"]["content-type"] = "application/json"
+    with (
+        mock.patch.object(boundary, "_config", return_value={"SLACK_SIGNING_SECRET": SIGNING_SECRET}),
+        mock.patch.object(boundary, "_get_signer", side_effect=AssertionError("unexpected signing")),
+        mock.patch.object(boundary, "_forward", side_effect=AssertionError("unexpected downstream call")),
+    ):
+        response = boundary.handle_slack_request(event)
+    assert response["statusCode"] == status
+    if status == 200:
+        assert json.loads(response["body"]) == {"challenge": "probe"}
+    else:
+        assert "probe" not in response["body"]

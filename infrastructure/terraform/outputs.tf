@@ -1,6 +1,6 @@
 output "slack_events_url" {
   description = "URL for Slack Events API — verify this matches your Slack app configuration"
-  value       = "https://${aws_api_gateway_rest_api.main.id}.execute-api.${var.aws_region}.amazonaws.com/${aws_api_gateway_stage.prod.stage_name}/slack/events"
+  value       = local.slack_events_url
 }
 
 output "main_lambda_arn" {

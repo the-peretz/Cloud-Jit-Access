@@ -49,3 +49,8 @@ crash*.log
 .build/
 .private/
 release-bundles/
+
+# Local Slack CLI app IDs and generated workspace configuration
+/.slack/*
+!/.slack/hooks.json
+/slack-app-rendered*.json

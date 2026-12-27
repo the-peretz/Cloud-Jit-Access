@@ -1611,6 +1611,24 @@ def handle_slack_request(event: dict, deadline=None) -> dict:
         logger.warning("Refused an inbound Slack request: %s", rejection.reason)
         return {"statusCode": 401, "body": "unauthorized", "headers": {}}
 
+    # Slack verifies the URL with a signed JSON request before delivering events.
+    # Only answer after signature and timestamp verification over the original bytes.
+    from src.security.slack_ingress import raw_body_bytes
+
+    raw = raw_body_bytes(event)
+    if raw.startswith(b"{"):
+        # assert_slack_request already parsed these bytes as a JSON object.
+        document = json.loads(raw.decode("utf-8", errors="replace"))
+        if document.get("type") == "url_verification":
+            challenge = document.get("challenge")
+            if not isinstance(challenge, str) or not challenge:
+                return {"statusCode": 400, "body": "invalid challenge", "headers": {}}
+            return {
+                "statusCode": 200,
+                "body": json.dumps({"challenge": challenge}),
+                "headers": {"Content-Type": "application/json", "Cache-Control": "no-store"},
+            }
+
     if assertion.is_github_jit:
         # NOT FORWARDED TO THE GENERAL HANDLER, deliberately. A github_jit_*
         # payload carries a response_url, which rewrites the protected

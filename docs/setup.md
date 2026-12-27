@@ -8,7 +8,7 @@ Run the commands from the repository root with Terraform 1.9+, AWS CLI, Docker, 
 
 Try the [interactive walkthrough](wiki/First-install.md) with `cd web && npm run demo` after installing npm dependencies and Playwright Chromium. The demo simulates an administrator before any infrastructure exists. In a deployment, **Administration → Platform** requires an authenticated human administrator. You can prepare the initial variables directly from the Terraform examples.
 
-1. Validate offline, [prepare state](#prepare-state) and [build the image](#build-and-deploy). Leave intake closed.
+1. [Create the Slack app and provision its credentials](wiki/Slack-setup.md) before the first rollout. Validate offline, [prepare state](#prepare-state) and [build the image](#build-and-deploy). Leave intake closed.
 2. Configure [identity and Slack](#identity-and-slack) before approving rollout. Verify administrator access after the initial apply.
 3. Review [vendor infrastructure](#vendor-infrastructure) and [provider onboarding](#provider-onboarding). Start with the [conservative](../infrastructure/terraform/profiles/conservative.example.json) or [recommended](../infrastructure/terraform/profiles/recommended.example.json) feature values. Recommended enables three safeguards. Both leave catalog ownership for separate review.
 4. Merge the Platform draft into private Terraform variables. Preserve existing list members and map entries explicitly. The download is partial and does not load automatically. Keep secrets outside the draft. Separate provisioning from enablement for GCP and OCI even when both flags appear in the draft. Review [manual release gates](release.md) before subsequent dispatches.
@@ -107,7 +107,7 @@ Configure secret references and external clients below before approving the roll
 
 ```sh
 terraform -chdir=infrastructure/terraform apply review.tfplan
-terraform -chdir=infrastructure/terraform output -raw slack_app_manifest
+terraform -chdir=infrastructure/terraform output -raw slack_events_url
 ```
 
 ## Identity and Slack
@@ -116,7 +116,7 @@ See [Identity setup](wiki/Identity-setup.md) for the optional administrator wiza
 
 Register a confidential upstream client with `https://<api-domain>/oauth/callback`. The public spa-console callback is `https://<site-domain>/auth/callback`. Set identity in terraform.tfvars with HTTPS endpoints and an issuer matching the upstream tokens. Use mode = "jumpcloud" for compatibility. The generic broker uses client_secret_post and RS256. Require a trustworthy email and boolean verified claim. Test legacy authentication, SCIM and deprovisioning separately.
 
-Provision SecureStrings through a private secret manager workflow outside Terraform. The default broker_secret_path is /cloud-access-bot/jumpcloud-broker-client-secret for either mode. Import the rendered Slack manifest into the intended workspace, verify the team ID and install the app. Store slack-bot-token and slack-signing-secret under /cloud-access-bot/. Invite the bot to the configured private approval channel. Confirm alert subscriptions. Test direct origin restrictions and switch api_edge_origin_verify_mode to enforce after verification.
+Provision SecureStrings through a private secret manager workflow outside Terraform. The default broker_secret_path is /cloud-access-bot/jumpcloud-broker-client-secret for either mode. Follow [Slack setup](wiki/Slack-setup.md) to install the bootstrap app before deployment and update the same app with the Terraform-rendered callbacks after deployment. Confirm alert subscriptions. Test direct origin restrictions and switch api_edge_origin_verify_mode to enforce after verification.
 
 Independently verify the first administrator's Slack ID and email. Compare policy projections with authority records. Test sign-in, approval and self-approval denial with separate identities. Review a short-duration rule and workflow before enabling a pilot. Review API keys, sandbox leasing and agent issuance separately.
 

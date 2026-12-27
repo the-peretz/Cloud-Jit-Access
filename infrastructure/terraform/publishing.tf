@@ -98,7 +98,11 @@ resource "aws_s3_object" "console_index" {
   }
 }
 
+locals {
+  slack_events_url = "https://${aws_api_gateway_rest_api.main.id}.execute-api.${var.aws_region}.amazonaws.com/${aws_api_gateway_stage.prod.stage_name}/slack/events"
+}
+
 output "slack_app_manifest" {
-  description = "Import into your workspace when registering the Slack app."
-  value       = replace(file("${path.module}/../../slack-app-manifest.json"), "https://slack.example.invalid/Prod/slack/events", "https://${aws_api_gateway_rest_api.main.id}.execute-api.${var.aws_region}.amazonaws.com/${aws_api_gateway_stage.prod.stage_name}/slack/events")
+  description = "Update the existing bootstrap Slack app after configuring its secrets."
+  value       = replace(file("${path.module}/../../slack-app-manifest.json"), "https://slack.example.invalid/Prod/slack/events", local.slack_events_url)
 }

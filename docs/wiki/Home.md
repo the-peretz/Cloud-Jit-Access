@@ -8,6 +8,7 @@ Cloud JIT Access manages time-limited access from the first request through remo
 | Prepare and verify a pilot deployment | [First install](First-install.md) |
 | Request a role or review someone else's request | [Request and review](Request-and-review.md) |
 | Understand where identities, policies and credentials are handled | [Architecture](Architecture.md) |
+| Install the Slack app and connect the Terraform endpoint | [Slack setup](Slack-setup.md) |
 | Set up OIDC sign-in and SCIM directory sync | [Identity setup](Identity-setup.md) |
 | Decide who can request a role and when approval is needed | [Policy and identity](Policy-and-identity.md) |
 | Connect AWS, GovCloud, Tencent, Alibaba, Google, Oracle or GitHub | [Providers](Providers.md) |

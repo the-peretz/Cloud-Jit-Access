@@ -5,7 +5,7 @@
 
 **Give people and agents temporary access to cloud resources.** Request a role from Slack or the web console, decide who can approve it, and track the grant through expiry and removal. You host the platform in your AWS account.
 
-[Platform wiki](docs/wiki/Home.md) · [Try it locally](#try-it-without-a-cloud-account) · [Terraform installation](docs/setup.md) · [Security](SECURITY.md)
+[Platform wiki](docs/wiki/Home.md) · [Try it locally](#try-it-without-a-cloud-account) · [Terraform installation](docs/setup.md) · [Slack setup](docs/wiki/Slack-setup.md) · [Security](SECURITY.md)
 
 > **Development preview.** The automated checks use simulated services. Live cloud grants, identity integrations and recovery still need an isolated pilot. [Review the verification checklist](docs/release.md).
 
