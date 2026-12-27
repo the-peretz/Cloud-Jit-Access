@@ -41,6 +41,11 @@ def test_weekly_updates_cover_each_root():
     expected = {("github-actions", "/"), ("docker", "/"), ("pip", "/"), ("npm", "/web")}
     expected.update(("terraform", "/" + str(p.parent.relative_to(ROOT)))
                     for p in (ROOT / "infrastructure").rglob("*.tf") if ".terraform" not in p.parts)
+    for item in updates:
+        group, = item["groups"].values()
+        assert group["applies-to"] == "version-updates"
+        assert group["patterns"] == ["*"]
+        assert set(group["update-types"]) == {"minor", "patch"}
     assert all(item["schedule"]["interval"] == "weekly" for item in updates)
     assert {(item["package-ecosystem"], path) for item in updates
             for path in item.get("directories", [item.get("directory")])} == expected
