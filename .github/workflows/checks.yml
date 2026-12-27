@@ -62,3 +62,23 @@ jobs:
             terraform -chdir="$root" init -backend=false -input=false -lockfile=readonly
             terraform -chdir="$root" validate
           done
+  lambda-python:
+    name: Lambda Python 3.15 compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      AWS_EC2_METADATA_DISABLED: "true"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m pip check
+      - name: Check Slack, identity and provider adapters with synthetic data
+        run: |
+          python -m pytest -q tests/test_app.py tests/test_alicloud.py tests/test_tencent.py \
+            tests/security/test_slack_boundary.py tests/security/test_directory_boundary.py \
+            tests/services/providers/test_{alicloud,tencent}*.py tests/support/test_fake_signatures.py
