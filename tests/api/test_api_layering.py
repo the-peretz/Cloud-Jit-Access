@@ -1762,6 +1762,29 @@ ALLOWED_MODULE_PREFIXES = (
 )
 
 
+# Only OAuth configuration reads the active broker. Only its callback may
+# complete a pending SSM verification. Keep administrative writes out of API.
+_IDENTITY_IMPORTS = {
+    API_DIR / "oauth" / "config.py": {"src.security.identity_console.active_broker"},
+    API_DIR / "routers" / "oauth.py": {
+        "src.security.identity_console.TEST_PREFIX",
+        "src.security.identity_console.finish_test",
+    },
+}
+
+
+def test_identity_imports_are_restricted_to_their_oauth_callers():
+    for path, symbols in _IDENTITY_IMPORTS.items():
+        for symbol in symbols:
+            source = f"from src.security.identity_console import {symbol.split('.')[-1]}"
+            assert not _module_allowlist_offenders([(path, source)])
+            for other in (*_IDENTITY_IMPORTS, API_DIR / "auth.py"):
+                if other != path:
+                    assert _module_allowlist_offenders([(other, source)])
+        for source in ("from src.security.identity_console import _save", "import src.security.identity_console"):
+            assert _module_allowlist_offenders([(path, source)])
+
+
 def _module_allowlist_offenders(sources=None) -> list[str]:
     """Every ``src.*`` import in ``sources`` that is not on the allowlist.
 
@@ -1821,6 +1844,8 @@ def _module_allowlist_offenders(sources=None) -> list[str]:
                 continue
             if module == _WORK_MODULE and path == HANDLER_PATH:
                 continue  # R5-1: the composition root registers work.enqueue with core's hook
+            if module in _IDENTITY_IMPORTS.get(path, ()):
+                continue
             if not any(module.startswith(prefix) for prefix in ALLOWED_MODULE_PREFIXES):
                 offenders.append(f"{path}:{lineno}: imports {module!r}")
     return offenders
