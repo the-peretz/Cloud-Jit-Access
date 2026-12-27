@@ -600,11 +600,15 @@ def cmd_rollback(args, *, codedeploy=None, lambda_client=None, sleep=time.sleep)
         raise ReleaseError("--hook-function cannot be empty on a rollback; the readiness gate is the point")
 
     lam = lambda_client or boto3.client("lambda")
-    codedeploy = codedeploy or boto3.client("codedeploy")
     current = lam.get_alias(FunctionName=args.function, Name=ALIAS)["FunctionVersion"]
     if str(current) == str(args.to_version):
         print(f"{args.function}:{ALIAS} already serves version {current}")
         return 0
+
+    if int(args.to_version) > int(current):
+        raise ReleaseError(
+            f"Rollback target {args.to_version} is newer than live version {current}. Use the release workflow."
+        )
 
     target_sha = readiness_sha(
         lam,
@@ -621,6 +625,7 @@ def cmd_rollback(args, *, codedeploy=None, lambda_client=None, sleep=time.sleep)
     # alias to a version whose non-versioned dependencies were removed. If the
     # old version's env or IAM no longer satisfies it, readiness says so and
     # the rollback is refused rather than half-completed.
+    codedeploy = codedeploy or boto3.client("codedeploy")
     dep_id = create_deployment(
         codedeploy,
         function=args.function,

@@ -460,6 +460,20 @@ def test_the_deployment_group_name_is_the_literal_function_name(codedeploy):
     stub.assert_no_pending_responses()
 
 
+def test_rollback_refuses_a_newer_version_before_readiness_or_deployment(codedeploy, lambda_client):
+    cd_client, _ = codedeploy
+    lam_client, lam_stub = lambda_client
+    lam_stub.add_response("get_alias", {"FunctionVersion": "9"}, {"FunctionName": release.API, "Name": "live"})
+    # No invoke or CodeDeploy responses. Either call would fail the test.
+    with pytest.raises(release.ReleaseError, match="newer than live version 9"):
+        release.cmd_rollback(
+            _args(function=release.API, to_version="10", reason="incident", hook_function=release.HOOK_FUNCTION),
+            codedeploy=cd_client,
+            lambda_client=lam_client,
+        )
+    lam_stub.assert_no_pending_responses()
+
+
 def test_rollback_targets_an_older_version_with_hooks_on(codedeploy, lambda_client):
     """The full rollback path: the target's SHA is LOOKED UP by invoking
     readiness on `<function>:<version>`, so the hook's comparison stays
