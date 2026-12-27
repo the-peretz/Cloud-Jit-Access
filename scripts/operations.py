@@ -23,7 +23,7 @@ UNKNOWN = {"status": "unknown"}
 def tables():
     return {
         **{key: get_table_name(key) for key in TABLE_MAP},
-        "boundary_api_keys": os.getenv("BOUNDARY_API_KEYS_TABLE", "cloud-access-bot-boundary-api-keys"),
+        "boundary_api_keys": os.getenv("BOUNDARY_API_KEYS_TABLE", f"{observe.project_name()}-boundary-api-keys"),
         "evidence_replay": os.getenv("EVIDENCE_REPLAY_TABLE", "CloudAccess-EvidenceReplay"),
         "policy_authority": os.getenv("POLICY_AUTHORITY_TABLE", "CloudAccess-PolicyAuthority"),
         "protected_messages": os.getenv("PROTECTED_MESSAGES_TABLE", "CloudAccess-ProtectedMessages"),
@@ -88,7 +88,7 @@ def health(db, functions, now):
             result[key] = _freshness(response["Item"]["published_at"]["S"], now, timedelta(minutes=15))
         except Exception:
             result[key] = UNKNOWN
-    for function in observe.DEFAULT_FUNCTIONS:
+    for function in observe.configured_functions():
         try:
             answer = observe.readiness_of(functions, function)
             ok = answer["ok"]
@@ -134,9 +134,16 @@ def inventory(db, names):
     return report
 
 
+def _require_local_tables(names):
+    # A DynamoDB table ARN can address another account despite a matching STS caller.
+    if any(not re.fullmatch(r"[a-zA-Z0-9_.-]{3,255}", name) for name in names):
+        raise ValueError("Use local DynamoDB table names only")
+
+
 def restore_plan(key, target, when, report):
     """Generate only. DynamoDB PITR itself rejects any existing target."""
     active = tables()
+    _require_local_tables(active.values())
     if not re.fullmatch(r"recovery-[a-z0-9-]{3,80}", target) or target in active.values():
         raise ValueError("Use a new recovery- name")
     window = report[key]
@@ -207,6 +214,7 @@ def main(argv=None):
             if args.confirm != f"{args.action}:{args.flag}":
                 print("Refused. Repeat the exact action and flag with --confirm ACTION:FLAG.", file=sys.stderr)
                 return 2
+            _require_local_tables([get_table_name("kill_switches"), get_table_name("config")])
             _verify_target(args)
             item = switch.kill(args.flag, args.reason) if args.action == "kill" else switch.unkill(args.flag)
             if not switch.announce(item):
@@ -215,6 +223,7 @@ def main(argv=None):
         elif args.action == "backups":
             result = inventory(_client("dynamodb"), tables())
         elif args.action == "restore-plan":
+            _require_local_tables(tables().values())
             _verify_target(args)
             report = inventory(_client("dynamodb"), {args.table: tables()[args.table]})
             print(restore_plan(args.table, args.target, args.at, report), "--region", shlex.quote(args.region))

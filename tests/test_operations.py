@@ -80,6 +80,10 @@ def test_change_requires_matching_confirmation(action, monkeypatch, capsys):
     args += ["--account", "0" * 12, "--region", "us-east-1"]
     for confirmation in [[], ["--confirm", "kill:provider.oci"]]:
         assert ops.main(args + confirmation) != 0
+    with monkeypatch.context() as overrides:
+        overrides.setenv("KILL_SWITCHES_TABLE", "arn:aws:dynamodb:us-west-2:" + "1" * 12 + ":table/private")
+        assert ops.main(args + confirmed) != 0
+    announce.assert_not_called()
     write.assert_not_called()
     assert ops.main(args + ["--confirm", action + ":" + FLAG]) == 0
     write.assert_called_once()
@@ -199,3 +203,40 @@ def test_active_recovery_name_is_refused(monkeypatch):
     report = {"config": {"status": "ENABLED", "earliest": NOW.isoformat(), "latest": NOW.isoformat()}}
     with pytest.raises(ValueError):
         ops.restore_plan("config", "recovery-test", NOW, report)
+
+
+@pytest.mark.parametrize(
+    "project,main",
+    [("JIT_RELEASE_PROJECT", "JIT_RELEASE_MAIN"), ("TF_VAR_project_name", "TF_VAR_main_lambda_function_name")],
+)
+def test_custom_deployment_readiness(project, main, monkeypatch):
+    monkeypatch.setenv(project, "fixture")
+    monkeypatch.setenv(main, "entrypoint")
+    monkeypatch.setattr(ops, "account_sync_status", lambda: {"providers": []})
+    read = Mock(return_value={"ok": True, "kill_switch_selftest": True})
+    monkeypatch.setattr(ops.observe, "readiness_of", read)
+    expected = (
+        "entrypoint",
+        "fixture-revoke",
+        "fixture-api",
+        "fixture-agent-vend",
+        "fixture-grant-worker",
+        "fixture-slack-boundary",
+    )
+    result = ops.health(Mock(), Mock(), NOW)
+    assert tuple(result["readiness"]) == expected
+    assert ops.tables()["boundary_api_keys"] == "fixture-boundary-api-keys"
+    read.reset_mock()
+    assert ops.observe.main(["--expect", "true"], client=Mock()) == 0
+    assert tuple(call.args[1] for call in read.call_args_list) == tuple(sorted(expected))
+
+
+def test_restore_refuses_arn_source_and_active_alias(monkeypatch):
+    monkeypatch.setenv("CONFIG_TABLE", "arn:aws:dynamodb:us-west-2:" + "1" * 12 + ":table/recovery-test")
+    report = {
+        key: {"status": "ENABLED", "earliest": NOW.isoformat(), "latest": NOW.isoformat()}
+        for key in ("accounts", "config")
+    }
+    for key in report:
+        with pytest.raises(ValueError):
+            ops.restore_plan(key, "recovery-test", NOW, report)

@@ -39,24 +39,40 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from typing import Any, Callable, Sequence
 
 import boto3
 
+
 #: The six shared-image functions Plan 4 projects KILL_SWITCHES_TABLE onto and
 #: which answer the readiness action. The eight GitHub-JIT functions are
 #: count-gated off while github_jit.workers_enabled is false and do not exist
 #: to be invoked; pass --function explicitly once they do.
-DEFAULT_FUNCTIONS: tuple[str, ...] = (
-    "cloud-access-bot-main",
-    "cloud-access-bot-revoke",
-    "cloud-access-bot-api",
-    "cloud-access-bot-agent-vend",
-    "cloud-access-bot-grant-worker",
-    "cloud-access-bot-slack-boundary",
-)
+_ROLES = ("revoke", "api", "agent-vend", "grant-worker", "slack-boundary")
+DEFAULT_FUNCTIONS = ("cloud-access-bot-main", *(f"cloud-access-bot-{role}" for role in _ROLES))
+
+
+def project_name() -> str:
+    return os.getenv("JIT_RELEASE_PROJECT", os.getenv("TF_VAR_project_name", "cloud-access-bot"))
+
+
+def configured_functions() -> tuple[str, ...]:
+    """Mirror Terraform's independent main name and project-prefixed shared functions."""
+    main = os.getenv("JIT_RELEASE_MAIN", os.getenv("TF_VAR_main_lambda_function_name", DEFAULT_FUNCTIONS[0]))
+    project = project_name()
+    functions = (
+        main,
+        *(f"{project}-{role}" for role in _ROLES),
+    )
+    if len(set(functions)) != len(functions) or any(
+        not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name) for name in functions
+    ):
+        raise ValueError("Check the configured project and main function names")
+    return functions
+
 
 #: The action src/core/readiness.py answers, and the field it reports. Literals
 #: rather than an import of src.core.readiness -- see the module docstring;
@@ -135,7 +151,7 @@ def main(
     args = parser.parse_args(argv)
 
     expected = args.expect == "true"
-    functions = tuple(args.functions) if args.functions else DEFAULT_FUNCTIONS
+    functions = tuple(args.functions) if args.functions else configured_functions()
     resolved_client = client if client is not None else _build_client(args.profile)
 
     start = clock()

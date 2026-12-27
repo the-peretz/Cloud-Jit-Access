@@ -2,7 +2,18 @@
 
 ## Triage
 
-From the checkout root, activate the project environment. Verify the approved AWS profile, account and region against the incident record. Set `AWS_PROFILE` and `AWS_DEFAULT_REGION`. Check table overrides, including `BOUNDARY_API_KEYS_TABLE` for a custom project name. Use a read-only role with DynamoDB Query on audit, GetItem on GitHub catalog, Scan on kill switches, DescribeTable and DescribeContinuousBackups on application tables, and InvokeFunction limited to the readiness-capable live aliases.
+From the checkout root, activate the project environment. Verify the approved AWS profile, account and region against the incident record. Set `AWS_PROFILE` and `AWS_DEFAULT_REGION`. Check table overrides. Use local names only. Emergency changes reject ARN overrides for the switch and announcement configuration tables. Restore planning rejects ARNs throughout the active inventory.
+
+For custom deployments, export `JIT_RELEASE_PROJECT` and `JIT_RELEASE_MAIN` matching Terraform's `project_name` and `main_lambda_function_name` independently. Each falls back to its corresponding `TF_VAR_project_name` or `TF_VAR_main_lambda_function_name` environment variable, then the Terraform default. Local tfvars files are not read. The project also sets the default boundary API keys table name. Both health and the observer resolve the same six live aliases from this environment. If specifying the observer targets explicitly, supply all six because any `--function` replaces the defaults.
+
+```sh
+python -m scripts.observe_kill_switch --expect false \
+  --function "$JIT_RELEASE_MAIN" --function "$JIT_RELEASE_PROJECT-revoke" \
+  --function "$JIT_RELEASE_PROJECT-api" --function "$JIT_RELEASE_PROJECT-agent-vend" \
+  --function "$JIT_RELEASE_PROJECT-grant-worker" --function "$JIT_RELEASE_PROJECT-slack-boundary"
+```
+
+Use this observation only during the approved self-test below. Change `--expect` to `true` after restoration. Use a read-only role with DynamoDB Query on audit, GetItem on GitHub catalog, Scan on kill switches, DescribeTable and DescribeContinuousBackups on application tables, and InvokeFunction limited to the readiness-capable live aliases.
 
 ```sh
 python -m scripts.operations health
