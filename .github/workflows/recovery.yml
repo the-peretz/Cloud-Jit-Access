@@ -59,7 +59,7 @@ jobs:
       - run: |
           python3 -m venv .venv
           .venv/bin/python -m pip install boto3==1.43.44
-      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
         if: inputs.operation == 'break-glass'
         with:
           terraform_version: "1.9.8"
