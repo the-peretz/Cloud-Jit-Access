@@ -10,6 +10,7 @@ from pathlib import Path
 
 from scripts import operations as ops
 from scripts import release, validation
+from scripts.version import semver
 
 
 def require(ok):
@@ -29,11 +30,6 @@ def git(*args):
         .stdout.decode(errors="replace")
         .rstrip("\n")
     )
-
-
-def semver(tag):
-    require(re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag))
-    return tuple(map(int, tag[1:].split(".")))
 
 
 def notes(args):
