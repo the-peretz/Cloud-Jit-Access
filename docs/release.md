@@ -38,7 +38,7 @@ These workflows are opt-in and untested against a live deployment. Use an isolat
 
 Build the Linux amd64 image using the [artifact instructions](setup.md#build-and-deploy) with the exact reviewed main SHA as GIT_SHA. Verify scan results, source provenance and the immutable ECR digest with a second operator. Keep the previous digest available. The runner builds the console from the checked-out commit and Terraform packages the hook. No workflow pushes an image.
 
-Before approval, review a private speculative plan with the same source, backend, inputs and compiled web assets. Verify the account, main SHA, digest and scope against the dispatch. Reviewers approve **before** the job obtains credentials. The runner creates a fresh saved plan, checks its JSON with `scripts/plan_policy.py` and applies that same file. Plans and logs stay private on the ephemeral runner. Reproduce policy failures locally with `terraform show -json review.tfplan | python scripts/plan_policy.py --scope platform` from the appropriate paths. Never attach plan files or raw policy diagnostics to tickets.
+Complete the [required capacity checks](#required-capacity-checks) before approval and after promotion. Before approval, review a private speculative plan with the same source, backend, inputs and compiled web assets. Verify the account, main SHA, digest and scope against the dispatch. Reviewers approve **before** the job obtains credentials. The runner creates a fresh saved plan, checks its JSON with `scripts/plan_policy.py` and applies that same file. Plans and logs stay private on the ephemeral runner. Reproduce policy failures locally with `terraform show -json review.tfplan | python scripts/plan_policy.py --scope platform` from the appropriate paths. Never attach plan files or raw policy diagnostics to tickets.
 
 - Dispatch **Terraform release** on main with scope `platform` and the lowercase `sha256:` digest. Terraform publishes versions and invokes `scripts/terraform_release.py` once through `terraform_data.promote`. Check live aliases, readiness, alarms and optional executor lanes after CodeDeploy completes. Record the successful digest and commit in both protected input sets before another release.
 - For independent GitHub JIT releases, provision workers first through a reviewed platform change. The default worker image follows the shared digest. Pin the current worker digest explicitly in both input sets before changing the platform image. Enable `JIT_WORKER_RELEASE_ENABLED`, select `github-jit` and supply the approved worker digest. Retain the deployed platform SHA and digest. The full plan must contain only in-place worker image updates and their digest output. Changes to the console, IAM, queues, flags or shared promotion block the run. Resolve drift separately. These workers consume unqualified images immediately and have no CodeDeploy canary. Verify sync, grant, revoke and reconciliation, then record the worker pin in both input sets. To recover, repeat the worker dispatch with the previous digest. Preserve cleanup while suspending intake.
@@ -50,3 +50,78 @@ Stop further dispatches and check for active CodeDeploy operations and state loc
 - Dispatch **Recover a published Lambda** with `rollback`, a configured function, a retained positive integer version and an incident reference. Confirm dependencies remain compatible. Rollback verifies readiness and keeps hooks on for shared functions. GCP and OCI executors use direct readiness checks.
 - Only for a broken hook, independently authorize `BREAK_GLASS_ENABLED=true` and choose `break-glass`. Supply the exact version in Terraform's current `release_versions` output. Review the selected live alias and test the publication independently. This skips hooks for one shift and cannot select an arbitrary older version. Disable the switch immediately afterward.
 - Verify traffic, alarms and cleanup, record the outcome, repair the cause and reconcile the next reviewed Terraform release. Alias recovery leaves published versions and durable configuration intact. Never restore production state to move an alias.
+
+## Required capacity checks
+
+Terraform sets `skip_destroy = true` on version-level provisioned concurrency for main, API and Slack boundary. Old allocations keep consuming capacity and incurring charges. The daily deploy-hook reconciliation reports anomalies only. Assign an operator and a second reviewer to complete both checks for every platform promotion.
+
+Use an initialized production backend with read-only state access and short-lived operator credentials. Grant `lambda:GetAccountSettings`, `lambda:GetFunctionConcurrency`, `lambda:ListProvisionedConcurrencyConfigs`, `lambda:ListAliases`, `lambda:ListVersionsByFunction`, `codedeploy:ListDeployments` and `codedeploy:GetDeployment`. Scope reads to the deployment where supported. Only the approved cleanup session needs `lambda:DeleteProvisionedConcurrencyConfig` on the three functions. Withhold `lambda:DeleteFunction` and alias-write permissions.
+
+### Before approval
+
+In Bash with AWS CLI and jq, set `PROJECT` and `MAIN` to the deployed project and main function names. Verify the account against the approved change. Keep pagination enabled.
+
+```bash
+set -euo pipefail
+export AWS_REGION=us-east-1 AWS_PAGER=""
+aws sts get-caller-identity
+aws lambda get-account-settings --query AccountLimit
+aws deploy list-deployments --application-name "$PROJECT-releases" \
+  --include-only-statuses Created Queued InProgress Ready Baking --output json |
+  jq -e '.deployments == []'
+for fn in "${MAIN:?}" "${PROJECT:?}-api" "$PROJECT-slack-boundary"; do
+  echo "$fn"
+  aws lambda get-function-concurrency --function-name "$fn"
+  aws lambda list-provisioned-concurrency-configs --function-name "$fn" --output json |
+    jq '.ProvisionedConcurrencyConfigs | {configs: ., requested: (map(.RequestedProvisionedConcurrentExecutions) | add // 0)}'
+  aws lambda list-aliases --function-name "$fn" --output json
+done
+```
+
+Count **all** existing requests, including abandoned releases. Add the incoming allocation for every version being published. For main and API keep the respective totals below their reserved limits (50 and 35 by default). Use the planned inputs, which default to 2 and 5. Slack boundary requests 5 from the regional unreserved pool. Check regional Lambda usage and other outstanding unreserved allocations with the account owner. Preserve at least 100 unreserved executions plus operating headroom after the new allocation. Stop if capacity is uncertain, any configuration is pending or failed, routing is weighted or a deployment is active. Reconcile prior releases first. Never remove serving capacity to make a plan fit.
+
+### After successful promotion
+
+Freeze new dispatches, manual alias changes and Terraform applies through verification. Confirm the workflow succeeded and all affected deployment IDs report `Succeeded` using `aws deploy get-deployment --deployment-id "$ID" --query deploymentInfo.status`. Stop on partial promotion, rollback, failed readiness or alarms. Keep all capacity for investigation if Terraform and live disagree.
+
+For each of the three functions, set `FN` to its exact name. Save the version inventory in the private change record. Repeat the following checks immediately before **each** deletion. Set `OLD` to a single reviewed superseded numeric qualifier from the inventory above. Exclude any version needed by direct callers or a warm rollback plan. Confirm the live allocation is READY at the planned size.
+
+```bash
+case "${FN:?}" in "$MAIN"|"$PROJECT-api"|"$PROJECT-slack-boundary") ;; *) exit 1 ;; esac
+[[ ${OLD:?} =~ ^[1-9][0-9]*$ ]]
+published=$(terraform -chdir=infrastructure/terraform output -json release_versions |
+  jq -er --arg fn "$FN" '.[$fn] | select(test("^[1-9][0-9]*$"))')
+[[ "$OLD" != "$published" ]]
+versions() {
+  aws lambda list-versions-by-function --function-name "$FN" --output json |
+    jq -cer '[.Versions[].Version] | sort'
+}
+before=$(versions)
+echo "$before"
+aws lambda list-provisioned-concurrency-configs --function-name "$FN" --output json |
+  jq -e --arg v "$published" --arg old "$OLD" '
+    .ProvisionedConcurrencyConfigs |
+    (all(.[]; .Status == "READY")) and
+    (any(.[]; .FunctionArn | endswith(":" + $v))) and
+    (any(.[]; .FunctionArn | endswith(":" + $old)))'
+aws deploy list-deployments --application-name "$PROJECT-releases" \
+  --include-only-statuses Created Queued InProgress Ready Baking --output json |
+  jq -e '.deployments == []'
+aws lambda list-aliases --function-name "$FN" --output json |
+  jq -e --arg v "$published" --arg old "$OLD" '
+    .Aliases |
+    (any(.[]; .Name == "live" and .FunctionVersion == $v)) and
+    (all(.[]; .FunctionVersion != $old and ((.RoutingConfig.AdditionalVersionWeights // {}) | length == 0)))'
+```
+
+Proceed only after every check succeeds and both operators confirm the account, function and stale qualifier. Delete **only the obsolete concurrency configuration**. Do not use `scripts/release.py cleanup`, which also prunes published versions.
+
+```bash
+aws lambda delete-provisioned-concurrency-config --function-name "$FN" --qualifier "$OLD"
+after=$(versions)
+[[ "$before" == "$after" ]]
+aws lambda list-provisioned-concurrency-configs --function-name "$FN" --output json
+aws lambda list-aliases --function-name "$FN" --output json
+```
+
+Verify the stale allocation disappears, the live version remains READY and unweighted, and the full version inventory is unchanged. Preserve every published version under this procedure. Record outstanding exceptions and review the next daily reconciliation alarm before closing the change.
