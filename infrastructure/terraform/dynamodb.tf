@@ -18,6 +18,10 @@ resource "aws_dynamodb_table" "accounts" {
     hash_key        = "cloud_provider"
     projection_type = "ALL"
   }
+
+  point_in_time_recovery {
+    enabled = true
+  }
 }
 
 resource "aws_dynamodb_table" "access_requests" {
@@ -76,6 +80,10 @@ resource "aws_dynamodb_table" "access_requests" {
     range_key       = "created_at"
     projection_type = "ALL"
   }
+
+  point_in_time_recovery {
+    enabled = true
+  }
 }
 
 resource "aws_dynamodb_table" "config" {
@@ -86,6 +94,10 @@ resource "aws_dynamodb_table" "config" {
   attribute {
     name = "config_key"
     type = "S"
+  }
+
+  point_in_time_recovery {
+    enabled = true
   }
 }
 
@@ -98,6 +110,10 @@ resource "aws_dynamodb_table" "tencent_users" {
     name = "email"
     type = "S"
   }
+
+  point_in_time_recovery {
+    enabled = true
+  }
 }
 
 resource "aws_dynamodb_table" "alicloud_users" {
@@ -108,6 +124,10 @@ resource "aws_dynamodb_table" "alicloud_users" {
   attribute {
     name = "email"
     type = "S"
+  }
+
+  point_in_time_recovery {
+    enabled = true
   }
 }
 
@@ -122,6 +142,10 @@ resource "aws_dynamodb_table" "oci_users" {
     name = "email"
     type = "S"
   }
+
+  point_in_time_recovery {
+    enabled = true
+  }
 }
 
 # Oracle Cloud de-provision markers (src/services/lane_request_store.py). One row per offboarded user, key =
@@ -135,6 +159,10 @@ resource "aws_dynamodb_table" "deprovision_markers" {
   attribute {
     name = "email"
     type = "S"
+  }
+
+  point_in_time_recovery {
+    enabled = true
   }
 }
 
@@ -156,6 +184,10 @@ resource "aws_dynamodb_table" "lane_baselines" {
     attribute_name = "expires_at_epoch"
     enabled        = true
   }
+
+  point_in_time_recovery {
+    enabled = true
+  }
 }
 
 resource "aws_dynamodb_table" "aws_users" {
@@ -167,6 +199,10 @@ resource "aws_dynamodb_table" "aws_users" {
     name = "email"
     type = "S"
   }
+
+  point_in_time_recovery {
+    enabled = true
+  }
 }
 
 resource "aws_dynamodb_table" "aws_gov_users" {
@@ -177,6 +213,10 @@ resource "aws_dynamodb_table" "aws_gov_users" {
   attribute {
     name = "email"
     type = "S"
+  }
+
+  point_in_time_recovery {
+    enabled = true
   }
 }
 
@@ -198,6 +238,10 @@ resource "aws_dynamodb_table" "slack_users" {
   attribute {
     name = "email"
     type = "S"
+  }
+
+  point_in_time_recovery {
+    enabled = true
   }
 }
 
