@@ -188,7 +188,7 @@ describe("composed route tree", () => {
   // a live identity. MSW is scoped to this block: the cases above deliberately
   // run with no server.
   describe("sandbox routes", () => {
-    beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+    beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
     afterEach(() => {
       server.resetHandlers();
       setMockIdentity(ME_USER);

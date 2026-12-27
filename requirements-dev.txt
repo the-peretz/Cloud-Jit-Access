@@ -21,4 +21,4 @@ pre-commit==4.6.2
 # directly. pre-commit pulls PyYAML in transitively today, but pinning it
 # here means the test's dependency is explicit rather than borrowed from an
 # unrelated tool's closure.
-pyyaml==6.0.3
+pyyaml==6.0.5

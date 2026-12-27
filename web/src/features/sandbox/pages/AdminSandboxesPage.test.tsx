@@ -22,7 +22,7 @@ import { AdminSandboxesPage } from "./AdminSandboxesPage";
 
 const LIST_URL = `${API_BASE}/v1/admin/sandbox/leases`;
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 beforeEach(() => setMockIdentity(ME_ADMIN_SANDBOX));
 afterEach(() => {
   vi.restoreAllMocks();

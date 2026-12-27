@@ -37,7 +37,7 @@ const NON_TERMINAL_ROW: RequestRecord = {
   denial_reason: null,
 };
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
   server.resetHandlers();
   // Module-level mutable state — reset so admin-ness never leaks across files.

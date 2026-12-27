@@ -115,6 +115,8 @@ def test_real_bolt_lazy_listener_exception_fails_async_lambda_for_aws_redrive():
     context = SimpleNamespace(
         function_name="cloud-access",
         invoked_function_arn="arn:aws:lambda:us-east-1:123:function:cloud-access:live",
+        aws_request_id="fixture-request",
+        log_stream_name="fixture-stream",
     )
 
     with (
@@ -180,6 +182,8 @@ def test_real_bolt_normal_post_still_acks_and_uses_inherited_async_start():
     context = SimpleNamespace(
         function_name="cloud-access",
         invoked_function_arn="arn:aws:lambda:us-east-1:123:function:cloud-access:live",
+        aws_request_id="fixture-request",
+        log_stream_name="fixture-stream",
     )
     lambda_client = mock.Mock()
     lambda_client.invoke.return_value = {"StatusCode": 202}

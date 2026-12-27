@@ -8,7 +8,7 @@ import { API_BASE, setConsoleRolesEnabled, setMockIdentity } from "./handlers";
 import { server } from "./server";
 import { CONSOLE_ROLES_DOC, ME_ADMIN, ME_USER } from "./data";
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
   server.resetHandlers();
   setMockIdentity(ME_USER);

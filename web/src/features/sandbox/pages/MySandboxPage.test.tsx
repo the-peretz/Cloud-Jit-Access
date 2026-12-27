@@ -26,7 +26,7 @@ import { formatUsd } from "../../../lib/money";
 import type { MySandbox, SandboxEndReason, SandboxLease } from "../types";
 import { MySandboxPage } from "./MySandboxPage";
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 beforeEach(() => setMockIdentity(ME_USER_SANDBOX));
 afterEach(() => {
   vi.useRealTimers();

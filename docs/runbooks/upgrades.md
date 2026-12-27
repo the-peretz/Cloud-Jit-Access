@@ -6,6 +6,12 @@ Start with [setup](../setup.md) in an isolated account. Create separate locked s
 
 Use Bash at the repository root with the project virtual environment active. Run the [provider drills](validation.md) and `make upgrade-check PYTHON=python` offline. Tests include synthetic smoke and restored-table fixtures. For approved reads follow the [operations guide](operations.md) for session, table names, health permissions and project overrides. Export both `JIT_RELEASE_PROJECT` and `JIT_RELEASE_MAIN` for custom names. Set `EXPECTED_ACCOUNT` and `EXPECTED_REGION` from independent change records. The platform workflow uses us-east-1. Verify the SDK profile and region match. Add STS caller identity, Lambda GetAlias and GetFunction on the selected fleet and readiness invocation on its live aliases. Allow GetFunctionConfiguration on the project's GitHub authority even if absent. Never log Lambda configuration or GetFunction responses.
 
+## Dependency upgrade checks
+
+The platform and bootstrap roots now use AWS provider 6, the Google vendor root uses provider 8 and the Alibaba vendor root uses provider 2. The platform also updates the Random provider patch release. Back up each affected state before upgrading and retain the previous checkout and lock files. For each root, review the provider migration guides for every major version skipped, initialize using the committed lock with `terraform init -lockfile=readonly` and review a private plan against the intended account. Stop on unexpected replacements, deletions or changes to access policies. AWS 6 deprecates some DynamoDB key arguments. Review any table migration separately. The offline tests cannot predict the diff against existing state.
+
+Before any apply, you can return to the previous checkout and run `terraform init -lockfile=readonly` again. After a state change, check provider schema compatibility and follow the recovery procedure before considering any downgrade. Keep a known-good Lambda digest and verify a Python 3.15 pilot including Slack requests and provider revocation before moving traffic.
+
 ## Prepare a release
 
 Use a full, reviewed local checkout of main with all release tags. Reserve v-prefixed tags for stable vMAJOR.MINOR.PATCH releases. The default increments the highest patch in the latest series, starting at v0.0.1. A divergent highest tag, malformed version, empty range or shallow history blocks generation.

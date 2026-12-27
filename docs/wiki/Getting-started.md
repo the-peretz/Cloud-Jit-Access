@@ -6,7 +6,7 @@
 
 | Path | Requirements | What you can verify |
 | --- | --- | --- |
-| Browser | Node.js 22.12+, npm, Chromium | Submit a request, try approval and inspect role visibility |
+| Browser | Node.js 22.22+, npm, Chromium | Submit a request, try approval and inspect role visibility |
 | Python | Python 3.11 and uv | Exercise policy, provider selection, approval and expiry against mocks |
 | Terraform | Terraform 1.9+ and a compiled console | Check configuration and run simulated AWS plans |
 

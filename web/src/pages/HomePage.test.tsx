@@ -10,7 +10,7 @@ import { HomePage } from "./HomePage";
 
 // MSW is not started globally (src/test/setup.ts is jest-dom + cleanup only),
 // so every page test stands up its own server — see task-6-report concern 1.
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
   server.resetHandlers();
   // `identity` in handlers.ts is module-level mutable state. A test that

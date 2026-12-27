@@ -2,7 +2,7 @@
 
 Start with the [offline quickstart](../README.md). Use a clean checkout and a dedicated non-production AWS account in us-east-1. Several tables and the SSM prefix are shared constants. Allow for charges including CloudFront, WAF, Lambda, queues, storage and logging. Live installation and rollback still need a pilot.
 
-Run the commands from the repository root with Terraform 1.9+, AWS CLI, Docker, Python 3.11, uv and Node.js 22.12+. Install the Python dependencies in .venv as shown in the quickstart. Review code and provider locks before supplying any credentials. Keep deployment permissions out of contributor CI.
+Run the commands from the repository root with Terraform 1.9+, AWS CLI, Docker, Python 3.11, uv and Node.js 22.22+. Install the Python dependencies in .venv as shown in the quickstart. Review code and provider locks before supplying any credentials. Keep deployment permissions out of contributor CI.
 
 ## Guided first install
 

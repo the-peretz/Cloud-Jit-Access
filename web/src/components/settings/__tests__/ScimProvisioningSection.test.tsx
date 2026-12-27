@@ -26,7 +26,7 @@ import { API_BASE, resetScimTokens, setMockIdentity } from "../../../mocks/handl
 import { ME_ADMIN, ME_USER, SCIM_HEALTH, SCIM_TOKENS } from "../../../mocks/data";
 import { ScimProvisioningSection } from "../ScimProvisioningSection";
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 // Admin-only on all four routes; the section renders only inside SettingsPage's
 // admin gate. See RulesSection.test.tsx for the same note.
 beforeEach(() => setMockIdentity(ME_ADMIN));

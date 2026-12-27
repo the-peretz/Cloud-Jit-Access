@@ -16,7 +16,7 @@ import {
 import { renderApp } from "../../../test/render";
 import { SandboxGate } from "./SandboxGate";
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
   server.resetHandlers();
   setMockIdentity(ME_USER);
