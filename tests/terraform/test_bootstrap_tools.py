@@ -163,19 +163,26 @@ signal.signal(signal.SIGTERM, lambda *_: Path("terminated").touch())
 Path("started").touch()
 if sys.argv[1] != "timeout":
     wrapper = int(sys.argv[2])
-    cmd = subprocess.check_output(["ps", "-p", str(wrapper), "-o", "command="], text=True, timeout=2)
-    assert "scripts/timeout.py" in cmd and os.getppid() == os.getpgid(0)
+    leader = os.getppid()
+    assert leader == os.getpgid(0) == os.getsid(0)
+    owner = subprocess.check_output(["ps", "-p", str(leader), "-o", "ppid="], text=True, timeout=2)
+    assert int(owner) == wrapper
+    # A narrow CI terminal can truncate the wrapper path before its basename.
+    cmd = subprocess.check_output(["ps", "-ww", "-p", str(wrapper), "-o", "command="], text=True, timeout=2)
+    assert f" {sys.argv[3]} 1 " in cmd
     os.kill(wrapper, signal.SIGINT if sys.argv[1] == "interrupt" else signal.SIGTERM)
 time.sleep(4)
 Path("escaped").touch()
 """
     parent = """
 import os, subprocess, sys
-subprocess.run([sys.executable, "-c", sys.argv[1], sys.argv[2], str(os.getppid())], timeout=6)
+subprocess.run([sys.executable, "-c", sys.argv[1], sys.argv[2], str(os.getppid()), sys.argv[3]], timeout=6)
 """
     # Capturing stdout keeps communicate() waiting until descendants close the pipe.
+    wrapper_path = ROOT / "scripts/timeout.py"
     result = subprocess.run(
-        [sys.executable, ROOT / "scripts/timeout.py", "1", sys.executable, "-c", parent, child, mode],
+        [sys.executable, wrapper_path, "1", sys.executable, "-c", parent, child, mode, wrapper_path],
+        env={**os.environ, "COLUMNS": "40"},
         cwd=tmp_path,
         capture_output=True,
         timeout=8,
