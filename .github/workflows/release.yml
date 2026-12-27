@@ -1,0 +1,91 @@
+name: Terraform release
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Which image to change
+        type: choice
+        required: true
+        options: [platform, github-jit]
+      digest:
+        description: Reviewed immutable ECR sha256 digest
+        type: string
+        required: true
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: platform-production
+  cancel-in-progress: false
+jobs:
+  release:
+    if: >-
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      vars.PLATFORM_RELEASE_ENABLED == 'true' &&
+      (inputs.scope == 'platform' ||
+       (inputs.scope == 'github-jit' && vars.JIT_WORKER_RELEASE_ENABLED == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment: ${{ inputs.scope == 'github-jit' && 'github-jit-production' || 'production' }}
+    env:
+      SCOPE: ${{ inputs.scope }}
+      DIGEST: ${{ inputs.digest }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check input
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$SCOPE" == platform || "$SCOPE" == github-jit ]]
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+      - run: npm ci && npm run build
+        working-directory: web
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+      - name: Prepare Terraform promotion helper
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install boto3==1.43.44
+          mkdir -p infrastructure/terraform/.build
+      - uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: ${{ vars.RELEASE_ROLE_ARN }}
+          aws-region: us-east-1
+          role-duration-seconds: 7200
+      - name: Verify deployment account
+        env:
+          EXPECTED_ACCOUNT: ${{ vars.RELEASE_ACCOUNT_ID }}
+        run: |
+          [[ "$EXPECTED_ACCOUNT" =~ ^[0-9]{12}$ ]]
+          [[ $(aws sts get-caller-identity --query Account --output text) == "$EXPECTED_ACCOUNT" ]]
+      - name: Validate and apply one private plan
+        shell: bash
+        env:
+          BACKEND: ${{ secrets.RELEASE_BACKEND_HCL }}
+          SETTINGS: ${{ secrets.RELEASE_TFVARS_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          plan="$dir/approved.tfplan"
+          printf '%s' "${BACKEND:?}" > "$dir/backend.hcl"
+          printf '%s' "${SETTINGS:?}" > "$dir/settings.tfvars.json"
+          unset SETTINGS BACKEND
+          tf=(terraform -chdir=infrastructure/terraform)
+          "${tf[@]}" init -lockfile=readonly -backend-config="$dir/backend.hcl"
+          if [[ "$SCOPE" == platform ]]; then
+            args=(-var="image_digest=$DIGEST" -var="release_commit=$GITHUB_SHA")
+          else
+            args=(-var="github_jit_image_digest=$DIGEST")
+          fi
+          "${tf[@]}" plan -out="$plan" -var-file="$dir/settings.tfvars.json" "${args[@]}" > "$dir/plan.log" 2>&1
+          "${tf[@]}" show -json "$plan" | .venv/bin/python scripts/plan_policy.py --scope "$SCOPE" > "$dir/policy.log"
+          "${tf[@]}" apply "$plan" > "$dir/apply.log" 2>&1

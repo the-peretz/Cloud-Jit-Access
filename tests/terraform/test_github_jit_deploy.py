@@ -578,16 +578,12 @@ def test_every_github_function_is_pinned_to_an_explicit_image_digest():
     Asserted per function and comment-free, so a digest on one function
     cannot vouch for a tag on another.
     """
-    # Plan 3 Task 1 collapsed github_jit_image_digest into var.image_digest
-    # and deleted the shared `local.github_jit_image` indirection: each
-    # function now references var.image_digest directly in its own
-    # image_uri expression, so there is no shared local left to check
-    # separately -- the per-function assertion below is the whole test.
     for function in GITHUB_FUNCTIONS:
         block = _function_block(function)
         image = next(line.strip() for line in block.splitlines() if line.strip().startswith("image_uri"))
 
-        assert "@${var.image_digest}" in image, f"{function} is not digest-pinned: {image}"
+        assert "@${coalesce(var.github_jit_image_digest, var.image_digest)}" in image, function
+        assert re.search(r"count\s*=\s*var.flag_github_jit_workers_enabled", block), function
         assert ":latest" not in image, f"{function} still deploys by tag: {image}"
         assert "local.github_jit_image" not in image, f"{function} still indirects through the deleted local: {image}"
 
@@ -601,11 +597,6 @@ def test_the_image_digest_variable_rejects_a_tag():
     is not, and the ``@`` comes from the interpolation. That is the "guard
     pointed at one door of two" shape, so the second door is closed here.
 
-    Task 1 collapsed ``github_jit_image_digest`` into ``var.image_digest``
-    (Plan 2 Task 12); the null default is deliberate (the PR workflow's
-    ``-var image_digest=...`` requires the variable declared, and the guard
-    tests in test_github_jit_config_guard.py plan the inert configuration
-    with no digest at all), so this checks ``default = null``, not "".
     """
     block = _no_comments(_variable_block("image_digest"))
 

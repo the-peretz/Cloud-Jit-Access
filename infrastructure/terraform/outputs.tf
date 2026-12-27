@@ -153,7 +153,7 @@ output "github_jit_rollout_flags" {
     # Stated as data rather than left implicit: cleanup reads NEITHER intake
     # flag, so turning both off does not stop revocation.
     cleanup_gated_by_intake_flags = false
-    image_digest                  = var.image_digest
+    image_digest                  = var.github_jit_image_digest != null ? var.github_jit_image_digest : var.image_digest
   }
 }
 

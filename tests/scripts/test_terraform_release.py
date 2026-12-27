@@ -43,3 +43,11 @@ def test_invalid_promotion_stops_before_alias_access(clients, monkeypatch, key, 
     with pytest.raises(adapter.release.ReleaseError):
         adapter.promote()
     clients.get_alias.assert_not_called()
+
+
+@pytest.mark.parametrize("version", ["$LATEST", "0", "01", "1\n", None])
+def test_invalid_publish_version_stops_before_alias_access(clients, monkeypatch, version):
+    monkeypatch.setenv("JIT_RELEASE_VERSIONS", json.dumps({adapter.release.MAIN: version}))
+    with pytest.raises(adapter.release.ReleaseError):
+        adapter.promote()
+    clients.get_alias.assert_not_called()

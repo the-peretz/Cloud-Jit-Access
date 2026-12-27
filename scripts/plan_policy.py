@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import dataclass
 
@@ -155,13 +156,114 @@ def _constant_value(resource: dict, attribute: str):
     return expr.get("constant_value")
 
 
-#: `_rule_image_uri_unpinned` accepts any of these as "pinned enough".
-#:
-#: Plan 3 Task 1 collapsed `github_jit_image_digest` into `var.image_digest`
-#: and deleted the `local.github_jit_image` indirection: every shared-image
-#: Lambda, GitHub JIT included, now references `var.image_digest` directly in
-#: its own `image_uri` expression, so there is exactly one accepted reference.
+# All image expressions retain the shared fallback. Only worker expressions may override it.
 PINNED_IMAGE_REFERENCES = frozenset({"var.image_digest"})
+GITHUB_WORKERS = frozenset(
+    f"aws_lambda_function.github_{name}"
+    for name in (
+        "authority",
+        "grant_worker",
+        "revoke_worker",
+        "sync",
+        "reconcile",
+        "broker_grant",
+        "broker_revoke",
+        "broker_sync",
+    )
+)
+
+
+WORKER_INSTANCES = frozenset(f"{name}[0]" for name in GITHUB_WORKERS)
+
+
+def _contains_unknown(value) -> bool:
+    if isinstance(value, dict):
+        return any(_contains_unknown(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_contains_unknown(v) for v in value)
+    return value is True
+
+
+def _worker_image_only(item: dict, digest: str) -> bool:
+    if item.get("address") not in WORKER_INSTANCES:
+        return False
+    if item.get("type") != "aws_lambda_function" or _actions(item) != ["update"]:
+        return False
+    change = item["change"]
+    before, after = change["before"], change["after"]
+    repository, sep, old = before.get("image_uri", "").partition("@")
+    if not repository or not sep or old == digest or after.get("image_uri") != f"{repository}@{digest}":
+        return False
+    # Only computed provider metadata may become unknown during a code update.
+    computed = {
+        "last_modified",
+        "source_code_size",
+        "code_sha256",
+        "qualified_arn",
+        "qualified_invoke_arn",
+        "version",
+        "signing_job_arn",
+        "signing_profile_version_arn",
+    }
+    for key in (before.keys() | after.keys() | change.get("after_unknown", {}).keys()) - computed:
+        if _contains_unknown(change.get("after_unknown", {}).get(key)) or (
+            key != "image_uri" and before.get(key) != after.get(key)
+        ):
+            return False
+    return True
+
+
+def release_scope(plan: dict, scope: str) -> list[Violation]:
+    """Reject incomplete plans and isolate worker releases inside the shared state."""
+    if plan.get("errored") or not plan.get("complete", True) or plan.get("deferred_changes"):
+        return [Violation("release_scope", "plan", "incomplete plan")]
+    if scope == "platform":
+        for item in plan["resource_changes"]:
+            if item.get("type") != "aws_lambda_function" or _actions(item) == ["delete"]:
+                continue
+            change = item["change"]
+            old = (change.get("before") or {}).get("image_uri")
+            after = change.get("after") or {}
+            new = after.get("image_uri")
+            if _is_unknown(item, "image_uri") or (
+                (old or new or after.get("package_type") == "Image")
+                and not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", new or "")
+            ):
+                return [Violation("release_scope", item["address"], "expected immutable resolved image")]
+            if item.get("address") in WORKER_INSTANCES and old and old != new:
+                return [
+                    Violation("release_scope", item["address"], "pin current worker digest before platform release")
+                ]
+        return []
+    if plan.get("resource_drift"):
+        return [Violation("release_scope", "plan", "reconcile drift before a worker release")]
+    digest = plan.get("variables", {}).get("github_jit_image_digest", {}).get("value")
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest or ""):
+        return [Violation("release_scope", "plan", "missing immutable worker override")]
+    updates = 0
+    for item in plan["resource_changes"]:
+        if item.get("previous_address") or item.get("change", {}).get("importing"):
+            return [Violation("release_scope", "plan", "state migration")]
+        if _actions(item) == ["no-op"] or (item.get("mode") == "data" and _actions(item) == ["read"]):
+            continue
+        if not _worker_image_only(item, digest):
+            return [Violation("release_scope", item.get("address", "?"), "expected worker image update only")]
+        updates += 1
+    for name, change in plan.get("output_changes", {}).items():
+        if change["actions"] == ["no-op"]:
+            continue
+        before = change.get("before") or {}
+        if (
+            name != "github_jit_rollout_flags"
+            or change["actions"] != ["update"]
+            or change.get("after") != {**before, "image_digest": digest}
+            or _contains_unknown(change.get("after_unknown"))
+        ):
+            return [Violation("release_scope", name, "unrelated output change")]
+    if not updates:
+        return [Violation("release_scope", "plan", "no worker image updates")]
+    return []
+
 
 #: Functions deliberately outside the shared-image digest contract, with the
 #: reason each is exempt. EMPTY since the debug-agent (the one function that
@@ -202,7 +304,9 @@ def _rule_image_uri_unpinned(plan: dict, legacy_image_uri: str) -> tuple[list[Vi
         if address in IMAGE_URI_EXEMPT_FUNCTIONS:
             exempt.append((address, IMAGE_URI_EXEMPT_FUNCTIONS[address]))
             continue
-        if not PINNED_IMAGE_REFERENCES & set(_references(resource, "image_uri")):
+        references = set(_references(resource, "image_uri"))
+        override = "var.github_jit_image_digest" in references
+        if not PINNED_IMAGE_REFERENCES & references or (override and address not in GITHUB_WORKERS):
             found.append(
                 Violation(
                     "image_uri_unpinned",
@@ -383,6 +487,7 @@ def evaluate(plan: dict, *, legacy_image_uri: str = "fail", legacy_pc_on_alias: 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scope", choices=("platform", "github-jit"))
     parser.add_argument("--plan-json", help="path to `terraform show -json` output; default stdin")
     parser.add_argument(
         "--legacy-image-uri",
@@ -420,11 +525,13 @@ def main(argv: list[str] | None = None) -> int:
     except json.JSONDecodeError as exc:
         print(f"plan_policy: unusable input: invalid JSON: {exc}", file=sys.stderr)
         return 2
-    if not isinstance(plan, dict) or "resource_changes" not in plan:
+    if not isinstance(plan, dict) or not isinstance(plan.get("resource_changes"), list):
         print("plan_policy: unusable input: missing 'resource_changes'", file=sys.stderr)
         return 2
 
     violations = evaluate(plan, legacy_image_uri=args.legacy_image_uri, legacy_pc_on_alias=args.legacy_pc_on_alias)
+    if args.scope:
+        violations.extend(release_scope(plan, args.scope))
     # Re-run just this one rule to get the exempt list `evaluate()` does not
     # surface (see its docstring) -- the violations it returns are identical
     # to what's already folded into `violations` above; only `_exempt` is new.
@@ -439,9 +546,7 @@ def main(argv: list[str] | None = None) -> int:
         # problem again (P3-R27, Task 10 review I2).
         print(f"exempt: {address} ({reason})")
     if blocking:
-        print(
-            f"\n{len(blocking)} plan-policy violation(s). Review the blocked resources before applying."
-        )
+        print(f"\n{len(blocking)} plan-policy violation(s). Review the blocked resources before applying.")
         return 1
     if warnings:
         noun = "warning" if len(warnings) == 1 else "warnings"

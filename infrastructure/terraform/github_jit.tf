@@ -1,3 +1,14 @@
+variable "github_jit_image_digest" {
+  description = "Optional immutable worker image in the app repository. Defaults to the platform digest."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.github_jit_image_digest == null || can(regex("^sha256:[0-9a-f]{64}$", var.github_jit_image_digest))
+    error_message = "Supply a lowercase sha256 digest or omit the worker override."
+  }
+}
+
 
 # ---------------------------------------------------------------------------
 # Table names, for environment variables in other files
@@ -1926,7 +1937,7 @@ resource "aws_lambda_function" "github_broker_grant" {
   function_name = "${var.project_name}-github-broker-grant"
   role          = aws_iam_role.github_broker_grant_exec.arn
   package_type  = "Image"
-  image_uri     = "${aws_ecr_repository.app.repository_url}@${var.image_digest}"
+  image_uri     = "${aws_ecr_repository.app.repository_url}@${coalesce(var.github_jit_image_digest, var.image_digest)}"
   timeout       = 30
   memory_size   = 256
 
@@ -1966,7 +1977,7 @@ resource "aws_lambda_function" "github_broker_revoke" {
   function_name = "${var.project_name}-github-broker-revoke"
   role          = aws_iam_role.github_broker_revoke_exec.arn
   package_type  = "Image"
-  image_uri     = "${aws_ecr_repository.app.repository_url}@${var.image_digest}"
+  image_uri     = "${aws_ecr_repository.app.repository_url}@${coalesce(var.github_jit_image_digest, var.image_digest)}"
   timeout       = 30
   memory_size   = 256
 
@@ -1995,7 +2006,7 @@ resource "aws_lambda_function" "github_broker_sync" {
   function_name = "${var.project_name}-github-broker-sync"
   role          = aws_iam_role.github_broker_sync_exec.arn
   package_type  = "Image"
-  image_uri     = "${aws_ecr_repository.app.repository_url}@${var.image_digest}"
+  image_uri     = "${aws_ecr_repository.app.repository_url}@${coalesce(var.github_jit_image_digest, var.image_digest)}"
   timeout       = 30
   memory_size   = 256
 
@@ -2037,7 +2048,7 @@ resource "aws_lambda_function" "github_sync" {
   function_name = "${var.project_name}-github-sync"
   role          = aws_iam_role.github_sync_exec.arn
   package_type  = "Image"
-  image_uri     = "${aws_ecr_repository.app.repository_url}@${var.image_digest}"
+  image_uri     = "${aws_ecr_repository.app.repository_url}@${coalesce(var.github_jit_image_digest, var.image_digest)}"
 
   # BOUNDED ON BOTH SIDES, and the bounds are asserted from Python rather than
   # chosen here. Lower: GitHubApiClient anchors monotonic() +
@@ -2233,7 +2244,7 @@ resource "aws_lambda_function" "github_authority" {
   function_name = "${var.project_name}-github-authority"
   role          = aws_iam_role.github_authority_exec.arn
   package_type  = "Image"
-  image_uri     = "${aws_ecr_repository.app.repository_url}@${var.image_digest}"
+  image_uri     = "${aws_ecr_repository.app.repository_url}@${coalesce(var.github_jit_image_digest, var.image_digest)}"
 
   # SHORT ON PURPOSE. This function performs no GitHub call: it reads
   # protected state, re-evaluates policy, claims the intent in one
@@ -2382,7 +2393,7 @@ resource "aws_lambda_function" "github_grant_worker" {
   function_name = "${var.project_name}-github-grant-worker"
   role          = aws_iam_role.github_grant_worker_exec.arn
   package_type  = "Image"
-  image_uri     = "${aws_ecr_repository.app.repository_url}@${var.image_digest}"
+  image_uri     = "${aws_ecr_repository.app.repository_url}@${coalesce(var.github_jit_image_digest, var.image_digest)}"
 
   # BOUNDED BY THE QUEUE, NOT CHOSEN. GitHubApiClient anchors
   # monotonic() + worker_timeout_seconds (30) at construction, so a Lambda
@@ -2529,7 +2540,7 @@ resource "aws_lambda_function" "github_revoke_worker" {
   function_name = "${var.project_name}-github-revoke-worker"
   role          = aws_iam_role.github_revoke_worker_exec.arn
   package_type  = "Image"
-  image_uri     = "${aws_ecr_repository.app.repository_url}@${var.image_digest}"
+  image_uri     = "${aws_ecr_repository.app.repository_url}@${coalesce(var.github_jit_image_digest, var.image_digest)}"
 
   # BOUNDED BY THE QUEUE, NOT CHOSEN -- the same relationship the grant worker
   # carries, and pinned by a test that reads BOTH numbers from source.
@@ -2831,7 +2842,7 @@ resource "aws_lambda_function" "github_reconcile" {
   function_name = "${var.project_name}-github-reconcile"
   role          = aws_iam_role.github_reconciliation_exec.arn
   package_type  = "Image"
-  image_uri     = "${aws_ecr_repository.app.repository_url}@${var.image_digest}"
+  image_uri     = "${aws_ecr_repository.app.repository_url}@${coalesce(var.github_jit_image_digest, var.image_digest)}"
 
   # Bounded above by the schedule interval for the same reason the sync
   # function is: with reserved_concurrent_executions = 1, a pass that outlived

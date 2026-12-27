@@ -1,4 +1,4 @@
-"""Spec 4.2: ONE digest variable governs every shared-image Lambda.
+"""Spec 4.2: Shared digest with an optional worker override.
 
 Uses tests/terraform/_hcl.py's quote/heredoc-aware helpers rather than a
 naive comment stripper: github_jit.tf contains ARN globs like
@@ -43,29 +43,50 @@ def test_exactly_one_image_digest_variable_is_declared():
     assert re.search(r"default\s*=\s*null", block), "the null default is deliberate and must remain"
 
 
-def test_old_jit_digest_variable_is_gone():
-    assert 'variable "github_jit_image_digest"' not in ALL_TF
-    assert "var.github_jit_image_digest" not in ALL_TF
-
-
-def test_the_shared_local_is_gone_and_jit_functions_reference_var_image_digest_directly():
-    """The old `local.github_jit_image` indirection is deleted (controller
-    ruling): with `image_digest` defaulting to null, an unconditional local
-    interpolating it would error at plan time even when count-gated to zero,
-    because a `locals` block is evaluated regardless of downstream `count`.
-    Each JIT function's `image_uri` therefore references `var.image_digest`
-    directly rather than through a shared local."""
-    assert "local.github_jit_image" not in ALL_TF
-    assert "github_jit_image = (" not in GITHUB_JIT
-
-    assert len(GITHUB_FUNCTION_IMAGE_URI_LINES) == 8, GITHUB_FUNCTION_IMAGE_URI_LINES
+def test_worker_override_is_optional_and_validated():
+    block = variable_block(GITHUB_JIT, "github_jit_image_digest")
+    assert re.search(r"default\s*=\s*null", block)
+    assert "var.github_jit_image_digest == null" in block
+    assert "^sha256:[0-9a-f]{64}$" in block
+    assert len(GITHUB_FUNCTION_IMAGE_URI_LINES) == 8
     for line in GITHUB_FUNCTION_IMAGE_URI_LINES:
-        assert "@${var.image_digest}" in line, line
-        assert ":latest" not in line, line
+        assert "@${coalesce(var.github_jit_image_digest, var.image_digest)}" in line
+    assert "local.github_jit_image" not in ALL_TF
 
 
-def test_plan_policy_pinned_references_drops_the_dead_local():
-    from scripts.plan_policy import PINNED_IMAGE_REFERENCES
+def test_disabled_and_enabled_worker_values(tmp_path):
+    """Evaluate the shipped interpolation offline using a count-gated built-in resource."""
+    import shutil
+    import subprocess
 
-    assert "local.github_jit_image" not in PINNED_IMAGE_REFERENCES
-    assert "var.image_digest" in PINNED_IMAGE_REFERENCES
+    import pytest
+
+    if not shutil.which("terraform"):
+        pytest.skip("Terraform unavailable")
+    expression = GITHUB_FUNCTION_IMAGE_URI_LINES[0].split("@", 1)[1].rstrip('"')
+    (tmp_path / "main.tf").write_text(
+        'variable "image_digest" { default = null }\n'
+        + 'variable "github_jit_image_digest" {'
+        + variable_block(GITHUB_JIT, "github_jit_image_digest")
+        + "}\n"
+        + 'variable "enabled" { default = false }\n'
+        + 'resource "terraform_data" "worker" {\n count = var.enabled ? 1 : 0\n input = "'
+        + expression
+        + '"\n}\n'
+        + 'output "images" { value = terraform_data.worker[*].input }\n'
+    )
+    shared, override = ("sha256:" + c * 64 for c in "ab")
+    for args, expected in [
+        ([], "images = []"),
+        (["-var=enabled=true", f"-var=image_digest={shared}"], shared),
+        (["-var=enabled=true", f"-var=image_digest={shared}", f"-var=github_jit_image_digest={override}"], override),
+    ]:
+        result = subprocess.run(
+            ["terraform", "plan", "-input=false", "-no-color", *args],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        assert expected in result.stdout

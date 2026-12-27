@@ -1,0 +1,100 @@
+name: Recover a published Lambda
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [rollback, break-glass]
+        required: true
+      function:
+        type: choice
+        options: [main, api, slack-boundary, grant-worker, agent-vend, revoke, gcp-lane, oci-lane]
+        required: true
+      version:
+        description: Published version (break-glass must match the Terraform output)
+        type: string
+        required: true
+      reason:
+        description: Incident reference
+        type: string
+        required: true
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: platform-production
+  cancel-in-progress: false
+jobs:
+  recover:
+    if: >-
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      vars.PLATFORM_RELEASE_ENABLED == 'true' &&
+      (inputs.operation == 'rollback' ||
+       (inputs.operation == 'break-glass' && vars.BREAK_GLASS_ENABLED == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    environment: ${{ inputs.operation == 'break-glass' && 'emergency-production' || 'rollback-production' }}
+    env:
+      OPERATION: ${{ inputs.operation }}
+      FUNCTION: ${{ inputs.function }}
+      VERSION: ${{ inputs.version }}
+      REASON: ${{ inputs.reason }}
+      JIT_RELEASE_PROJECT: ${{ vars.RELEASE_PROJECT }}
+      JIT_RELEASE_MAIN: ${{ vars.RELEASE_MAIN }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate single recovery target
+        run: |
+          [[ "$VERSION" =~ ^[1-9][0-9]*$ ]]
+          [[ "$REASON" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,100}$ ]]
+          case "$FUNCTION" in
+            main) target="${JIT_RELEASE_MAIN:?}" ;;
+            api|slack-boundary|grant-worker|agent-vend|revoke|gcp-lane|oci-lane) target="${JIT_RELEASE_PROJECT:?}-$FUNCTION" ;;
+            *) exit 1 ;;
+          esac
+          [[ "$target" =~ ^[a-zA-Z0-9_-]{1,64}$ && -n "$JIT_RELEASE_PROJECT" ]]
+          echo "TARGET=$target" >> "$GITHUB_ENV"
+      - run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install boto3==1.43.44
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        if: inputs.operation == 'break-glass'
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: ${{ vars.RELEASE_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Verify deployment account
+        env:
+          EXPECTED_ACCOUNT: ${{ vars.RELEASE_ACCOUNT_ID }}
+        run: |
+          [[ "$EXPECTED_ACCOUNT" =~ ^[0-9]{12}$ ]]
+          [[ $(aws sts get-caller-identity --query Account --output text) == "$EXPECTED_ACCOUNT" ]]
+      - name: Roll back with readiness checks
+        if: inputs.operation == 'rollback'
+        run: .venv/bin/python scripts/release.py rollback --function "$TARGET" --to-version "$VERSION" --reason "$REASON"
+      - name: Emergency shift to the recorded publication without hooks
+        if: inputs.operation == 'break-glass'
+        shell: bash
+        env:
+          BACKEND: ${{ secrets.RELEASE_BACKEND_HCL }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          printf '%s' "${BACKEND:?}" > "$dir/backend.hcl"
+          unset BACKEND
+          tf=(terraform -chdir=infrastructure/terraform)
+          "${tf[@]}" init -input=false -lockfile=readonly -backend-config="$dir/backend.hcl"
+          "${tf[@]}" output -json release_versions > "$dir/versions"
+          "${tf[@]}" output -json release_aliases > "$dir/aliases"
+          jq -e '.[env.TARGET] == env.VERSION' "$dir/versions"
+          jq -e '.[env.TARGET] == "live"' "$dir/aliases"
+          .venv/bin/python scripts/release.py record-aliases --functions "$TARGET" --out "$dir/before"
+          .venv/bin/python scripts/release.py deploy --only "$TARGET" --no-hooks --reason "$REASON" \
+            --before-json "$dir/before" --versions-json "$dir/versions" --aliases-json "$dir/aliases"
