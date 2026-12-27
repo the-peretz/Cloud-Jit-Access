@@ -60,6 +60,8 @@ terraform -chdir=infrastructure/terraform output -raw slack_app_manifest
 
 ## Identity and Slack
 
+See [Identity setup](wiki/Identity-setup.md) for the optional administrator wizard. Terraform defines the initial provider and trusted issuers. Keep the original provider and its secret available for recovery.
+
 Register a confidential upstream client with `https://<api-domain>/oauth/callback`. The public spa-console callback is `https://<site-domain>/auth/callback`. Set identity in terraform.tfvars with HTTPS endpoints and an issuer matching the upstream tokens. Use mode = "jumpcloud" for compatibility. The generic broker uses client_secret_post and RS256. Require a trustworthy email and boolean verified claim. Test legacy authentication, SCIM and deprovisioning separately.
 
 Provision SecureStrings through a private secret manager workflow outside Terraform. The default broker_secret_path is /cloud-access-bot/jumpcloud-broker-client-secret for either mode. Import the rendered Slack manifest into the intended workspace, verify the team ID and install the app. Store slack-bot-token and slack-signing-secret under /cloud-access-bot/. Invite the bot to the configured private approval channel. Confirm alert subscriptions. Test direct origin restrictions and switch api_edge_origin_verify_mode to enforce after verification.

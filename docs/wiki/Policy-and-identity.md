@@ -4,6 +4,8 @@
 
 ## Establish the identity
 
+Use [Identity setup](Identity-setup.md) for the administrator sign-in wizard, SCIM tokens, directory membership and recovery.
+
 Configure the upstream identity provider and verified email claim through `identity` in the [platform inputs](../../infrastructure/terraform/terraform.tfvars.example). The console uses a public OAuth client. A confidential broker handles the upstream exchange. Keep its client secret in the configured SSM SecureString.
 
 Use separate pilot identities for the requester and reviewer. Confirm email and Slack user mappings independently. If using SCIM, test group membership, removal and deactivation before relying on directory groups in rules. The [setup guide](../setup.md) lists the callback URLs and administrator bootstrap steps.

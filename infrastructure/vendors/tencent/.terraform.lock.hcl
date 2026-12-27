@@ -5,6 +5,7 @@ provider "registry.terraform.io/tencentcloudstack/tencentcloud" {
   version     = "1.83.51"
   constraints = "~> 1.0"
   hashes = [
+    "h1:DLnT7zQ5olRl8x4WscG2GDlS10V6rAYRMXgvoQKpjU0=",
     "h1:nYfTHZ1HIyfCqk55wkznF9DF3PalXrO3KhiNTDld5zw=",
     "zh:00b7624380270c57c3ac389fa5feb1e1e1bc3a659ab600ea47683fb25603c728",
     "zh:0e4adfa0a2a6d5a0b6bab99d972afce9449814e9db34e95d85960a3daff5640a",

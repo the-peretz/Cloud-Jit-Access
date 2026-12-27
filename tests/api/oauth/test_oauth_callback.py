@@ -237,3 +237,23 @@ class TestCallbackRejections:
         assert response.status_code == 400
         assert response.json()["error"] == "access_denied"
         exchanged.assert_not_called()
+
+
+@pytest.mark.parametrize("success,status", [(True, 200), (False, 400)])
+def test_setup_callback_never_issues_session(client, flow, exchanged, attached, success, status):
+    with patch("src.security.identity_console.finish_test", return_value=success) as verify:
+        response = client.get("/oauth/callback", params={"state":"setup.example", "code":"sample"})
+    assert response.status_code == status
+    assert response.headers["cache-control"] == "no-store"
+    assert "location" not in response.headers
+    verify.assert_called_once_with("setup.example", "sample")
+    flow.assert_not_called()
+    exchanged.assert_not_called()
+    attached.assert_not_called()
+
+
+def test_reject_login_started_before_provider_switch(client, flow, exchanged):
+    with patch("src.api.routers.oauth.get_broker_config",return_value={**BROKER, "console_revision":"new"}):
+        response = client.get("/oauth/callback", params={"state":STATE,"code":"sample"})
+    assert response.status_code == 400
+    exchanged.assert_not_called()

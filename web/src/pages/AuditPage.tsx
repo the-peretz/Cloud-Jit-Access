@@ -45,6 +45,8 @@ const DEFAULT_RANGE_DAYS = 7;
 const ACTOR_TYPE_BADGES: Record<string, string> = {
   system: "System",
   api_key: "API key",
+  scim: "SCIM",
+  oauth_user: "OAuth user",
 };
 
 /**

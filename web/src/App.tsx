@@ -11,6 +11,7 @@ import { RequestsPage } from "./pages/RequestsPage";
 import { RequestDetailPage } from "./pages/RequestDetailPage";
 import { ExplorerPage } from "./pages/ExplorerPage";
 import { AuditPage } from "./pages/AuditPage";
+import { IdentityPage } from "./pages/Identity";
 import { SettingsPage } from "./pages/Settings";
 import { WorkflowsPage } from "./pages/WorkflowsPage";
 import { McpPage } from "./pages/McpPage";
@@ -71,6 +72,7 @@ export default function App({ config }: { config: AppConfig }) {
                               GET /v1/api-keys is the actual authorization
                               boundary (403 not_authorized), not this route.
                             */}
+                            <Route path="identity" element={<IdentityPage />} />
                             <Route path="settings" element={<SettingsPage />} />
                             {/*
                               Same posture as /audit and /settings: the route

@@ -130,6 +130,8 @@ NOT_REQUIRED = {
         # trusted boundary, and process_scim_deprovision is app_revoke's
         # job. lambda.tf's own comment: "GITHUB_CATALOG_TABLE reappeared on
         # aws_lambda_function.main. That is still the wrong fix."
+        # Only the trusted identity boundary handles console setup and OIDC exchange.
+        "CONSOLE_OIDC_PATH",
         "API_KEYS_TABLE",
         "AUDIT_LOG_TABLE",
         "EVIDENCE_REPLAY_TABLE",

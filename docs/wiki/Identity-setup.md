@@ -1,0 +1,49 @@
+# Identity setup
+
+[Wiki home](Home.md) · [Policy and identity](Policy-and-identity.md) · [Operations](Operations.md)
+
+Open **Admin → Identity & access** in the console as a full administrator. Use **Sign-in** to manage OpenID Connect (OIDC). Use **Provisioning** to connect a directory with SCIM. They work independently. Signing in does not import a directory, and creating a SCIM token does not change sign-in.
+
+![The Identity and access page with an approved example issuer and an empty client secret field](../images/identity.png)
+
+## Before the first sign-in
+
+An operator configures the initial provider, its SSM secret reference and the first administrators during [Terraform installation](../setup.md). Keep this provider available for recovery. Existing deployments default to Terraform-managed sign-in. Directory provisioning is available without enabling console changes to OIDC.
+
+To let administrators configure a replacement through the browser, the operator approves exact issuers using the [Terraform identity inputs](../../infrastructure/terraform/identity_console.tf). This example uses a synthetic organization domain.
+
+```hcl
+console_oidc_issuers = {
+  "https://identity.example.com" = ["keys.example.com"]
+}
+```
+
+Use an empty list for an issuer that hosts all its own endpoints. Include additional **hostnames** only when needed for authorization, token exchange or signing keys. Trust only issuers authorized to assert verified email addresses for your organization. Check tenant boundaries and email ownership before adding an issuer. A matching email address can carry administrator access.
+
+## Connect and test OIDC
+
+1. In **Sign-in**, copy the redirect URI shown for your deployment into a confidential application at the identity provider. This is the API callback ending in `/oauth/callback`.
+2. Confirm the provider offers HTTPS discovery, authorization code flow, `client_secret_post`, RS256, and the `openid email profile` scopes. The console setup expects top-level `email` and boolean `email_verified` claims. Providers requiring custom claim names can use the Terraform configuration.
+3. Choose the approved issuer, enter the client ID and secret, and select **Start sign-in test**. The service reads the discovery document and checks the endpoint hosts. Starting another test replaces the pending one for this installation.
+4. Click **Verify in a new tab**. Sign in using the same administrator email within ten minutes. The test callback verifies the identity without issuing a platform session or switching providers.
+5. Return to **Sign-in** and click **Refresh status**. Check the issuer and client ID, then select **Activate verified provider**. This changes new sign-ins for everyone. Restart any sign-in already in progress.
+6. Keep the original session open. In a separate browser, verify sign-in for a second administrator and an ordinary user. Review the `config.identity_changed` event in the audit log.
+
+The console manages one active provider. It supports compatible OIDC discovery endpoints without vendor-specific presets. Verify your provider's tenant and claim behavior in a pilot.
+
+## Provision users and groups
+
+1. Open **Provisioning**. Copy the displayed SCIM base URL, including `/scim/v2`, without adding a trailing slash.
+2. Choose **Mint token**. Copy the one-time value into your identity provider's SCIM bearer token field. Keep the OIDC client secret separate.
+3. Assign one pilot user and one group to the connector. Start the push **at the identity provider**. Check the last push and user and group counts in the console.
+4. Open **Users** or **Groups** and select **Refresh directory** to reload stored records. Search by email, group name or identifier. Expand a row to inspect membership. This is a read-only view of the directory.
+5. Use **Settings → Access rules** to pair the synchronized group with the permitted accounts and roles. Test a removed membership and a deactivated user before enabling wider access.
+
+For rotation, mint a replacement token, update the connector, verify a successful push and revoke the old token. **View provisioning events** opens the audit log with the SCIM actor filter. Do not paste tokens into issues or screenshots.
+
+## Recovery and retention
+
+- **The test fails.** The active provider stays in place. Verify the redirect URI, exact issuer, approved hosts, client authentication method and email claims. Start a fresh test after correcting the configuration.
+- **The new provider fails after activation.** Use **Restore Terraform sign-in** from an existing administrator session after verifying the original credentials. If locked out, an operator can set `console_oidc_issuers = {}` and redeploy through the normal Terraform process.
+- **Credential retention.** Pending and active documents are SecureStrings under `/<project_name>/console-oidc/`. The ten-minute limit expires the test, not the stored parameter or its history. Restrict read and history permissions, rotate unused client secrets at the provider and retire obsolete parameters through your secret-retention process. Disabling the feature leaves the stored override in place. Review or remove it before re-enabling.
+- **Scope of change.** Switching providers does not revoke existing sessions, credentials or cloud assignments. Reconcile them separately when retiring a directory.

@@ -517,7 +517,7 @@ describe("ApiClient write surface is an exact allowlist (Phase 4)", () => {
   // their backend routes were deleted outright in Task 6, and
   // `getRuleset`/`updateRuleset` are their sole replacement. This narrows
   // the count from seventeen to THIRTEEN.
-  it("exposes exactly the sixteen declared write methods, nothing else", () => {
+  it("exposes exactly the seventeen declared write methods, nothing else", () => {
     // The exact PUBLIC allowlist. `post`/`put`/`delete` also match the
     // write-verb prefix but are the private transport helpers (TS `private`
     // is erased at runtime, so they are real own properties) — excluded
@@ -537,6 +537,7 @@ describe("ApiClient write surface is an exact allowlist (Phase 4)", () => {
         "revokeApiKey",
         "revokeGrant",
         "updateAutoApprove",
+        "updateIdentity",
         "createScimToken",
         "revokeScimToken",
         "createWorkflow",

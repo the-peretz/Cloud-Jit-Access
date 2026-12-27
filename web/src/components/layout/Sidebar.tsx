@@ -101,6 +101,13 @@ const NAV: NavItem[] = [
     icon: "M12 8v4l3 2M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18Z",
     adminOnly: true,
   },
+  {
+    to: "/identity",
+    group: "Admin",
+    label: "Identity & access",
+    icon: "M12 3 4 6v6c0 4 4 7 8 9 4-2 8-5 8-9V6l-8-3Zm-3 9 2 2 4-5",
+    adminOnly: true,
+  },
   // Admins and console role holders (any area at read or above). Each
   // Settings section still gates on its own level, and SettingsPage renders
   // nothing for a user with no area who navigates here directly.

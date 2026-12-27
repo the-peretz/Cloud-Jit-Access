@@ -70,3 +70,7 @@ initial_access = {
 # github_installation_id            = "100003"
 # github_app_private_key_secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:example"
 # flag_github_jit_workers_enabled   = true
+
+# Optional. Set exact organization issuers trusted to authenticate users.
+# Values list any additional trusted hosts for the provider's discovered endpoints.
+# console_oidc_issuers = { "https://identity.example.com" = [] }

@@ -112,15 +112,20 @@ def _oidc_config(settings: object) -> dict:
 def get_broker_public_config() -> dict:
     """The broker's NON-SECRET settings: everything /oauth/authorize needs.
 
-    Split from :func:`get_broker_config` deliberately. ``_get_ssm_secret``
-    builds an SSM client and calls ``get_parameter`` with NO caching
-    (``src/config.py`` caches ``get_config()``, not this), so folding the
-    secret fetch into the authorize path would mean a paid SSM round trip on
-    every single login -- for a value that path never uses, and that this
-    module's own tests assert never reaches the redirect URL. Only
-    /oauth/callback, which actually performs the confidential-client
-    exchange, pays for the secret.
+    The Terraform baseline keeps the secret separate until callback. In console
+    mode the boundary reads one encrypted document so settings and credentials
+    stay on the same revision. Only non-secret fields leave this helper.
     """
+    from src.security.identity_console import active_broker
+
+    try:
+        override = active_broker()
+    except Exception:
+        raise ApiError("server_error", _MISCONFIGURED, 500) from None
+    return override or _baseline_public_config()
+
+
+def _baseline_public_config():
     settings = get_config_value("oidc_broker")
     if settings is not None:
         try:
@@ -150,8 +155,13 @@ def get_broker_public_config() -> dict:
 def get_broker_config() -> dict:
     """The public settings PLUS the client secret, for the /oauth/callback
     exchange only. Every field required."""
-    public = get_broker_public_config()
+    from src.security.identity_console import active_broker
+
     try:
+        override = active_broker(secret=True)
+        if override:
+            return override
+        public = _baseline_public_config()
         if public.get("provider") == "oidc":
             client_secret = _get_ssm_secret("SSM_OIDC_BROKER_CLIENT_SECRET", "OIDC_BROKER_CLIENT_SECRET")
         else:

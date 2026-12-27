@@ -96,14 +96,15 @@ describe("AppShell", () => {
     // existing Audit log; Task 11 adds Workflows alongside both). "AI access"
     // is NOT among them: it is static documentation with no endpoint to 403,
     // so it counts toward both totals below.
-    it("shows seven nav items including Audit log, Settings and Workflows to an admin", async () => {
+    it("shows eight nav items including Identity & access to an admin", async () => {
       setMockIdentity(ME_ADMIN);
       shell("/");
       expect(await screen.findByRole("link", { name: "Audit log" })).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Identity & access" })).toBeInTheDocument();
       expect(screen.getByRole("link", { name: "Settings" })).toBeInTheDocument();
       expect(screen.getByRole("link", { name: "Workflows" })).toBeInTheDocument();
       const nav = screen.getByRole("navigation", { name: "Primary" });
-      expect(within(nav).getAllByRole("link")).toHaveLength(7);
+      expect(within(nav).getAllByRole("link")).toHaveLength(8);
     });
 
     it("hides Audit log, Settings and Workflows from a non-admin", async () => {
@@ -117,6 +118,7 @@ describe("AppShell", () => {
         expect(within(nav).getAllByRole("link")).toHaveLength(4);
       });
       expect(screen.queryByRole("link", { name: "Audit log" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: "Identity & access" })).not.toBeInTheDocument();
       expect(screen.queryByRole("link", { name: "Settings" })).not.toBeInTheDocument();
       expect(screen.queryByRole("link", { name: "Workflows" })).not.toBeInTheDocument();
     });
@@ -189,7 +191,7 @@ describe("AppShell", () => {
       setMockIdentity(ME_ADMIN);
       const admin = shell("/");
       await screen.findByRole("link", { name: "Audit log" });
-      expect(within(screen.getByRole("navigation", { name: "Primary" })).getAllByRole("link")).toHaveLength(7);
+      expect(within(screen.getByRole("navigation", { name: "Primary" })).getAllByRole("link")).toHaveLength(8);
       expectNoSandboxGroup();
       admin.unmount();
 
@@ -208,7 +210,7 @@ describe("AppShell", () => {
       const admin = shell("/");
       await screen.findByRole("link", { name: "All sandboxes" });
       let nav = screen.getByRole("navigation", { name: "Primary" });
-      expect(within(nav).getAllByRole("link")).toHaveLength(10);
+      expect(within(nav).getAllByRole("link")).toHaveLength(11);
       for (const eyebrow of ["Access", "Sandbox", "Admin"]) {
         expect(within(nav).getByText(eyebrow)).toBeInTheDocument();
       }
@@ -225,6 +227,7 @@ describe("AppShell", () => {
         "My sandbox",
         "All sandboxes",
         "Audit log",
+        "Identity & access",
         "Settings",
         "Workflows",
       ]);

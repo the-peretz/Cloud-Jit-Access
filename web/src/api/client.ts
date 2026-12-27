@@ -35,6 +35,20 @@ import type {
   SandboxLease,
 } from "../features/sandbox/types";
 
+export interface IdentitySettings {
+  issuer: string;
+  client_id: string;
+  redirect: string;
+  revision: string | null;
+  issuers: string[];
+  pending: { issuer: string; client_id: string; revision: string; verified: boolean } | null;
+}
+
+export interface IdentityDirectory {
+  users: { id: string; email: string | null; name: string | null; active: boolean }[];
+  groups: { id: string; name: string | null; members: string[] }[];
+}
+
 /**
  * `POST /v1/requests` body (routers/requests.py). `requester_email` is
  * admin-only — a non-admin naming anyone else is `403 not_authorized`; the
@@ -332,6 +346,23 @@ export class ApiClient {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.getAccessToken = options.getAccessToken;
     this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
+  }
+
+  getIdentity(): Promise<IdentitySettings> {
+    return this.get<IdentitySettings>("/v1/identity");
+  }
+
+  getDirectory(): Promise<IdentityDirectory> {
+    return this.get<IdentityDirectory>("/v1/identity/directory");
+  }
+
+  updateIdentity(input:
+    | { action: "test"; issuer: string; client_id: string; client_secret: string }
+    | { action: "activate"; revision: string; current: string | null }
+    | { action: "reset"; current: string; confirm: "RESTORE" }
+  ): Promise<{ url?: string; ok?: boolean }> {
+    const { action, ...body } = input;
+    return this.post(`/v1/identity/${action}`, body);
   }
 
   private async get<T>(path: string, options?: RequestOptions): Promise<T> {

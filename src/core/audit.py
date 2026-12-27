@@ -43,6 +43,7 @@ ACTIONS: frozenset[str] = frozenset(
         # would be silently un-audited in production while a mocked-emit test
         # still passes.
         "config.auto_approve_changed",
+        "config.identity_changed",
         # Phase 6 (SCIM + eligibility policy): src/api/scim/*, src/core/policies.py.
         # ACTIONS is a CLOSED allowlist and emit() silently drops anything absent
         # from it, so every SCIM mutation and policy mutation must be listed here

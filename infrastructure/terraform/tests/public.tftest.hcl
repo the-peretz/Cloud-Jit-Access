@@ -37,6 +37,10 @@ variables {
 run "private_defaults" {
   command = plan
   assert {
+    condition     = length(aws_iam_role_policy.console_identity) == 0
+    error_message = "Terraform-managed deployments must not grant console credential writes."
+  }
+  assert {
     condition     = !jsondecode(aws_s3_object.runtime.content).allowTestTokenInjection && jsondecode(aws_s3_object.runtime.content).apiBaseUrl == "https://api.example.com"
     error_message = "Only production console settings may be published."
   }
@@ -100,4 +104,23 @@ run "all_vendors" {
     condition     = length(local.initial_documents) == 7 && contains(keys(local.operator_settings), "jumpcloud_issuer") && !contains(keys(local.operator_settings), "oidc_broker")
     error_message = "Use the selected identity provider and initialize GitHub authority."
   }
+}
+
+run "console_identity" {
+  command = plan
+  variables {
+    console_oidc_issuers = { "https://id.example.com" = ["keys.example.com"] }
+  }
+  assert {
+    condition     = length(aws_iam_role_policy.console_identity) == 1 && length(jsondecode(aws_iam_role_policy.console_identity[0].policy).Statement[0].Resource) == 2
+    error_message = "Only the pending and active identity parameters should be managed by the trusted boundary."
+  }
+}
+
+run "reject_untrusted_issuer_format" {
+  command = plan
+  variables {
+    console_oidc_issuers = { "http://id.example.com" = [] }
+  }
+  expect_failures = [var.console_oidc_issuers]
 }

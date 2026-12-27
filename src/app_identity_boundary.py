@@ -615,6 +615,10 @@ def handle_web_request(event: dict) -> dict:
                 break
 
     credential = web_ingress.classify_credential(authorization)
+    route = web_ingress.normalize_route(path)
+    identity_route = route == "/v1/identity" or route.startswith("/v1/identity/")
+    if identity_route and credential != web_ingress.CREDENTIAL_HUMAN:
+        return _error_response(403, "not_authorized", "Console administrator required.")
 
     # TASK 23B: A GITHUB PATH IS NEVER FORWARDED, WHATEVER IT PRESENTED.
     #
@@ -721,12 +725,16 @@ def handle_web_request(event: dict) -> dict:
     if isinstance(identity, web_ingress.RateLimited):
         return _rate_limited_response()
     if identity is None:
-        if is_console_roles_path(path):
+        if identity_route or is_console_roles_path(path):
             return _error_response(401, "unauthorized", "The presented session could not be authenticated.")
         # Unauthenticatable: no assertion is minted, and the credential is
         # still stripped. The general API sees an anonymous request and its
         # own dependencies produce the usual 401.
         return _forward_web(web_ingress.strip_credentials(event))
+
+    if identity_route:
+        from src.security.identity_console import handle
+        return handle(event, identity, route)
 
     # Console roles: add the signed console:<area>:<level> scopes this person's roles grant.
     # Dark behind console.roles, per request, never raises, never touches admins/keys/agents.
@@ -3108,6 +3116,7 @@ MANIFEST = EntrypointManifest(
         "API_LAMBDA_ALIAS_ARN",
         "AUDIT_LOG_TABLE",
         "CONFIG_TABLE",
+        "CONSOLE_OIDC_PATH",
         "EVIDENCE_REPLAY_TABLE",
         "GITHUB_AUTHORITY_AUDIT_TABLE",
         "GITHUB_AUTHORITY_FUNCTION_NAME",

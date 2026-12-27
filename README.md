@@ -26,6 +26,12 @@ Imagine a developer needs to inspect a failed deployment in a staging account. T
 
 [Walk through a request](docs/wiki/Request-and-review.md) · [Understand rule order](docs/wiki/Policy-and-identity.md) · [Troubleshoot removal](docs/wiki/Operations.md)
 
+## Identity and directory management
+
+Administrators can use **Identity & access** to test an approved OIDC provider before activating it, issue and revoke SCIM tokens, and search synchronized users and group memberships. Terraform provides the initial sign-in configuration and controls which issuers the console can use.
+
+[Connect your identity provider](docs/wiki/Identity-setup.md) · [Review policy rules](docs/wiki/Policy-and-identity.md)
+
 ## What you can connect
 
 | Integration | What it manages |

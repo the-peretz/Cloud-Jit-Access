@@ -257,10 +257,22 @@ const AUDIT_ACTIONS: readonly string[] = [
   "sandbox.grant_retired_local",
   "sandbox.stale_processing_failed",
   "sandbox.lease_operator_resolved",
+  "config.identity_changed",
+  "scim.user_provisioned",
+  "scim.user_updated",
+  "scim.user_deactivated",
+  "scim.user_deleted",
+  "scim.group_created",
+  "scim.group_updated",
+  "scim.group_member_added",
+  "scim.group_member_removed",
+  "scim.group_deleted",
+  "scim.token_created",
+  "scim.token_revoked",
 ];
 
-/** `src/core/audit.py::ACTOR_TYPES` — exactly three; anything else is a 422. */
-const AUDIT_ACTOR_TYPES: readonly string[] = ["user", "system", "api_key"];
+/** `src/core/audit.py::ACTOR_TYPES`. */
+const AUDIT_ACTOR_TYPES: readonly string[] = ["user", "system", "api_key", "scim", "oauth_user"];
 
 /**
  * Action options for the audit filter select.
@@ -276,11 +288,13 @@ export const AUDIT_ACTION_OPTIONS: Array<{ value: string; label: string }> = AUD
   (action) => ({ value: action, label: humanizeAction(action) }),
 );
 
-/** "api_key" → "API key". Only three values, so the mapping is explicit. */
+/** "api_key" → "API key". */
 export const ACTOR_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "user", label: "User" },
   { value: "system", label: "System" },
   { value: "api_key", label: "API key" },
+  { value: "scim", label: "SCIM" },
+  { value: "oauth_user", label: "OAuth user" },
 ];
 
 /**

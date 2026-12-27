@@ -274,6 +274,8 @@ async def authorize(request: Request):
     # get_broker_config() would pay an uncached SSM get_parameter per login.
     broker = get_broker_public_config()
     jumpcloud_state = secrets.token_urlsafe(_STATE_BYTES)
+    if broker.get("console_revision"):
+        jumpcloud_state += "." + broker["console_revision"]
     jumpcloud_nonce = secrets.token_urlsafe(_STATE_BYTES)
 
     flow = create_flow(
@@ -368,6 +370,21 @@ async def callback(request: Request):
     # The flow_id IS the JumpCloud-leg state (see /oauth/authorize) -- 32 bytes
     # of secrets entropy, so this lookup is both the state check and a single
     # keyed GetItem with no index.
+    from src.security.identity_console import TEST_PREFIX, finish_test
+
+    if state.startswith(TEST_PREFIX):
+        from fastapi.responses import PlainTextResponse
+
+        try:
+            verified = finish_test(state, code)
+        except Exception:
+            verified = False
+        return PlainTextResponse(
+            "Sign-in verified. Return to Identity and refresh to review activation." if verified else
+            "Verification failed. Return to Identity and test again with the same administrator account.",
+            status_code=200 if verified else 400, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
+
     flow = get_flow(state)
     if flow is None:
         logger.warning("oauth callback with an unrecognized state")
@@ -380,6 +397,9 @@ async def callback(request: Request):
         return _oauth_error("invalid_request", "This login has already completed", 400)
 
     broker = get_broker_config()
+    # Never send an in-flight authorization code to a replacement provider.
+    if state.partition(".")[2] != broker.get("console_revision", ""):
+        return _oauth_error("invalid_request", "Sign-in settings changed. Please restart login.", 400)
     exchanged = exchange_code(code, broker=broker, redirect_uri=f"{get_api_base_url()}/oauth/callback")
     if not exchanged:
         return _oauth_error("invalid_request", "Login could not be completed", 400)

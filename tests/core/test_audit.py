@@ -35,6 +35,7 @@ class TestActionEnum:
                 "api_key.revoked",
                 # Phase 5 Task 8: PUT /v1/config/auto-approve.
                 "config.auto_approve_changed",
+                "config.identity_changed",
                 # Phase 6 (SCIM + eligibility policy): src/api/scim/*,
                 # src/core/policies.py. See TestPhase6Vocabulary below.
                 "scim.user_provisioned",

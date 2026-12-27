@@ -318,6 +318,7 @@ def test_every_env_var_the_boundary_requires_is_set_in_its_lambda_environment():
     modules = [
         "app_identity_boundary.py",
         "security/web_ingress.py",
+        "security/identity_console.py",
         "security/api_key_authority.py",
         "security/slack_ingress.py",
         "security/directory_ingress.py",

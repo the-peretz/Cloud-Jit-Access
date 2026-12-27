@@ -716,6 +716,18 @@ describe("AuditPage", () => {
         "sandbox.grant_retired_local",
         "sandbox.stale_processing_failed",
         "sandbox.lease_operator_resolved",
+        "config.identity_changed",
+        "scim.user_provisioned",
+        "scim.user_updated",
+        "scim.user_deactivated",
+        "scim.user_deleted",
+        "scim.group_created",
+        "scim.group_updated",
+        "scim.group_member_added",
+        "scim.group_member_removed",
+        "scim.group_deleted",
+        "scim.token_created",
+        "scim.token_revoked",
       ]);
     });
 
@@ -806,14 +818,14 @@ describe("AuditPage", () => {
       await waitFor(() => expect(urls.some((u) => u.includes("actor_type=system"))).toBe(true));
     });
 
-    it("offers exactly the three shipped actor types", async () => {
+    it("offers exactly the five shipped actor types", async () => {
       asAdmin();
       renderApp(<AuditPage />, { route: ROUTE });
       const select = await screen.findByLabelText<HTMLSelectElement>("Actor type");
       const values = Array.from(select.options)
         .map((o) => o.value)
         .filter(Boolean);
-      expect(values).toEqual(["user", "system", "api_key"]);
+      expect(values).toEqual(["user", "system", "api_key", "scim", "oauth_user"]);
     });
 
     it("drops an actor type outside the shipped vocabulary", async () => {

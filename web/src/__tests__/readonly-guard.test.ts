@@ -588,6 +588,7 @@ describe("Phase 4 writes funnel through one narrow, audited surface", () => {
         "revokeApiKey",
         "revokeGrant",
         "updateAutoApprove",
+        "updateIdentity",
         // Phase 6 Task 16: SCIM token lifecycle (the per-permission CRUD
         // that used to sit here, and Phase 7's posture write, were both
         // deleted in Task 10; see the removal note above).
@@ -642,7 +643,7 @@ describe("Phase 4 writes funnel through one narrow, audited surface", () => {
         "{create,update,delete,approve,deny,revoke}, or one reached via " +
         "this.post.bind/.call/.apply, would not appear in the name-based allowlist " +
         "above but WOULD move this count",
-    ).toBe(10);
+    ).toBe(11);
 
     // The SAME tripwire, over `this.delete` — the second transport helper
     // Task 13 added for `DELETE /v1/api-keys/{key_id}` (its 204-no-body
@@ -737,6 +738,7 @@ describe("Phase 4 writes funnel through one narrow, audited surface", () => {
         "revokeApiKey",
         "getAutoApprove",
         "updateAutoApprove",
+        "updateIdentity",
         // Phase 6 Task 16: SCIM token lifecycle. The per-permission LIST/
         // CREATE/UPDATE/DELETE used to sit here too — deleted in Task 10
         // (see the removal note on the write-methods test above), along
@@ -745,6 +747,8 @@ describe("Phase 4 writes funnel through one narrow, audited surface", () => {
         "createScimToken",
         "revokeScimToken",
         "getScimHealth",
+        "getIdentity",
+        "getDirectory",
         // Phase 6 Task 16b: the two ADMIN READS the rule editor needs
         // (GET /v1/scim/groups, GET /v1/admin/permissions) — RuleDialog now
         // reads both, same purpose the deleted per-permission policy dialog

@@ -5,6 +5,7 @@ provider "registry.terraform.io/aliyun/alicloud" {
   version     = "1.295.0"
   constraints = "~> 1.0"
   hashes = [
+    "h1:/KG5XRlP6URtQBO2fWQ8ZatinfWQKCZRg2FaffVa+hE=",
     "h1:mFVxMWd2yqWq8/QxR5LbTaYTu1d48vsSsrW9sWLIJ5I=",
     "zh:1102e64f861b71abbcafd58d94c588b18a96fa3a29f4513247c7c93c7a433cc3",
     "zh:206264d1c48a9a2c2d41c6b4785a38558f4b9b249f48b51b59fc2bdf6322a204",

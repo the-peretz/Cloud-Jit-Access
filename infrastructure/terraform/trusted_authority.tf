@@ -694,6 +694,8 @@ resource "aws_lambda_function" "slack_boundary" {
       # session for any human). Both moved off the general API role.
       WEB_ASSERTION_KEY_ID               = aws_kms_key.web_assertion.key_id
       SPA_ORIGIN                         = "https://${var.site_domain}"
+      CONSOLE_OIDC_ISSUERS               = jsonencode(var.console_oidc_issuers)
+      CONSOLE_OIDC_PATH                  = local.console_identity_path
       SSM_OIDC_BROKER_CLIENT_SECRET      = var.broker_secret_path
       SSM_JUMPCLOUD_BROKER_CLIENT_SECRET = var.broker_secret_path
       OAUTH_CLIENTS_TABLE                = aws_dynamodb_table.oauth_clients.name
