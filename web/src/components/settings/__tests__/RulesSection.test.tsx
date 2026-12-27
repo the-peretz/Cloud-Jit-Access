@@ -19,7 +19,7 @@ import { API_BASE, resetRuleset, setMockIdentity } from "../../../mocks/handlers
 import { ADMIN_PERMISSIONS, ME_ADMIN, ME_USER, RULESET } from "../../../mocks/data";
 import { RulesSection, moveRule } from "../RulesSection";
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 // Every rules route is admin-only, same as policies before it — the section
 // only ever mounts inside SettingsPage's own admin gate.
 beforeEach(() => setMockIdentity(ME_ADMIN));

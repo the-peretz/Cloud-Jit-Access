@@ -11,7 +11,7 @@ import { API_BASE, setMockIdentity } from "./handlers";
 import { server } from "./server";
 import { ME_ADMIN, ME_USER, REQUESTS } from "./data";
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
   server.resetHandlers();
   setMockIdentity(ME_USER);

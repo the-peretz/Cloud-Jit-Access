@@ -16,7 +16,7 @@ import { ME_ADMIN, ME_USER } from "../../mocks/data";
 import { CreateApiKeyDialog } from "../CreateApiKeyDialog";
 import { API_KEY_SCOPES } from "../../api/types";
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
   server.resetHandlers();
   setMockIdentity(ME_USER);

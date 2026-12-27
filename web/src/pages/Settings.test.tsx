@@ -22,7 +22,7 @@ import { API_KEYS, ME_ADMIN, ME_USER, meWithPermissions } from "../mocks/data";
 import type { ConsoleArea } from "../api/types";
 import { SettingsPage } from "./Settings";
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
   server.resetHandlers();
   setMockIdentity(ME_USER);

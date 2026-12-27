@@ -6,7 +6,7 @@ import { server } from "./server";
 import { ME_USER } from "./data";
 import { SANDBOX_LEASES, resetSandbox, setMockSandbox } from "./sandbox";
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
   server.resetHandlers();
   setMockIdentity(ME_USER);

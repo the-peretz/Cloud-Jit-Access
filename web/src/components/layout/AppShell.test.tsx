@@ -22,7 +22,7 @@ import {
 import { renderApp } from "../../test/render";
 import { AppShell } from "./AppShell";
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
   server.resetHandlers();
   // `identity` is module-level mutable state in the handlers; leaving it as

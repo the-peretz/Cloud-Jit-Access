@@ -28,7 +28,7 @@ const NO_TEAM_TEXT =
   "You're not in a team group in the directory, so a sandbox can't be tagged to a team. " +
   "Ask IT to add you to your Team-… group.";
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 beforeEach(() => setMockIdentity(ME_USER_SANDBOX));
 afterEach(() => {
   server.resetHandlers();

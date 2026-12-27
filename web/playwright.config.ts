@@ -26,6 +26,8 @@ export default defineConfig({
   reporter: process.env.CI ? "line" : "list",
   timeout: 30_000,
   use: {
+    // Use the complete Chromium bundle on macOS so GPU subprocesses can load ICU.
+    channel: process.platform === "darwin" ? "chromium" : undefined,
     baseURL: "http://127.0.0.1:4173",
     trace: "retain-on-failure",
     timezoneId: "UTC",

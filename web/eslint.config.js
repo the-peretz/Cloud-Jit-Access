@@ -60,7 +60,9 @@ export default [
     },
     rules: {
       ...tseslint.configs.recommended.rules,
-      ...reactHooks.configs.recommended.rules,
+      // Keep the two Hooks checks used before v7 added React Compiler diagnostics.
+      "react-hooks/rules-of-hooks": "error",
+      "react-hooks/exhaustive-deps": "warn",
       // TypeScript's own compiler already catches undefined identifiers/types
       // (ts(2304) & ts(2552)); no-undef produces false positives on ambient
       // DOM lib types (e.g. RequestInit) that eslint's `globals` list doesn't

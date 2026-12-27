@@ -16,7 +16,7 @@ import type { AccountSyncStatus } from "../../../api/types";
 import { ADMIN_PERMISSIONS_QUERY_KEY } from "../../../api/directory";
 import { AccountSyncSection } from "../AccountSyncSection";
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 beforeEach(() => setMockIdentity(ME_ADMIN));
 afterEach(() => {
   server.resetHandlers();

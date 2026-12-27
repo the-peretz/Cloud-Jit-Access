@@ -385,21 +385,22 @@ describe("mutation timeouts (F6)", () => {
       idempotencyKey: "stable-key",
     };
 
-    act(() => {
+    await act(async () => {
       result.current.mutate(args);
+      await vi.advanceTimersByTimeAsync(0);
     });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000);
     });
-    expect(result.current.isError).toBe(true);
+    await vi.waitFor(() => expect(result.current.isError).toBe(true));
+    expect((result.current.error as { code?: string }).code).toBe("request_timeout");
 
-    act(() => {
-      result.current.mutate(args);
-    });
     await act(async () => {
+      result.current.mutate(args);
       await vi.advanceTimersByTimeAsync(0);
     });
-    expect(result.current.isSuccess).toBe(true);
+    await vi.waitFor(() => expect(result.current.isSuccess).toBe(true));
 
     const keys = fetchImpl.mock.calls.map(([, init]) =>
       new Headers((init as RequestInit).headers).get("idempotency-key"),

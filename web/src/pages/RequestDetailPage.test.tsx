@@ -8,7 +8,7 @@ import { API_BASE } from "../mocks/handlers";
 import { RequestDetailPage } from "./RequestDetailPage";
 
 // MSW is not started globally (src/test/setup.ts is jest-dom + cleanup only).
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => server.resetHandlers());
 afterAll(() => server.close());
 

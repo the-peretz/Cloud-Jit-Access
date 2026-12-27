@@ -13,7 +13,7 @@ import { CONSOLE_ROLES_DOC, ME_ADMIN, ME_USER, meWithPermissions } from "../../.
 import { RolesSection } from "../RolesSection";
 import { SettingsPage } from "../../../pages/Settings";
 
-beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
+beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 beforeEach(() => setMockIdentity(ME_ADMIN));
 afterEach(() => {
   server.resetHandlers();
