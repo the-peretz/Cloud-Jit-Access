@@ -1,6 +1,6 @@
 # AWS Lambda Python 3.11 base image (linux/amd64)
 # Build with: docker build --platform linux/amd64 --provenance=false -t cloud-access-bot:latest .
-FROM public.ecr.aws/lambda/python:3.11
+FROM public.ecr.aws/lambda/python:3.15
 
 # Apply Amazon Linux fixes released since the Lambda base was built.
 RUN yum update -y && yum clean all
