@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; style-src 'self' 'unsafe-inline'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <title>Cloud JIT Access · Interactive demo</title>
+    <link rel="stylesheet" href="style.css" />
+    <link rel="icon" href="mark.svg" />
+    <script defer src="app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <strong
+          ><img src="mark.svg" alt="" width="34" height="34" />Cloud JIT
+          Access</strong
+        >
+        <nav aria-label="Dashboard"></nav>
+        <div class="tools">
+          <button id="theme" aria-label="Toggle color theme">☼</button>
+          <button id="tour">▷ &nbsp;Walkthrough</button>
+          <a href="https://github.com/the-peretz/Cloud-Jit-Access">GitHub ↗</a>
+        </div>
+      </div>
+    </header>
+    <main class="wrap">
+      <div class="line intro">
+        <div>
+          <small>Interactive demo · Synthetic data</small>
+          <h1></h1>
+          <div id="subtitle"></div>
+        </div>
+        <div class="tools">
+          <div id="range"></div>
+          <button class="primary" id="create">＋ Request access</button>
+        </div>
+      </div>
+      <section id="overview" aria-label="Activity summary"></section>
+      <section class="panel">
+        <div class="line top">
+          <h2 id="listTitle"></h2>
+          <button id="all">View all →</button>
+          <div id="filters">
+            <input
+              type="search"
+              placeholder="Search records"
+              aria-label="Search records"
+            /><select aria-label="Provider"></select>
+          </div>
+        </div>
+        <div id="records"></div>
+        <div class="line top" id="pagination"></div>
+      </section>
+      <footer class="line">
+        Simulation only · Changes stay in this tab until reload.<button
+          id="reset"
+        >
+          ↺ Reset demo
+        </button>
+      </footer>
+    </main>
+    <dialog aria-labelledby="title">
+      <button id="close" aria-label="Close">×</button>
+      <div id="content"></div>
+    </dialog>
+  </body>
+</html>
