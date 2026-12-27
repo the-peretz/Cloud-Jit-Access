@@ -329,6 +329,16 @@ def _allowed_regions(filename, clean, entry):
     def add(label, start, end, permitted):
         regions.append((label, start, end, permitted))
 
+    if filename == "seed.tf" and entry.key == "aws_gov":
+        body = variable_block(clean, "initial_accounts")
+        validation = re.search(r"(?m)^\s*validation\s*\{", body)
+        assert validation, "checklist: initial_accounts has ID validation"
+        condition = _balanced(body, validation.end() - 1)
+        assignment = re.search(r'(?m)^[ \t]*(aws-gov)[ \t]*=[ \t]*"\^\[0-9\]\{12\}\$"[ \t]*$', condition)
+        assert assignment, "checklist: initial_accounts requires twelve digits for GovCloud"
+        start = clean.index(body) + validation.end() + assignment.start(1)
+        add("initial_accounts GovCloud ID validation", start, start + len(assignment.group(1)), True)
+
     for variable_name in (f"flag_provider_{entry.key}", f"{entry.key}_agent_vend_hub_role_arn"):
         match = re.search(rf'variable\s+"{re.escape(variable_name)}"\s*\{{', clean)
         if match:

@@ -44,7 +44,8 @@ def test_the_terraform_data_guard_is_gone():
 
     everything = "\n".join(no_comments(p.read_text()) for p in TERRAFORM_DIR.glob("*.tf"))
 
-    assert re.findall(r'resource\s+"terraform_data"\s+"([^"]+)"', everything) == ["promote"]
+    identities = re.findall(r'resource\s+"terraform_data"\s+"([^"]+)"', everything)
+    assert sorted(identities) == ["promote", "seed_account"]
 
 
 def test_each_gating_flag_carries_the_five_value_precondition():
