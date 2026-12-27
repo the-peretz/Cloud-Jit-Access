@@ -22,7 +22,7 @@ import { ADMIN_PERMISSIONS_QUERY_KEY } from "../../api/directory";
 import { formatDateTime, formatRelative } from "../../lib/time";
 import type { AccountSyncProviderStatus } from "../../api/types";
 
-export function AccountSyncSection({ readOnly = false }: { readOnly?: boolean } = {}) {
+export function AccountSyncSection({ readOnly = false, confirmWrites = false }: { readOnly?: boolean; confirmWrites?: boolean } = {}) {
   const mutation = useCreateAccountSync();
   const requestedFloor = mutation.data?.requested_at ?? null;
   const status = useAccountSyncStatus({ requestedFloor });
@@ -79,7 +79,11 @@ export function AccountSyncSection({ readOnly = false }: { readOnly?: boolean } 
         <div className="flex flex-col items-end gap-1">
           <Button
             variant="outline"
-            onClick={() => mutation.mutate()}
+            onClick={() => {
+              if (!confirmWrites || window.confirm("Sync accounts, users and configured role catalogs for all enabled providers on " + window.location.host + "?")) {
+                mutation.mutate();
+              }
+            }}
             disabled={mutation.isPending || coolingDown}
           >
             {mutation.isPending ? "Queuing…" : "Sync now"}

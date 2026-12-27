@@ -108,6 +108,13 @@ const NAV: NavItem[] = [
     icon: "M12 3 4 6v6c0 4 4 7 8 9 4-2 8-5 8-9V6l-8-3Zm-3 9 2 2 4-5",
     adminOnly: true,
   },
+  {
+    to: "/platform",
+    group: "Admin",
+    label: "Platform",
+    icon: "M4 7h16M4 17h16M8 4v6m8 4v6",
+    adminOnly: true,
+  },
   // Admins and console role holders (any area at read or above). Each
   // Settings section still gates on its own level, and SettingsPage renders
   // nothing for a user with no area who navigates here directly.
@@ -182,7 +189,7 @@ export function Sidebar() {
           Cloud Access Console
         </div>
       </div>
-      <nav aria-label="Primary" className="flex-1 px-2.5 py-3">
+      <nav aria-label="Primary" className="flex-1 overflow-y-auto px-2.5 py-3">
         {groups.map(({ group, items: groupItems }, index) => (
           <div key={group} className={index === 0 ? undefined : "mt-4"}>
             <div

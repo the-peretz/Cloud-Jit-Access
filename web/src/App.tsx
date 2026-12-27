@@ -1,3 +1,4 @@
+import { PlatformPage } from "./pages/Platform";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router";
 import type { AppConfig } from "./config/runtime";
 import { AuthProvider } from "./auth/AuthProvider";
@@ -73,6 +74,7 @@ export default function App({ config }: { config: AppConfig }) {
                               boundary (403 not_authorized), not this route.
                             */}
                             <Route path="identity" element={<IdentityPage />} />
+                            <Route path="platform" element={<PlatformPage />} />
                             <Route path="settings" element={<SettingsPage />} />
                             {/*
                               Same posture as /audit and /settings: the route
