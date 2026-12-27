@@ -17,7 +17,7 @@ jobs:
       REPOSITORY: ${{ vars.IMAGE_REPOSITORY }}
       REGION: us-east-1
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Build reviewed source
@@ -27,7 +27,7 @@ jobs:
           [[ "$REPOSITORY" =~ ^[a-z0-9][a-z0-9._/-]+$ ]]
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
           docker build --platform linux/amd64 --provenance=false --build-arg GIT_SHA="$GITHUB_SHA" -t "lambda:sha-$GITHUB_SHA" .
-      - uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ vars.IMAGE_ROLE_ARN }}
           aws-region: us-east-1
