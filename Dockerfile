@@ -2,14 +2,18 @@
 # Build with: docker build --platform linux/amd64 --provenance=false -t cloud-access-bot:latest .
 FROM public.ecr.aws/lambda/python:3.11
 
+# Apply Amazon Linux fixes released since the Lambda base was built.
+RUN yum update -y && yum clean all
+
 # Install uv for fast dependency resolution. Fixed tag plus the multi-arch index
 # digest: uv < 0.13.4 bundles the compromised emSign ECC Root CA - G3
 # (GHSA-hq85-5cpj-mr62) and `latest` would follow whatever is pushed next.
 COPY --from=ghcr.io/astral-sh/uv:0.13.6@sha256:af22a52f5eafef3d78e551599d405c02df61919d18028f0cea8eda93bc9986d0 /uv /usr/local/bin/uv
 
-# Install Python dependencies into the Lambda task root
+# Remove build-only setuptools and its vendored dependencies after installation.
 COPY requirements.txt .
-RUN uv pip install --system --no-cache -r requirements.txt
+RUN uv pip install --system --no-cache -r requirements.txt \
+ && uv pip uninstall --system setuptools
 
 # Bake the git commit the image was built from, so the running function can
 # report it (deploy verifies live GIT_SHA == HEAD). Makefile passes --build-arg.

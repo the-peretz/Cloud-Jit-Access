@@ -70,3 +70,10 @@ def test_every_setup_uv_step_pins_a_uv_above_the_emsign_g3_advisory():
 
     if not checked:
         assert "python -m pip install" in (Path(__file__).resolve().parents[2] / ".github/workflows/checks.yml").read_text()
+
+
+def test_lambda_image_patches_amazon_linux_and_removes_vendored_build_tools():
+    dockerfile = DOCKERFILE.read_text().replace("\\\n", " ")
+    assert "FROM public.ecr.aws/lambda/python:3.11\n" in dockerfile
+    assert re.search(r"^RUN yum update -y\s+&& yum clean all", dockerfile, re.MULTILINE)
+    assert re.search(r"uv pip install [^\n]+&& uv pip uninstall --system setuptools", dockerfile)
