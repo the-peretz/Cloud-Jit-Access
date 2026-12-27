@@ -190,21 +190,20 @@ def test_staged_release_must_match(dist, monkeypatch, tmp_path):
     metadata = {"name": asset.name, "digest": "sha256:" + hashlib.sha256(asset.read_bytes()).hexdigest()}
     release = {"tag_name": VERSION, "draft": True, "target_commitish": SHA, "assets": [metadata]}
     branch = {"commit": {"sha": SHA}, "protected": True}
-    responses = {"tags": [], "releases": [release], "branches/main": branch}
 
     def api(path):
         if path.startswith("actions/"):
             return {"workflow_runs": [{"head_sha": SHA, "conclusion": "success"}]}
-        return responses[path]
+        return {"tags": [], "releases": [release], "branches/main": branch}[path]
 
     monkeypatch.setattr(dist, "api", api)
     dist.gate(VERSION, SHA, [asset])
     branch["commit"]["sha"] = "b" * 40
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Protected main has moved or lost protection"):
         dist.gate(VERSION, SHA, [asset])
     branch["commit"]["sha"] = SHA
     asset.write_bytes(b"changed")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Draft asset digest mismatch"):
         dist.gate(VERSION, SHA, [asset])
 
 
