@@ -69,22 +69,31 @@ Provider sync owns later names, roles and removals. Verify sync and remove the e
 
 ## Optional manual image publication
 
-After the first repository creation below, operators can replace the manual Docker build and push with the **Publish Lambda image** workflow. Require reviews on protected main and on the `image-publication` environment, restrict deployment branches to main, and prevent self-approval. Set environment variables `IMAGE_ACCOUNT_ID`, `IMAGE_REPOSITORY` (the repository name only) and `IMAGE_ROLE_ARN`. Enable with repository variable `IMAGE_PUBLISH_ENABLED=true` only after review. Remove that variable to disable new runs.
+After creating the repository and reservation table below, operators can replace the manual Docker build, reservation and push with the **Publish Lambda image** workflow. Require reviews on protected main and on the `image-publication` environment, restrict deployment branches to main, and prevent self-approval. Set environment variables `IMAGE_ACCOUNT_ID`, `IMAGE_REPOSITORY` (the repository name only) and `IMAGE_ROLE_ARN`. Enable with repository variable `IMAGE_PUBLISH_ENABLED=true` only after review. Remove that variable to disable new runs.
 
-Use a dedicated short-lived role with OIDC audience `sts.amazonaws.com` and exact subject `repo:OWNER/REPOSITORY:environment:image-publication`. Allow `ecr:GetAuthorizationToken` on * and only the following ECR actions on the single us-east-1 repository ARN. Grant DescribeRepositories, ListImages, DescribeImages, BatchCheckLayerAvailability, InitiateLayerUpload, UploadLayerPart, CompleteLayerUpload and PutImage. Exclude tag deletion, repository mutation, state access and deployment permissions.
+Use a dedicated short-lived role with OIDC audience `sts.amazonaws.com` and exact subject `repo:OWNER/REPOSITORY:environment:image-publication`. Allow `ecr:GetAuthorizationToken` on * and only the following ECR actions on the single us-east-1 repository ARN. Grant DescribeRepositories, ListImages, DescribeImages, BatchCheckLayerAvailability, InitiateLayerUpload, UploadLayerPart, CompleteLayerUpload and PutImage. Also attach the policy from `terraform -chdir=infrastructure/terraform output -raw image_reservation_policy` to each publisher. It allows only `dynamodb:PutItem` on CloudAccess-ImageReservations for keys beginning with this repository URL and `:sha-`. Exclude reservation deletion, table administration, tag deletion, repository mutation, state access and deployment permissions.
 
-Dispatch manually from protected main. Check the summary's SHA tag and digest against the reviewed commit and scan results before a separate [manual release](release.md). The workflow rejects mutable repositories and used tags. If a push or verification fails, inspect ECR for a partial or completed publication. Never delete a tag to retry. Independently verify any existing artifact or publish a newly reviewed commit. Stop on any account, region or digest mismatch.
+Dispatch manually from protected main. Check the summary's SHA tag and digest against the reviewed commit and scan results before a separate [manual release](release.md). The workflow rejects mutable repositories and used tags. If a push or verification fails, inspect ECR for a partial or completed publication. A conditional reservation survives ECR lifecycle expiry, cancellation and failed pushes. Treat even an ambiguous write as consumed. Never clear a reservation or delete a tag to retry. Independently verify any existing artifact or publish a newly reviewed commit. Stop on any account, region or digest mismatch.
+
+### Existing publisher migration
+
+Freeze all publishing before creating the table. Reconcile current ECR tags with archived successful PutImage events, release records and publication logs, including expired tags. For each distinct historical SHA tag use the conditional reservation command below with the original repository URL and tag, without building or pushing. Have a separate read-authorized operator verify every key against the inventory. Only then enable publishers, and require the same reservation on every path. If history is incomplete, keep the repository closed to new pushes and migrate to a fresh repository namespace. Apply the same reconciliation after restoring a backup. A point-in-time restore can omit recent reservations.
 
 ## Build and deploy
 
-Use a reviewed clean commit. The following targeted apply creates the empty ECR repository for the first image. Skip that apply on later releases. Authenticate Docker to ECR with your approved credential helper. Reuse an existing immutable image when its source and digest have already been verified.
+Use a reviewed clean commit. The following targeted apply creates the empty ECR repository and permanent reservation table for the first image. Skip that apply on later releases. Authenticate Docker to ECR with your approved credential helper. Reuse an existing immutable image when its source and digest have already been verified.
 
 ```sh
+set -e
 export TF_VAR_release_commit="$(git rev-parse HEAD)"
-terraform -chdir=infrastructure/terraform apply -target=aws_ecr_repository.app
+terraform -chdir=infrastructure/terraform apply -target=aws_ecr_repository.app -target=aws_dynamodb_table.image_reservations
 repo="$(terraform -chdir=infrastructure/terraform output -raw ecr_repository_url)"
 tag="sha-$TF_VAR_release_commit"
 docker build --platform linux/amd64 --provenance=false --build-arg GIT_SHA="$TF_VAR_release_commit" -t "$repo:$tag" .
+test "$(aws sts get-caller-identity --region us-east-1 --query Account --output text)" = "${repo%%.*}"
+item=$(jq -cn --arg key "$repo:$tag" '{image_tag:{S:$key}}')
+aws dynamodb put-item --region us-east-1 --table-name CloudAccess-ImageReservations --item "$item" \
+  --condition-expression 'attribute_not_exists(image_tag)'
 docker push "$repo:$tag"
 export TF_VAR_image_digest="$(aws ecr describe-images --region us-east-1 --repository-name "${repo#*/}" --image-ids imageTag="$tag" --query 'imageDetails[0].imageDigest' --output text)"
 terraform -chdir=infrastructure/terraform plan -out=review.tfplan

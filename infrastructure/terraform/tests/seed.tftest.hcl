@@ -96,3 +96,17 @@ run "reject_extra_fields" {
   }
   expect_failures = [var.initial_accounts]
 }
+
+run "permanent_publication_reservations" {
+  command = plan
+  assert {
+    condition = (
+      aws_dynamodb_table.image_reservations.name == "CloudAccess-ImageReservations" &&
+      aws_dynamodb_table.image_reservations.hash_key == "image_tag" &&
+      aws_dynamodb_table.image_reservations.deletion_protection_enabled &&
+      aws_dynamodb_table.image_reservations.point_in_time_recovery[0].enabled &&
+      !try(aws_dynamodb_table.image_reservations.ttl[0].enabled, false)
+    )
+    error_message = "Image reservations must survive ECR expiration."
+  }
+}

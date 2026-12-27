@@ -37,6 +37,7 @@ def test_manual_immutable_image_only():
     assert workflow.index("docker build") < workflow.index("configure-aws-credentials")
     for check in ("get-caller-identity", "us-east-1", "IMMUTABLE", "list-images", "sha-$GITHUB_SHA"):
         assert workflow.index(check) < workflow.index("docker push")
+    assert workflow.index("dynamodb put-item") < workflow.index("docker push")
     assert workflow.index("docker push") < workflow.index("describe-images") < workflow.index("GITHUB_STEP_SUMMARY")
 
 
@@ -94,7 +95,7 @@ def test_seed_write(monkeypatch, scenario):
         )
 
 
-@pytest.mark.parametrize("mode", ["ok", "account", "region", "mutable", "exists", "denied", "digest"])
+@pytest.mark.parametrize("mode", ["ok", "account", "region", "mutable", "exists", "expired", "denied", "digest"])
 def test_publish_gates(tmp_path, mode):
     """Run the actual Bash gate with synthetic CLI output and no credentials."""
     workflow = yaml.load((ROOT / ".github/workflows/image.yml").read_text(), Loader=yaml.BaseLoader)
@@ -119,6 +120,12 @@ def test_publish_gates(tmp_path, mode):
           if [[ $MODE == denied ]]; then return 1; fi
           if [[ $MODE == exists ]]; then printf '{"imageIds":[{"imageTag":"%s"}]}' "$tag"
           else echo '{"imageIds":[]}'; fi ;;
+        put-item)
+          [[ "$1" == dynamodb && "$3" == --table-name && "$4" == CloudAccess-ImageReservations ]]
+          [[ "$5" == --item && "$7" == --condition-expression && "$8" == 'attribute_not_exists(image_tag)' ]]
+          jq -e --arg key "$repo:$tag" '.image_tag.S == $key' <<< "$6"
+          touch attempted
+          if [[ $MODE == expired ]]; then return 1; fi ;;
         get-login-password) echo fixture ;;
         describe-images) if [[ $MODE == digest ]]; then echo mismatch; else echo "$EXPECTED"; fi ;;
         *) exit 1 ;;
@@ -139,6 +146,7 @@ def test_publish_gates(tmp_path, mode):
         timeout=10,
     )
     assert (result.returncode == 0) == (mode == "ok")
+    assert (tmp_path / "attempted").exists() == (mode in ("ok", "expired", "digest"))
     assert (tmp_path / "pushed").exists() == (mode in ("ok", "digest"))
     assert (tmp_path / "result").exists() == (mode == "ok")
     if mode == "ok":

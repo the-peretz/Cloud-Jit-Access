@@ -47,6 +47,10 @@ jobs:
           aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
           trap 'docker logout "$registry"' EXIT
           docker tag "lambda:$tag" "$repo:$tag"
+          # Reserve permanently, including after ECR expiry or an ambiguous push.
+          item=$(jq -cn --arg key "$repo:$tag" '{image_tag:{S:$key}}')
+          aws dynamodb put-item --table-name CloudAccess-ImageReservations --item "$item" \
+            --condition-expression 'attribute_not_exists(image_tag)'
           docker push "$repo:$tag" | tee "$RUNNER_TEMP/push.log"
           digest=$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/push.log")
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
