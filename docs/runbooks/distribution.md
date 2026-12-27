@@ -30,8 +30,8 @@ gh release download "$version" --repo "$repo"
 identity=(--certificate-identity "https://github.com/$repo/.github/workflows/distribution.yml@refs/heads/main"
           --certificate-oidc-issuer https://token.actions.githubusercontent.com)
 cosign verify-blob "${identity[@]}" --bundle SHA256SUMS.sigstore.json SHA256SUMS
-sha256sum --check --strict SHA256SUMS
 notes="notes-$version.md"
+sha256sum "$notes" sbom.spdx.json "project-$version.zip" | cmp - SHA256SUMS
 grep -Fx "## $version" "$notes"
 grep -Fx "Commit \`$sha\`" "$notes"
 image="ghcr.io/${repo,,}"
@@ -40,7 +40,7 @@ grep -Fx "Image \`$image@$digest\`" "$notes"
 cosign verify "${identity[@]}" "$image@$digest"
 ```
 
-Use the verified digest for pulls. Reject a mismatched tag, unexpected identity or incomplete asset set.
+The checksum command rebuilds the complete manifest in publication order. This rejects a valid signed manifest from another version even if all its files are present. Use the verified digest for pulls. Reject a mismatched tag, unexpected identity or incomplete asset set.
 
 ## Partial failure
 

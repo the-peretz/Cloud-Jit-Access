@@ -59,13 +59,68 @@ def test_order(dist, bad):
     dist.check_version(VERSION, ["v1.9.10"])
 
 
-def test_source(dist, tmp_path):
-    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=10).strip()
+def test_source(dist, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+
+    def git(*args):
+        return subprocess.check_output(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            text=True,
+            timeout=10,
+        ).strip()
+
+    git("init", "-q")
+    Path("Dockerfile").write_bytes(b"FROM scratch\n")
+    git("add", "Dockerfile")
+    git("commit", "-qm", "Fixture")
+    sha = git("rev-parse", "HEAD")
+    Path("Dockerfile").write_bytes(b"uncommitted")
+    Path("untracked.txt").write_bytes(b"excluded")
     dist.archive(tmp_path, VERSION, sha)
-    with zipfile.ZipFile(next(tmp_path.glob("*.zip"))) as archive:
+    prefix = f"project-{VERSION}/"
+    with zipfile.ZipFile(tmp_path / f"project-{VERSION}.zip") as archive:
         assert archive.comment.decode() == sha
-        assert f"project-{VERSION}/Dockerfile" in archive.namelist()
-        assert all(p.startswith(f"project-{VERSION}/") and "/.git/" not in p for p in archive.namelist())
+        assert set(archive.namelist()) == {prefix, prefix + "Dockerfile"}
+        assert archive.read(prefix + "Dockerfile") == b"FROM scratch\n"
+
+
+@pytest.mark.parametrize("signed_version", [VERSION, "v1.9.9"])
+def test_runbook_checks_requested_assets(tmp_path, signed_version):
+    # Model a valid signature over either the requested manifest or an older one.
+    # Both sets are present, so checking only the files listed in the bundle would pass.
+    def assets(version):
+        return [f"notes-{version}.md", "sbom.spdx.json", f"project-{version}.zip"]
+
+    for version in (VERSION, signed_version):
+        for name in assets(version):
+            (tmp_path / name).write_text(name)
+    (tmp_path / "SHA256SUMS").write_text(
+        "".join(
+            f"{hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()}  {name}\n" for name in assets(signed_version)
+        )
+    )
+    runbook = (ROOT / "docs/runbooks/distribution.md").read_text()
+    checks = runbook.split("cosign verify-blob ", 1)[1].split("\n", 1)[1].split("grep -Fx", 1)[0]
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", f"version={VERSION}\n{checks}"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert (result.returncode == 0) == (signed_version == VERSION), result.stderr
 
 
 @pytest.mark.parametrize("failure", ["drift", "unprotected", "failed", "wrong_sha", "tag", "release", "none"])
