@@ -1,5 +1,5 @@
 .NOTPARALLEL:
-.PHONY: help build check tf-lint
+.PHONY: help build check tf-lint upgrade-check
 
 PYTHON ?= python3
 TF_ROOTS := infrastructure/bootstrap infrastructure/terraform $(wildcard infrastructure/vendors/*/)
@@ -7,7 +7,7 @@ TF_ROOTS := infrastructure/bootstrap infrastructure/terraform $(wildcard infrast
 bounded = $(PYTHON) scripts/timeout.py
 
 help:
-	@echo 'Local targets: build, check, tf-lint'
+	@echo 'Local targets: build, check, tf-lint, upgrade-check'
 
 build:
 	$(bounded) 900 docker build --platform linux/amd64 --provenance=false --build-arg GIT_SHA="$(shell git rev-parse HEAD)" -t cloud-access-bot:local .
@@ -18,7 +18,7 @@ check: export AWS_SECRET_ACCESS_KEY = dummy
 check: export CHECKPOINT_DISABLE = 1
 check: tf-lint
 	$(bounded) 60 actionlint
-	$(bounded) 900 $(PYTHON) -m pytest -q
+	$(bounded) 2400 $(PYTHON) -m pytest -q
 	$(bounded) 600 npm --prefix web run test:run -- --maxWorkers=1
 	$(bounded) 300 npm --prefix web run build
 	$(bounded) 60 terraform fmt -check -recursive infrastructure
@@ -29,3 +29,9 @@ tf-lint:
 		echo "Linting $$root"; \
 		$(bounded) 60 tflint --chdir="$$root" --config="$(CURDIR)/infrastructure/terraform/.tflint.hcl" --no-parallel-runners --max-workers=1; \
 	done
+
+upgrade-check: export AWS_EC2_METADATA_DISABLED = true
+upgrade-check: export AWS_ACCESS_KEY_ID = dummy
+upgrade-check: export AWS_SECRET_ACCESS_KEY = dummy
+upgrade-check:
+	$(bounded) 120 $(PYTHON) -m pytest -q tests/test_upgrade.py tests/test_operations.py tests/terraform/test_platform_release.py

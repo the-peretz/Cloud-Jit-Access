@@ -93,6 +93,7 @@ Playwright opens an offline browser with synthetic administrator data at a loopb
 ## Operate and contribute
 
 - [Platform setup](docs/setup.md#guided-first-install) covers profiles, live connection checks and catalog ownership.
+- [Upgrade runbook](docs/runbooks/upgrades.md) covers release notes, preflight, smoke checks and isolated recovery.
 - [Release guide](docs/release.md) covers protected manual releases, independent GitHub workers, rollback and emergency promotion.
 - [Operations runbook](docs/runbooks/operations.md) covers health evidence, emergency controls, backup inventory and isolated restore.
 - [Installation guide](docs/setup.md) covers hosting, deployment, secret references and teardown.

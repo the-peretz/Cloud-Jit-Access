@@ -1,0 +1,75 @@
+# Platform upgrades and recovery
+
+## Establish a baseline
+
+Start with [setup](../setup.md) in an isolated account. Create separate locked state per root, bootstrap the image repository and permanent reservations, review the initial plan and install with intake off. Verify identity, Slack, administrator recovery, policy projections and the first pilot. Configure the [protected environments](../release.md#bootstrap-manual-releases). Keep durable configuration in Terraform. Keep credentials, state, records and samples outside the checkout in restricted storage.
+
+Use Bash at the repository root with the project virtual environment active. Run the [provider drills](validation.md) and `make upgrade-check PYTHON=python` offline. Tests include synthetic smoke and restored-table fixtures. For approved reads follow the [operations guide](operations.md) for session, table names, health permissions and project overrides. Export both `JIT_RELEASE_PROJECT` and `JIT_RELEASE_MAIN` for custom names. Set `EXPECTED_ACCOUNT` and `EXPECTED_REGION` from independent change records. The platform workflow uses us-east-1. Verify the SDK profile and region match. Add STS caller identity, Lambda GetAlias and GetFunction on the selected fleet and readiness invocation on its live aliases. Never log GetFunction responses.
+
+## Prepare a release
+
+Use a full, reviewed local checkout of main with all release tags. Reserve v-prefixed tags for stable vMAJOR.MINOR.PATCH releases. The default increments the highest patch in the latest series, starting at v0.0.1. A divergent highest tag, malformed version, empty range or shallow history blocks generation.
+
+```sh
+python -m scripts.upgrade notes
+# After review, optionally specify a higher version with --version v1.2.4
+python -m scripts.upgrade notes --write
+git diff -- CHANGELOG.md
+```
+
+Only the second command writes the local changelog. Check subjects for sensitive text even after punctuation filtering. Edit for migration, compatibility and breaking changes. Merge through review. Tagging and publication are separate decisions. Verify the final clean main SHA, immutable image digest, scan and provenance with another reviewer per [release checks](../release.md). Retain the previous record, image, versions and rollback capacity.
+
+## Check prerequisites
+
+Freeze changes. Verify locks are free, review the private plan for drift and confirm a recoverable encrypted state version for each affected root. Verify backup access independently. Check PITR via `python -m scripts.operations backups`. Complete [capacity checks](../release.md#required-capacity-checks). Save a private JSON file named by `REVIEW`. Replace every sample value. List every enabled sync provider and every provisioned lane, including idle lanes. Include github for JIT. Use an empty lane list when none are provisioned.
+
+```json
+{
+  "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "state_backup": "verified-state-version",
+  "reviewed": true,
+  "capacity_ok": true,
+  "capacity": {"main": [50, 2, 2], "api": [35, 5, 5], "unreserved_after": 150},
+  "providers": ["aws", "aws-gov", "tencent", "alicloud", "gcp", "oci", "github"],
+  "lanes": ["gcp", "oci"]
+}
+```
+
+Each triple holds the reservation, total outstanding allocation and incoming allocation. Include Slack boundary and concurrent demand when calculating regional unreserved executions remaining. Require more than 100 and sufficient operating headroom. Record the state version ID and sign off both booleans only after independent verification. Preflight checks local evidence and arithmetic. It cannot authenticate attestations or detect an omitted provider. Compare against Terraform inputs. Halt on unknowns.
+
+```sh
+set -euo pipefail
+umask 077
+python -m scripts.upgrade preflight "$REVIEW"
+```
+
+Before change, run live smoke below with the last successful record to rule out existing drift. Follow [Approve and release](../release.md#approve-and-release). Dispatch [Terraform release](../../.github/workflows/release.yml) manually on protected main with platform scope and the reviewed digest. Reject a changed SHA or scope before environment approval. Wait for the saved-plan apply and all CodeDeploy operations to succeed. Keep GitHub worker changes separate under the documented worker approval and rollback procedure.
+
+## Verify or recover
+
+With dispatches frozen, verify the workflow SHA and digest against the record. From the approved initialized backend capture just the version map. Confirm every published number against the promotion record before smoke.
+
+```sh
+terraform -chdir=infrastructure/terraform output -json release_versions > "$REVIEW.versions"
+jq --slurpfile v "$REVIEW.versions" '.versions = $v[0]' "$REVIEW" > "$REVIEW.deployed"
+python -m scripts.upgrade smoke "$REVIEW.deployed" --live \
+  --account "$EXPECTED_ACCOUNT" --region "$EXPECTED_REGION"
+```
+
+Smoke requires all six shared functions and selected lanes, unweighted live aliases at the expected versions, matching resolved image digests, successful readiness with the reviewed SHA, fresh successful provider sync and both GitHub publications when enabled. It uses the operations health reads and readiness only. For offline rehearsal substitute `--fixture path.json` for all live options using the [synthetic evidence format](../../tests/test_upgrade.py). Fixture success is never deployment evidence.
+
+* On success inspect alarms, queue age, failed cleanup, current switch status, Slack delivery, SCIM, directory refresh, agents and sandbox health per [operations](operations.md). Use [targeted validation](validation.md) as approved. Sync freshness alone cannot establish successful grant or removal. Record UTC times, workflow and deployment references, approvals, verification and rollback decision. Update protected release inputs and obtain approval before reopening intake.
+* On any failure hold intake, preserve revocations, stop dispatches and inspect locks and partial promotion. For compatible code regressions follow [protected alias rollback](../release.md#recover-one-alias) per affected function. Verify the retained fleet against the prior deployed record. Mixed versions need individual checks and remain on hold through reconciliation. For incompatible schema or infrastructure changes prepare a reviewed forward fix. Never rewind state or replay grants. Repeat smoke and capacity checks before resuming.
+* During maintenance monitor scheduled sync, stale credentials, backups and retention. Review old allocations with another operator before [capacity cleanup](../release.md#after-successful-promotion). Repeat recovery drills after schema changes.
+
+## Rehearse isolated recovery
+
+Follow [backup and isolated recovery](operations.md#backup-and-isolated-recovery) to select an in-window UTC second, isolate a new recovery-prefixed table, review the generated command and obtain approval before restoring. Wait for completion. Grant DescribeTable on source and copy and GetItem only on the copy. Set `KEY_FILE` to a private DynamoDB JSON key known to exist at that time, for example `{"request_id":{"S":"synthetic"}}` for access requests.
+
+```sh
+python -m scripts.upgrade restore access_requests "$TARGET" "$RESTORE_AT" "$KEY_FILE" \
+  --live --account "$EXPECTED_ACCOUNT" --region "$EXPECTED_REGION"
+```
+
+The check verifies local ARNs, exact source and restore time, completion, active table and indexes, key definitions and projections against today's source, then reads only the projected key. Historical schema differences require investigation. Repeat across samples and related tables. Check counts, encryption, isolation, expiry and deprovision markers independently. Reconcile [image reservations](../setup.md#existing-publisher-migration) before any publisher recovery. Record recovery time and data gap. Quarantine discrepancies. Never route production to the copy. After retention and cleanup approval recheck the copy ARN, delete only the isolated table through the approved recovery process and verify absence. Remove temporary access and private samples per retention policy.

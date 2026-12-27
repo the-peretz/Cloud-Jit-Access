@@ -2,6 +2,8 @@
 
 [Wiki home](Home.md) · [Providers](Providers.md) · [Security reporting](../../SECURITY.md)
 
+[Upgrade and restore](../runbooks/upgrades.md) · [Provider checks](../runbooks/validation.md) · [Health and maintenance](../runbooks/operations.md)
+
 ## First pilot checklist
 
 Use an isolated account and two synthetic users. Start with a single low-privilege role. Record the target's existing assignments so you can distinguish temporary access from permissions that were already present.

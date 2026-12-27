@@ -17,6 +17,8 @@
 
 All live integrations in this edition are experimental. The export deliberately leaves behind private state, deployment values, organization workflows, account seeds, one-off migrations, operator drills, original artwork and fonts. Public tests replace private deployment contracts with checks for opt-in configuration and read-only CI. References in inherited comments to private operations documents or build targets are historical context. Follow [the public setup guide](setup.md).
 
+Use [the upgrade runbook](runbooks/upgrades.md) to prepare release notes from reviewed history, verify capacity and state backup evidence, and compare the promoted fleet with Terraform outputs. Keep the signed review and recovery record private.
+
 ## Release checks
 
 - Run the read-only [CI workflow](../.github/workflows/checks.yml) on a clean checkout. Review failures and skipped tests before tagging.

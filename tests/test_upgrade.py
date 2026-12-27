@@ -1,0 +1,218 @@
+import io
+import json
+import socket
+import subprocess
+from datetime import UTC, datetime
+from unittest.mock import Mock
+
+import pytest
+
+from scripts import upgrade as up
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    monkeypatch.setattr(socket.socket, "connect", lambda *args: pytest.fail("network"))
+    monkeypatch.setattr(up.ops, "_client", lambda *args: pytest.fail("unexpected SDK read"))
+
+
+def test_notes(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+
+    def git(*args):
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            check=True,
+            timeout=10,
+            capture_output=True,
+        )
+
+    git("init")
+    git("commit", "--allow-empty", "-m", "baseline")
+    git("tag", "v1.2.3")
+    git("commit", "--allow-empty", "-m", "another change")
+    git("commit", "--allow-empty", "-m", "<script>@all [x](javascript:alert) \x1b[31m")
+    path = tmp_path / "CHANGELOG.md"
+    path.write_text("# Changelog\n\n## Unreleased\n\n- old\n")
+    assert up.main(["notes"]) == 0
+    notes = capsys.readouterr().out
+    assert "another change" in notes
+    assert "v1.2.4" in notes
+    assert "v1.2.3" in notes
+    assert not set("<@[\x1b") & set(notes)
+    assert "v1" not in path.read_text()
+    assert up.main(["notes", "--write"]) == 0
+    assert notes.strip() in path.read_text()
+    assert up.main(["notes", "--write"]) != 0
+    for version in ["v1.2.3", "v1.1.9", "v1.02.4", "v1.2.4-rc", "--all"]:
+        assert up.main(["notes", "--version=" + version]) != 0
+    git("tag", "v1.2.4")
+    assert up.main(["notes", "--version=v1.2.4"]) != 0
+
+
+SHA = "a" * 40
+DIGEST = "sha256:" + "b" * 64
+ACCOUNT = "0" * 12
+REGION = "us-east-1"
+TARGET = ["--account", ACCOUNT, "--region", REGION]
+NOW = datetime.now(UTC)
+
+
+@pytest.fixture
+def review():
+    return dict(
+        commit=SHA,
+        digest=DIGEST,
+        state_backup="revision-1",
+        capacity_ok=True,
+        capacity={"main": [50, 2, 2], "api": [35, 5, 5], "unreserved_after": 150},
+        reviewed=True,
+        providers=[*up.ops.registered_ids(), "github"],
+        lanes=["oci", "gcp"],
+    )
+
+
+def run(tmp_path, action, review, observed=None):
+    path = tmp_path / "review.json"
+    path.write_text(json.dumps(review))
+    args = [action, str(path)]
+    if observed is not None:
+        fixture = tmp_path / "fixture.json"
+        fixture.write_text(json.dumps(observed))
+        args += ["--fixture", str(fixture)]
+    return up.main(args)
+
+
+def test_preflight(review, tmp_path, monkeypatch):
+    monkeypatch.setattr(up, "git", lambda *args: SHA)
+    assert run(tmp_path, "preflight", review) == 0
+    for field, value in dict(
+        commit="d" * 40,
+        digest="latest",
+        state_backup="",
+        reviewed=1,
+        capacity_ok=False,
+        capacity={"main": [50, 48, 2], "api": [35, 5, 5], "unreserved_after": 150},
+        providers=[],
+        lanes=[],
+    ).items():
+        assert run(tmp_path, "preflight", dict(review, **{field: value})) != 0
+
+
+def test_smoke(review, tmp_path):
+    functions = up.release.ALL_FUNCTIONS
+    review["versions"] = dict.fromkeys(functions, "4")
+    observed = dict(
+        functions={f: dict(version="4", weights={}, digest=DIGEST, ready_sha=SHA) for f in functions},
+        integrations=dict.fromkeys([*up.ops.registered_ids(), "github_identity", "github_catalog"], "healthy"),
+    )
+    assert run(tmp_path, "smoke", review, observed) == 0
+    for key, value in dict(version="3", weights={"3": 0.01}, digest="latest", ready_sha=None).items():
+        row = observed["functions"][functions[0]]
+        old, row[key] = row[key], value
+        assert run(tmp_path, "smoke", review, observed) != 0
+        row[key] = old
+    observed["integrations"].pop("github_identity")
+    assert run(tmp_path, "smoke", review, observed) != 0
+    observed["integrations"]["github_identity"] = "unknown"
+    assert run(tmp_path, "smoke", review, observed) != 0
+    review["versions"].pop(functions[0])
+    observed["functions"].pop(functions[0])
+    observed["integrations"]["github_identity"] = "healthy"
+    assert run(tmp_path, "smoke", review, observed) != 0
+    with pytest.raises(SystemExit, match="2"):
+        run(tmp_path, "smoke", review)
+
+
+@pytest.fixture
+def clients(monkeypatch):
+    clients = {service: Mock() for service in ["lambda", "dynamodb", "sts"]}
+    for client in clients.values():
+        client.meta.region_name = REGION
+    clients["sts"].get_caller_identity.return_value = {"Account": ACCOUNT}
+    monkeypatch.setattr(up.ops, "_client", clients.__getitem__)
+    return clients
+
+
+def test_live(tmp_path, review, clients, monkeypatch, capsys):
+    review["versions"] = dict.fromkeys(up.release.ALL_FUNCTIONS, "4")
+    path = tmp_path / "review.json"
+    path.write_text(json.dumps(review))
+    client = clients["lambda"]
+    client.get_alias.return_value = {"FunctionVersion": "4"}
+    client.get_function.return_value = {"Code": {"ResolvedImageUri": "repo@" + DIGEST}}
+    client.invoke.side_effect = lambda **kwargs: {
+        "Payload": io.BytesIO(json.dumps(dict(ok=True, git_sha=SHA)).encode())
+    }
+    monkeypatch.setattr(
+        up.ops,
+        "account_sync_status",
+        lambda: {
+            "providers": [
+                {"provider": provider, "at": NOW.isoformat(), "status": "completed"}
+                for provider in up.ops.registered_ids()
+            ]
+        },
+    )
+    db = clients["dynamodb"]
+    db.get_item.return_value = {"Item": {"published_at": {"S": NOW.isoformat()}}}
+    args = ["smoke", str(path), "--live", *TARGET]
+    assert up.main(args) == 0
+    assert all(json.loads(c.kwargs["Payload"]) == {"action": "readiness"} for c in client.invoke.call_args_list)
+    db.scan.assert_not_called()
+    assert client.invoke.call_count == len(review["versions"])
+    db.get_item.return_value = {}
+    assert up.main(args) != 0
+    client.invoke.side_effect = RuntimeError("private")
+    assert up.main(args) != 0
+    output = capsys.readouterr()
+    assert "private" not in output.out + output.err
+
+
+def test_restore(tmp_path, clients):
+    db = clients["dynamodb"]
+    name = up.ops.tables()["access_requests"]
+    prefix = f"arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/"
+    source = dict(
+        TableArn=prefix + name,
+        KeySchema=[dict(AttributeName="id", KeyType="HASH")],
+        AttributeDefinitions=[dict(AttributeName="id", AttributeType="S")],
+    )
+    summary = dict(SourceTableArn=source["TableArn"], RestoreInProgress=False, RestoreDateTime=NOW)
+    target = dict(source, TableStatus="ACTIVE", TableArn=prefix + "recovery-test", RestoreSummary=summary)
+    db.describe_table.side_effect = lambda TableName: {"Table": source if TableName == name else target}
+    key = {"id": {"S": "synthetic"}}
+    db.get_item.return_value = {"Item": key}
+    path = tmp_path / "key.json"
+    path.write_text(json.dumps(key))
+    args = ["restore", "access_requests", "recovery-test", NOW.isoformat(), str(path), "--live", *TARGET]
+    for index, value in [(2, name), (2, "recovery-other"), (-1, "us-west-2"), (-3, "1" * 12)]:
+        bad = args.copy()
+        bad[index] = value
+        assert up.main(bad) != 0
+    db.get_item.assert_not_called()
+    assert up.main(args) == 0
+    assert db.get_item.call_args.kwargs["TableName"] == "recovery-test"
+    for row, field, value in [
+        (summary, "RestoreInProgress", True),
+        (summary, "SourceTableArn", prefix + "other"),
+        (summary, "RestoreDateTime", None),
+        (target, "KeySchema", []),
+        (target, "TableStatus", "CREATING"),
+    ]:
+        old, row[field] = row[field], value
+        assert up.main(args) != 0
+        row[field] = old
+    db.get_item.return_value = {}
+    assert up.main(args) != 0

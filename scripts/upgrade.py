@@ -1,0 +1,248 @@
+"""Prepare release notes and verify platform promotion or isolated recovery. No deployment or cloud writes."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+from scripts import operations as ops
+from scripts import release, validation
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("Missing or inconsistent evidence")
+
+
+def git(*args):
+    return (
+        subprocess.run(
+            ["git", "--no-replace-objects", *args],
+            check=True,
+            capture_output=True,
+            timeout=30,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
+        )
+        .stdout.decode(errors="replace")
+        .rstrip("\n")
+    )
+
+
+def semver(tag):
+    require(re.fullmatch(r"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", tag))
+    return tuple(map(int, tag[1:].split(".")))
+
+
+def notes(args):
+    require(git("rev-parse", "--is-shallow-repository") == "false")
+    tags = git("tag", "--list", "v*").splitlines()
+    base = max(tags, key=semver, default=None)
+    previous = semver(base) if base else (0, 0, 0)
+    major, minor, patch = previous
+    version = args.version if args.version is not None else f"v{major}.{minor}.{patch + 1}"
+    require(semver(version) > previous)
+    head = git("rev-parse", "HEAD")
+    if base:
+        git("merge-base", "--is-ancestor", "refs/tags/" + base, head)
+    history = git(
+        "log", "--no-show-signature", "--format=%H%x00%s", "-z", f"refs/tags/{base}..{head}" if base else head
+    )
+    require(history)
+    fields = history.removesuffix("\0").split("\0")
+    lines = [f"## {version}", "", f"Since {base or 'initial import'} through {head}", ""]
+    for sha, subject in zip(fields[::2], fields[1::2], strict=True):
+        require(re.fullmatch("[0-9a-f]{40}", sha))
+        clean = re.sub(r"[^a-zA-Z0-9 ,+-]+", " ", subject).strip()[:120]
+        lines.append(f"- {clean or 'Change'} (`{sha[:12]}`)")
+    record = "\n".join(lines)
+    path = Path("CHANGELOG.md")
+    require(not path.is_symlink())
+    original = path.read_text()
+    for tag in re.findall(r"^## (v\S+)", original, re.M):
+        require(semver(tag) < semver(version))
+    if args.write:
+        marker = "## Unreleased\n"
+        require(original.count(marker) == 1)
+        updated = original.replace(marker, marker + "\n" + record + "\n")
+        path.write_text(updated)
+    print(record)
+
+
+def load(path):
+    def unique(pairs):
+        data = dict(pairs)
+        require(len(data) == len(pairs))
+        return data
+
+    return json.loads(Path(path).read_text(), object_pairs_hook=unique)
+
+
+def review(record):
+    require(re.fullmatch("[a-f0-9]{40}", record["commit"]))
+    require(re.fullmatch("sha256:[a-f0-9]{64}", record["digest"]))
+    require(record["reviewed"] is True and record["capacity_ok"] is True)
+    require(re.fullmatch("[A-Za-z0-9_.-]{1,1024}", record["state_backup"]))
+    capacity = record["capacity"]
+    for name in ("main", "api"):
+        values = capacity[name]
+        require(isinstance(values, list) and all(type(n) is int for n in values) and validation.fits(*values))
+    require(type(capacity["unreserved_after"]) is int and capacity["unreserved_after"] > 100)
+    providers = record["providers"]
+    lanes = record["lanes"]
+    require(isinstance(providers, list) and providers and len(set(providers)) == len(providers))
+    require(set(providers) <= set(ops.registered_ids()) | {"github"})
+    require(isinstance(lanes, list) and len(set(lanes)) == len(lanes))
+    require(set(providers) & {"oci", "gcp"} <= set(lanes) <= {"oci", "gcp"})
+    functions = set(ops.observe.configured_functions())
+    functions.update(f"{release.PROJECT}-{lane}-lane" for lane in lanes)
+    require(len(functions) == 6 + len(lanes) and functions <= set(release.ALL_FUNCTIONS))
+    integrations = set(providers) - {"github"}
+    if "github" in providers:
+        integrations.update(["github_catalog", "github_identity"])
+    return functions, integrations
+
+
+def observe(args, versions, integrations):
+    ops._require_local_tables(ops.tables().values())
+    ops._verify_target(args)
+    client = ops._client("lambda")
+    require(client.meta.region_name == args.region)
+    evidence = {}
+    for name in sorted(versions):
+        alias = client.get_alias(FunctionName=name, Name=release.ALIAS)
+        version = release.lambda_version(alias["FunctionVersion"])
+        require(
+            version == versions[name] and alias.get("RoutingConfig", {}).get("AdditionalVersionWeights", {}) == {}
+        )
+        image = client.get_function(FunctionName=name, Qualifier=version)["Code"]["ResolvedImageUri"]
+        require("@" in image)
+        evidence[name] = dict(
+            version=version,
+            weights=alias.get("RoutingConfig", {}).get("AdditionalVersionWeights", {}),
+            digest=image.rsplit("@", 1)[1],
+            ready_sha=release.readiness_sha(client, function=name, qualifier=release.ALIAS, require_ok=True),
+        )
+    health = ops.integration_health(
+        ops._client("dynamodb"),
+        datetime.now(UTC),
+        providers=integrations.intersection(ops.registered_ids()),
+        github="github_identity" in integrations,
+    )
+    statuses = {
+        key: (health if key.startswith("github_") else health["sync"])[key]["status"] for key in integrations
+    }
+    return dict(functions=evidence, integrations=statuses)
+
+
+def smoke(args, record, functions, integrations):
+    versions = record["versions"]
+    require(set(versions) == functions)
+    for version in versions.values():
+        require(release.lambda_version(version) == version)
+    if args.live:
+        observed = observe(args, versions, integrations)
+    else:
+        observed = load(args.fixture)
+    require(set(observed["functions"]) == functions)
+    for name, version in versions.items():
+        row = observed["functions"][name]
+        require(row["version"] == version and row["weights"] == {})
+        require(row["digest"] == record["digest"] and row["ready_sha"] == record["commit"])
+    require(all(observed["integrations"][key] == "healthy" for key in integrations))
+    print("Live smoke passed. Review alarms before reopening." if args.live else "Offline fixture passed only.")
+
+
+def schema(table):
+    keys = {item["KeyType"]: item["AttributeName"] for item in table["KeySchema"]}
+    attrs = {a["AttributeName"]: a["AttributeType"] for a in table["AttributeDefinitions"]}
+    require("HASH" in keys and set(keys.values()) <= attrs.keys())
+    indexes = {}
+    for kind in ("GlobalSecondaryIndexes", "LocalSecondaryIndexes"):
+        for index in table.get(kind, []):
+            if kind == "GlobalSecondaryIndexes":
+                require(index["IndexStatus"] == "ACTIVE")
+            indexes[kind, index["IndexName"]] = (index["KeySchema"], index["Projection"])
+    return keys, attrs, indexes
+
+
+def restore(args):
+    names = ops.tables()
+    ops._require_local_tables(names.values())
+    require(re.fullmatch("recovery-[a-z0-9-]{3,80}", args.target) and args.target not in names.values())
+    require(args.at.tzinfo)
+    ops._verify_target(args)
+    db = ops._client("dynamodb")
+    prefix = f"arn:aws:dynamodb:{args.region}:{args.account}:table/"
+    source = db.describe_table(TableName=names[args.table])["Table"]
+    copy = db.describe_table(TableName=args.target)["Table"]
+    require(source["TableArn"] == prefix + names[args.table] and copy["TableArn"] == prefix + args.target)
+    provenance = copy["RestoreSummary"]
+    require(provenance["SourceTableArn"] == source["TableArn"] and provenance["RestoreDateTime"] == args.at)
+    require(copy["TableStatus"] == "ACTIVE" and provenance["RestoreInProgress"] is False)
+    expected = schema(source)
+    require(expected == schema(copy))
+    key = load(args.key)
+    require(set(key) == set(expected[0].values()))
+    projection = {f"#k{i}": field for i, field in enumerate(key)}
+    result = db.get_item(
+        TableName=args.target,
+        Key=key,
+        ConsistentRead=True,
+        ProjectionExpression=", ".join(projection),
+        ExpressionAttributeNames=projection,
+    )
+    require(result["Item"] == key)
+    print("Isolated restore and sample verified.")
+
+
+def main(argv=None):
+    parser = ops.OperatorParser(description=__doc__, allow_abbrev=False)
+    subs = parser.add_subparsers(required=True, dest="action")
+    cmd = subs.add_parser("notes", allow_abbrev=False, help="preview next patch from local release tags")
+    cmd.add_argument("--version", help="override with a higher vMAJOR.MINOR.PATCH")
+    cmd.add_argument("--write", action="store_true", help="insert into local CHANGELOG.md")
+    subs.add_parser("preflight", help="verify reviewed record against HEAD").add_argument("record")
+    cmd = subs.add_parser("smoke", allow_abbrev=False, help="compare approved versions with fixture or live reads")
+    cmd.add_argument("record")
+    mode = cmd.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--fixture")
+    mode.add_argument("--live", action="store_true")
+    cmd.add_argument("--account")
+    cmd.add_argument("--region")
+    cmd = subs.add_parser("restore", allow_abbrev=False, help="verify PITR and one known key")
+    cmd.add_argument("table", choices=sorted(ops.tables()))
+    cmd.add_argument("target")
+    cmd.add_argument("at", type=datetime.fromisoformat)
+    cmd.add_argument("key", help="private JSON file containing a DynamoDB key")
+    cmd.add_argument("--live", required=True, action="store_true")
+    ops._target_arguments(cmd)
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "notes":
+            notes(args)
+        elif args.action == "restore":
+            restore(args)
+        else:
+            record = load(args.record)
+            functions, integrations = review(record)
+            if args.action == "preflight":
+                require(record["commit"] == git("rev-parse", "HEAD"))
+                print("Record matches HEAD. Continue with independent Terraform release approval.")
+            else:
+                smoke(args, record, functions, integrations)
+        return 0
+    except Exception:
+        print(
+            "Verification failed. Stop and assess rollback."
+            if args.action == "smoke"
+            else "Stopped. Check inputs, history and evidence.",
+            file=sys.stderr,
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

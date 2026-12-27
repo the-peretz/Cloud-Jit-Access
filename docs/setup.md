@@ -79,6 +79,8 @@ Dispatch manually from protected main. Check the summary's SHA tag and digest ag
 
 Freeze all publishing before creating the table. Reconcile current ECR tags with archived successful PutImage events, release records and publication logs, including expired tags. For each distinct historical SHA tag use the conditional reservation command below with the original repository URL and tag, without building or pushing. Have a separate read-authorized operator verify every key against the inventory. Only then enable publishers, and require the same reservation on every path. If history is incomplete, keep the repository closed to new pushes and migrate to a fresh repository namespace. Apply the same reconciliation after restoring a backup. A point-in-time restore can omit recent reservations.
 
+After initial installation, follow [the upgrade runbook](runbooks/upgrades.md) for later promotions, health checks and recovery rehearsals.
+
 ## Build and deploy
 
 Use a reviewed clean commit. The following targeted apply creates the empty ECR repository and permanent reservation table for the first image. Skip that apply on later releases. Authenticate Docker to ECR with your approved credential helper. Reuse an existing immutable image when its source and digest have already been verified.

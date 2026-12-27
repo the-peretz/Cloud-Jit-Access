@@ -23,6 +23,7 @@ UNKNOWN = {"status": "unknown"}
 def tables():
     return {
         **{key: get_table_name(key) for key in TABLE_MAP},
+        "image_reservations": "CloudAccess-ImageReservations",
         "boundary_api_keys": os.getenv("BOUNDARY_API_KEYS_TABLE", f"{observe.project_name()}-boundary-api-keys"),
         "evidence_replay": os.getenv("EVIDENCE_REPLAY_TABLE", "CloudAccess-EvidenceReplay"),
         "policy_authority": os.getenv("POLICY_AUTHORITY_TABLE", "CloudAccess-PolicyAuthority"),
@@ -67,15 +68,17 @@ def switch_snapshot(db):
         return UNKNOWN
 
 
-def health(db, functions, now):
-    sync = {key: UNKNOWN for key in registered_ids()}
+def integration_health(db, now, *, providers, github):
+    sync = {key: UNKNOWN for key in providers}
     try:
-        for row in account_sync_status()["providers"]:
+        for row in account_sync_status()["providers"] if sync else ():
             if row["provider"] in sync:
                 sync[row["provider"]] = _freshness(row.get("at"), now, timedelta(hours=7), row.get("status"))
     except Exception:
         pass
-    result = {"checked_at": now.isoformat(), "sync": sync, "readiness": {}, "switches": switch_snapshot(db)}
+    result = {"sync": sync}
+    if not github:
+        return result
     for kind in ("CATALOG", "IDENTITY"):
         key = "github_" + kind.lower()
         try:
@@ -88,6 +91,12 @@ def health(db, functions, now):
             result[key] = _freshness(response["Item"]["published_at"]["S"], now, timedelta(minutes=15))
         except Exception:
             result[key] = UNKNOWN
+    return result
+
+
+def health(db, functions, now):
+    result = integration_health(db, now, providers=registered_ids(), github=True)
+    result.update(checked_at=now.isoformat(), readiness={}, switches=switch_snapshot(db))
     for function in observe.configured_functions():
         try:
             answer = observe.readiness_of(functions, function)
