@@ -1272,7 +1272,7 @@ def test_pausing_intake_does_not_touch_the_decision_path(monkeypatch):
         assert "accepting_requests" not in source, function.__name__
 
 
-def test_the_intake_gate_is_the_only_caller_of_the_predicate(monkeypatch):
+def test_only_intake_and_its_slack_picker_consult_the_predicate():
     """THE BLAST RADIUS OF THE SWITCH, pinned by enumeration.
 
     The whole safety argument is that this flag gates INTAKE AND NOTHING ELSE.
@@ -1293,10 +1293,13 @@ def test_the_intake_gate_is_the_only_caller_of_the_predicate(monkeypatch):
         if "ACCEPT_REQUESTS" in path.read_text() or "accepting_requests" in path.read_text()
     )
 
-    # src/core/flags.py mirrors this read as a registry adapter (Plan 2);
-    # tests/core/test_flags.py::test_the_adapter_agrees_with_the_call_site_it_wraps
-    # pins that the two agree; Plan 4 makes the registry the only reader.
-    assert consumers == ["app_identity_boundary.py", "core/flags.py", "security/web_github.py"], (
+    # The Slack picker hides GitHub when intake is paused. Cleanup must stay active.
+    assert consumers == [
+        "app_identity_boundary.py",
+        "core/flags.py",
+        "handlers/commands.py",
+        "security/web_github.py",
+    ], (
         f"the intake flag is consulted in {consumers}. It must gate intake ONLY: "
         "the revoke lane, reconciliation sweep and expiry scheduling never read it, "
         "or pausing intake would end cleanup for grants already outstanding."

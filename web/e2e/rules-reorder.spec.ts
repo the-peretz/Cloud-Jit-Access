@@ -206,13 +206,14 @@ test("an admin reorders rules with Up, saves the new order, then sees the confli
   // --- Step 4: click Save; assert the captured PUT body's rule_id sequence
   // matches the new order and version === 3 (the version this test's GET
   // handed the page — see `RULES_VERSION` above).
-  await page.getByRole("button", { name: /^save$/i }).click();
+  const saveRules = page.getByLabel("Access rules", { exact: true }).getByRole("button", { name: "Save", exact: true });
+  await saveRules.click();
   // Save disables itself once the draft is no longer dirty (`disabled={!dirty
   // || saveRuleset.isPending}`) — a successful save clears the draft back to
   // the (now identical) loaded document, so Save going BACK to disabled is
   // itself part of the proof the save round-tripped, not a leftover pending
   // state.
-  await expect(page.getByRole("button", { name: /^save$/i })).toBeDisabled();
+  await expect(saveRules).toBeDisabled();
   await expect(page.getByText("Unsaved changes")).not.toBeVisible();
 
   expect(capturedPutBody).toBeDefined();
@@ -246,7 +247,7 @@ test("an admin reorders rules with Up, saves the new order, then sees the confli
   await bodyRows().nth(0).getByRole("switch").click();
   await expect(page.getByText("Unsaved changes")).toBeVisible();
 
-  await page.getByRole("button", { name: /^save$/i }).click();
+  await saveRules.click();
 
   // Scoped to the rules section (the `<section aria-labelledby=
   // "access-rules-heading">` landmark RulesSection renders as), not a bare

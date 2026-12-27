@@ -19,6 +19,10 @@ For option A, route the ISBEventBus rule directly to the receiving queue if supp
 
 **Rollback.** Turn the events mapping off first. Disable the sender, inspect messages and drain outstanding work. Preserve scheduled cleanup until the last lease closes.
 
+## Sandbox alerts
+
+When `sandbox_account_needs_admin` fires, check the private administrator message for the affected account and event. Confirm the account is out of circulation, then review failed cleanup, quarantine or drift in ISB. Verify that prior access has ended and cleanup has succeeded before returning the account to the pool. Keep account identifiers and user details out of shared channels.
+
 ## Evidence
 
 Record sanitized timestamps, delivery counts and observed outcomes. No pilot results are implied by this guide.

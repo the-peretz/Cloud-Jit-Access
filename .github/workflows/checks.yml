@@ -30,6 +30,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - run: npm audit --package-lock-only --ignore-scripts --audit-level=high
+        working-directory: web
       - run: npm ci
         working-directory: web
       - run: npm run test:run -- --maxWorkers=1

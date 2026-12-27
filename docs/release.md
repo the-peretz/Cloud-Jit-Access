@@ -21,5 +21,5 @@ All live integrations in this edition are experimental. The export deliberately 
 
 - Run the read-only [CI workflow](../.github/workflows/checks.yml) on a clean checkout. Review failures and skipped tests before tagging.
 - Scan the exact release tree, reachable Git history and built assets with Gitleaks. Inspect ignored files and third-party notices. Never upload a working directory containing local state or credentials.
-- Configure branch protection, required checks and private vulnerability reporting before inviting contributors.
+- Enable private vulnerability reporting. Protect main and require the `verify` check before merging changes.
 - Before production use, rehearse installation, administrator recovery, provider-specific revocation, rollback and teardown in a dedicated pilot.

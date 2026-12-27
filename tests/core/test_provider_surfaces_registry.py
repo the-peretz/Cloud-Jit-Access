@@ -21,7 +21,7 @@ def test_flag_off_views_are_byte_identical_to_base():
             {"text": {"type": "plain_text", "text": "Alicloud"}, "value": "alicloud"},
             {"text": {"type": "plain_text", "text": "AWS"}, "value": "aws"},
         ]
-        assert _validated_providers(None) == ("tencent", "alicloud", "aws", "github")
+        assert _validated_providers(None) == ("tencent", "alicloud", "aws")
         assert mcp_requestable_providers() == frozenset({"tencent", "alicloud", "aws"})
 
 
@@ -39,7 +39,26 @@ def test_flag_on_request_surfaces_offer_aws_gov(monkeypatch):
     )
     from src.api.routers.accounts import _validated_providers
 
-    assert _validated_providers(None) == ("tencent", "alicloud", "aws", "aws-gov", "github")
+    assert _validated_providers(None) == ("tencent", "alicloud", "aws", "aws-gov")
+
+
+def test_github_intake_uses_a_separate_repository_catalog(monkeypatch):
+    from src.api.routers.accounts import _validated_providers
+    from src.handlers import commands, github_jit
+
+    monkeypatch.setattr(flags, "_killed", lambda name: False)
+    monkeypatch.delenv("GITHUB_CATALOG_TABLE", raising=False)
+    monkeypatch.setenv("FLAG_GITHUB_JIT_ACCEPT_REQUESTS", "true")
+    assert not commands._github_enabled()
+    monkeypatch.setenv("GITHUB_CATALOG_TABLE", "test-repositories")
+    assert commands._github_enabled()
+    assert _validated_providers("github") == ()
+    assert "github" not in _validated_providers(None)
+    monkeypatch.setenv("FLAG_GITHUB_JIT_ACCEPT_REQUESTS", "false")
+    assert not commands._github_enabled()
+    monkeypatch.setenv("FLAG_GITHUB_JIT_ACCEPT_REQUESTS", "true")
+    monkeypatch.setattr(github_jit, "SUBMIT_SEAM_BOUND", False)
+    assert not commands._github_enabled()
 
 
 def test_kill_after_import_hides_aws_gov_from_request_surfaces(monkeypatch):
