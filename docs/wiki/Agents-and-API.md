@@ -1,0 +1,42 @@
+# Agents and API
+
+[Wiki home](Home.md) · [Policy and identity](Policy-and-identity.md) · [Providers](Providers.md)
+
+The REST API supports the console and integrations. MCP clients use `POST /mcp` on the API domain. Tool availability depends on the authenticated principal, authorized scopes and enabled providers. Start with discovery using a test identity.
+
+## Request access for a person
+
+An authorized client can use the following [MCP tools](../../src/api/mcp_tools.py). This example describes a sequence of calls, using synthetic values.
+
+| Step | Tool | What to check |
+| --- | --- | --- |
+| 1 | `list_accounts` | Find the intended provider and account ID. |
+| 2 | `list_roles` | Confirm that the role is offered for that account and check its duration ceiling. |
+| 3 | `request_access` | Supply the provider, account, role and a specific reason. Keep the returned request ID. |
+| 4 | `get_request_status` | Follow the decision using the same request ID. |
+| 5 | `list_my_access` | Check the resulting access and expiry. |
+
+Example arguments for `request_access` after discovery confirms the role and duration are valid:
+
+```json
+{
+  "provider": "aws",
+  "account": "123456789012",
+  "role": "ReadOnlyAccess",
+  "justification": "Inspect the staging deployment for DEMO-42",
+  "duration_hours": 1
+}
+```
+
+The service derives the requester from the authenticated identity. Approval tools have separate authorization checks. An agent connector cannot use the human approval path to authorize its own work.
+
+## Request a scoped agent session
+
+The [agent tools](../../src/api/mcp_agent_tools.py) require an agent OAuth connector and appropriate scopes. Available catalogs cover AWS, GovCloud, Tencent and Alibaba when configured.
+
+1. Use `list_agent_scopes` to inspect the permitted scope IDs for the target.
+2. Call `request_agent_access` with the account, the smallest useful set of scopes and a reason the owner can evaluate. The owner receives a Slack confirmation.
+3. Check `get_request_status`. A pending request still needs a decision. Reuse its ID.
+4. Once approved, use `get_agent_session_credentials` only in the intended execution environment. Check expiration before starting a long task.
+
+Keep credential responses out of model transcripts, shell history, logs, screenshots and issue reports. If the client cannot keep credentials private, stop at request status. Test denial and expiry before allowing an agent to run unattended.

@@ -1,6 +1,6 @@
 # Release review
 
-**Status — local development preview. For evaluation in isolated accounts.** No GitHub remote, cloud rollout, live grants or Slack deliveries were used for this migration.
+**Development preview for isolated evaluation.** The public repository runs offline checks. Live deployment, provider grants and Slack delivery still need a pilot.
 
 ## Capability inventory
 
