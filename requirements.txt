@@ -5,7 +5,7 @@ tencentcloud-sdk-python-cam==3.0.1264
 tencentcloud-sdk-python-sts==3.0.1264
 boto3==1.43.44
 python-dotenv==1.2.4
-alibabacloud_cloudsso20210515==1.8.1
+alibabacloud_cloudsso20210515==1.9.0
 alibabacloud_tea_openapi==0.4.7
 alibabacloud_resourcemanager20200331==2.6.2
 alibabacloud_sts20150401==1.2.0
