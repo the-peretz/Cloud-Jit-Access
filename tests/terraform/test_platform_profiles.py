@@ -8,7 +8,7 @@ from ._hcl import TERRAFORM_DIR, no_comments, tf_text, variable_block
 
 @pytest.mark.parametrize("name", ["conservative", "recommended"])
 def test_profile_contract(name):
-    values = json.loads((TERRAFORM_DIR / "profiles" / f"{name}.tfvars.json").read_text())
+    values = json.loads((TERRAFORM_DIR / "profiles" / f"{name}.example.json").read_text())
     declarations = no_comments(tf_text("variables.tf"))
     assert values
     for key, value in values.items():

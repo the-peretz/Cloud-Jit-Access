@@ -24,7 +24,7 @@ it("restricts drafts to administrators", () => {
 });
 
 it.each(["conservative", "recommended"] as const)("matches the %s Terraform example", profile => {
-  const file = join(__dirname, "../../../infrastructure/terraform/profiles", profile + ".tfvars.json");
+  const file = join(__dirname, "../../../infrastructure/terraform/profiles", profile + ".example.json");
   expect(buildDraft(profile, [], {}, false).values).toEqual(JSON.parse(readFileSync(file, "utf8")));
 });
 
