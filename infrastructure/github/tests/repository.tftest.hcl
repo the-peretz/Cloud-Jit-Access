@@ -2,6 +2,7 @@ mock_provider "github" {
   mock_data "github_repository" {
     defaults = {
       name           = "sample"
+      html_url       = "https://github.com/Example/Sample"
       node_id        = "example"
       default_branch = "main"
     }
@@ -68,7 +69,24 @@ run "reject_other_default_branch" {
   command = plan
   override_data {
     target = data.github_repository.target
-    values = { default_branch = "other" }
+    values = {
+      name           = "sample"
+      default_branch = "other"
+      html_url       = "https://github.com/example/sample"
+    }
+  }
+  expect_failures = [data.github_repository.target]
+}
+
+run "reject_transferred_repository" {
+  command = plan
+  override_data {
+    target = data.github_repository.target
+    values = {
+      name           = "sample"
+      default_branch = "main"
+      html_url       = "https://github.com/another-owner/sample"
+    }
   }
   expect_failures = [data.github_repository.target]
 }

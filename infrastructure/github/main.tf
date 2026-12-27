@@ -17,8 +17,13 @@ data "github_repository" "target" {
 
   lifecycle {
     postcondition {
-      condition     = self.default_branch == "main" && lower(self.name) == lower(var.repository)
-      error_message = "Verify the repository name and main default branch before adoption."
+      # A transfer can redirect the original lookup to a different owner.
+      condition = (
+        self.default_branch == "main" &&
+        lower(self.name) == lower(var.repository) &&
+        lower(replace(self.html_url, "/^https://[^/]+//", "")) == lower("${var.owner}/${var.repository}")
+      )
+      error_message = "Verify the canonical owner, repository name and main default branch before adoption."
     }
   }
 }
