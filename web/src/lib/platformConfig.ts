@@ -101,13 +101,15 @@ export function buildDraft(profile: Profile, selected: Vendor[], inputs: Record<
     const provider: Provider = providers[id];
     for (const [key, label, pattern, destination] of provider.fields) {
       const value = inputs[key] ?? "";
-      if (destination === "mapping" && !value) continue;
+      if (destination === "mapping" && (sync || !value)) continue;
       if (!pattern.test(value) || /^(?:gh[pousr]_|github_pat_|AKIA|ASIA)/i.test(value)) {
         errors.push(label);
         continue;
       }
-      if (destination === "mapping") settings[key] = JSON.stringify({ ReadOnly: value });
-      else if (destination === "setting") settings[key] = JSON.stringify(value);
+      if (destination === "mapping") {
+        values.flag_sync_provider_role_catalogs = false;
+        settings[key] = JSON.stringify({ ReadOnly: value });
+      } else if (destination === "setting") settings[key] = JSON.stringify(value);
       else if (key === "domain") values.gcp_allowed_member_domains = [value];
       else if (key === "oci_group") settings.oci_group_ids = JSON.stringify({ ReadOnly: { DEFAULT: value } });
       else values[key] = value;

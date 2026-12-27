@@ -90,3 +90,22 @@ it("encodes provider mappings as JSON strings and rejects credentials in allowed
   expect(result.errors).toHaveLength(1);
   expect(result.values.provider_settings).toEqual({ alicloud_access_config_ids: '{"ReadOnly":"ac-1"}' });
 });
+
+it.each([
+  ["Tencent Cloud", "Optional Tencent ReadOnly configuration ID", "role_config_ids", "rc-1"],
+  ["Alibaba Cloud", "Optional Alibaba ReadOnly configuration ID", "alicloud_access_config_ids", "ac-1"],
+])("gives %s catalog ownership to one writer at a time", (vendor, label, key, value) => {
+  render(<PlatformPage />);
+  fireEvent.click(screen.getByLabelText(vendor));
+  const input = screen.getByLabelText(label);
+  fireEvent.change(input, { target: { value } });
+  expect(draft().flag_sync_provider_role_catalogs).toBe(false);
+  expect(draft().provider_settings[key]).toBe(JSON.stringify({ ReadOnly: value }));
+  fireEvent.click(screen.getByLabelText(/Sync role catalogs/));
+  expect(input).toBeDisabled();
+  expect(screen.getByText(/existing Terraform-managed mappings/)).toBeVisible();
+  expect(draft().flag_sync_provider_role_catalogs).toBe(true);
+  expect(draft().provider_settings).toBeUndefined();
+  fireEvent.click(screen.getByLabelText(/Sync role catalogs/));
+  expect(draft().provider_settings[key]).toBe(JSON.stringify({ ReadOnly: value }));
+});

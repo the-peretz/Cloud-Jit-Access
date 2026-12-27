@@ -53,6 +53,11 @@ function PlatformEditor({ accepting }: { accepting?: boolean }) {
             onChange={e => setOverrides({ ...overrides, [key]: e.target.checked })} />{features[key]}</label>)}
         <label className={row}><input type="checkbox" checked={sync} onChange={e => setSync(e.target.checked)} />
           Sync role catalogs for Tencent and Alibaba</label>
+        {sync ? <p role="alert">Catalog sync writes both role maps. Check existing Terraform-managed mappings
+          (role_config_ids and alicloud_access_config_ids) and transfer ownership before enabling sync.
+          This draft excludes manual mappings.</p> :
+          values.flag_sync_provider_role_catalogs === false &&
+            <p role="status">Manual mappings disable catalog sync for both Tencent and Alibaba in this draft.</p>}
       </section>
       <section className={panel}>
         <h2 className="font-bold">2 · Draft providers</h2>
@@ -67,9 +72,9 @@ function PlatformEditor({ accepting }: { accepting?: boolean }) {
                 {provider.label}</label>
               {active && <>
                 <p className="text-ink-muted">{provider.guide}</p>
-                {provider.fields.map(([key, label]) =>
+                {provider.fields.map(([key, label, , destination]) =>
                   <label key={key} className="block">{label}
-                    <input autoComplete="off" className="mt-1 block w-full rounded border border-border-subtle bg-surface-raised p-2"
+                    <input disabled={sync && destination === "mapping"} autoComplete="off" className="mt-1 block w-full rounded border border-border-subtle bg-surface-raised p-2"
                       value={inputs[key] ?? ""} aria-invalid={errors.includes(label)}
                       onChange={e => setInputs({ ...inputs, [key]: e.target.value })} />
                   </label>)}
