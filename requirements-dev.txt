@@ -4,18 +4,18 @@
 # Exact pins, deliberately. These versions are what the suite is green
 # against locally as of 2026-09-10, and a CI run that silently picks up a
 # newer moto is a CI run whose failures no commit explains.
-moto==5.1.21
+moto==5.2.7
 pytest==9.2.0
-ruff==0.16.2
+ruff==0.17.8
 
 # httpx is not reachable from requirements.txt's pinned closure (fastapi and
 # starlette only pull it in as an optional extra; mcp needs httpx2, a
 # different package) -- yet 39+ test modules build a
 # starlette.testclient.TestClient, which imports httpx directly.
-httpx==0.28.1
+httpx==0.29.0
 
 # Runs the org's .pre-commit-config.yaml locally / in CI.
-pre-commit==4.6.2
+pre-commit==4.7.0
 
 # tests/terraform/test_pr_workflow.py parses .github/workflows/pr.yml
 # directly. pre-commit pulls PyYAML in transitively today, but pinning it
