@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 from unittest.mock import Mock
@@ -142,3 +143,36 @@ def test_publish_gates(tmp_path, mode):
     assert (tmp_path / "result").exists() == (mode == "ok")
     if mode == "ok":
         assert expected in (tmp_path / "result").read_text()
+
+
+@pytest.mark.parametrize(("mode", "expected"), [("timeout", 124), ("interrupt", 130), ("terminate", 143)])
+def test_make_timeout_stops_descendants(tmp_path, mode, expected):
+    # The parent exits on TERM. Its child stays alive unless the wrapper escalates.
+    child = """
+import os, signal, subprocess, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, lambda *_: Path("terminated").touch())
+Path("started").touch()
+if sys.argv[1] != "timeout":
+    wrapper = int(sys.argv[2])
+    cmd = subprocess.check_output(["ps", "-p", str(wrapper), "-o", "command="], text=True, timeout=2)
+    assert "scripts/timeout.py" in cmd and os.getppid() == os.getpgid(0)
+    os.kill(wrapper, signal.SIGINT if sys.argv[1] == "interrupt" else signal.SIGTERM)
+time.sleep(4)
+Path("escaped").touch()
+"""
+    parent = """
+import os, subprocess, sys
+subprocess.run([sys.executable, "-c", sys.argv[1], sys.argv[2], str(os.getppid())], timeout=6)
+"""
+    # Capturing stdout keeps communicate() waiting until descendants close the pipe.
+    result = subprocess.run(
+        [sys.executable, ROOT / "scripts/timeout.py", "1", sys.executable, "-c", parent, child, mode],
+        cwd=tmp_path,
+        capture_output=True,
+        timeout=8,
+    )
+    assert result.returncode == expected, result.stderr
+    assert (tmp_path / "started").exists()
+    assert (tmp_path / "terminated").exists()
+    assert not (tmp_path / "escaped").exists()

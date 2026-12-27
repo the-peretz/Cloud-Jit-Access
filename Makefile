@@ -4,7 +4,7 @@
 PYTHON ?= python3
 TF_ROOTS := infrastructure/bootstrap infrastructure/terraform $(wildcard infrastructure/vendors/*/)
 # Portable wall-clock limit, including on macOS without GNU timeout.
-bounded = $(PYTHON) -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[2:], timeout=int(sys.argv[1])).returncode)'
+bounded = $(PYTHON) scripts/timeout.py
 
 help:
 	@echo 'Local targets: build, check, tf-lint'
