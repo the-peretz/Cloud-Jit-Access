@@ -82,8 +82,8 @@ def create_scim_token(created_by: str) -> tuple[dict, str]:
         "revoked": False,
     }
     _scim_tokens_core.put_scim_token_record(item)
-    # token_id only -- never the secret, never the digest.
-    logger.info("scim token created token_id=%s", generated.token_id)
+    # Token identifiers belong in the audit event only.
+    logger.info("scim token created")
     emit(
         "scim.token_created",
         created_by.strip(),
@@ -109,7 +109,7 @@ def revoke_scim_token(token_id: str, revoked_by: str) -> bool:
     revoked = _scim_tokens_core.revoke_scim_token_record(token_id, _utc_now().isoformat())
     if not revoked:
         return False
-    logger.info("scim token revoked token_id=%s by=%s", token_id, revoked_by)
+    logger.info("scim token revoked")
     emit("scim.token_revoked", revoked_by, "user", details={"token_id": token_id})
     return True
 
@@ -131,6 +131,6 @@ def authenticate_scim_token(full_token: str) -> dict | None:
     if record.get("revoked"):
         return None
     if not verify_secret(secret, record.get("salt", ""), record.get("hashed_secret", "")):
-        logger.warning("scim token secret mismatch token_id=%s", token_id)
+        logger.warning("scim token secret mismatch")
         return None
     return _public(record)

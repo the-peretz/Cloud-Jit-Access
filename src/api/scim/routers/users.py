@@ -187,11 +187,7 @@ def _enqueue_deprovision(scim_id: str, *, reason: str, email: str | None) -> Non
     try:
         enqueue_scim_deprovision(scim_id, reason=reason, email=email)
     except Exception:
-        # Exception class only in the message; no email, no token material.
-        logger.exception(
-            "Failed to enqueue SCIM de-provisioning; the SCIM response is unaffected (reason=%s)",
-            reason,
-        )
+        logger.error("scim enqueue Users failed")
 
 
 def _normalize_paging(start_index: int | None, count: int | None) -> tuple[int, int]:

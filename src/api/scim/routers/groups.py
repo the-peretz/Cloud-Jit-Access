@@ -192,12 +192,7 @@ def _enqueue_membership_removed(user_id: str) -> None:
     try:
         enqueue_scim_deprovision(user_id, reason=MEMBERSHIP_REMOVED_REASON, email=email)
     except Exception:
-        # Exception class only in the message; no email, no token material.
-        logger.exception(
-            "Failed to enqueue SCIM de-provisioning after a group membership "
-            "removal; the SCIM response is unaffected (reason=%s)",
-            MEMBERSHIP_REMOVED_REASON,
-        )
+        logger.error("scim enqueue Groups failed")
 
 
 def _normalize_paging(start_index: int | None, count: int | None) -> tuple[int, int]:

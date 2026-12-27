@@ -92,7 +92,7 @@ def create_scim_app():
     install_exception_handlers(app)
 
     # The authentication middleware, before the routers see anything.
-    app.middleware("http")(_authenticate_scim_request)
+    app.middleware("http")(_scim_request)
 
     app.include_router(scim_discovery.router)
     app.include_router(scim_users.router)
@@ -104,6 +104,28 @@ def create_scim_app():
     # /v1 handler wins and JumpCloud receives an envelope it cannot parse.
     install_scim_exception_handlers(app)
     return app
+
+
+async def _scim_request(request, call_next):
+    """Keep unexpected errors out of the generic API and adapter traceback logs."""
+    from fastapi.responses import JSONResponse
+
+    from src.api.errors import error_body
+    from src.api.scim.wirelog import log_scim_outcome
+
+    try:
+        response = await _authenticate_scim_request(request, call_next)
+    except Exception:
+        # Preserve the general API's unhandled-error response shape.
+        response = JSONResponse(
+            status_code=500,
+            content=error_body(
+                "internal_error", "Internal server error", getattr(request.state, "request_id", "unknown")
+            ),
+        )
+    template = getattr(request.scope.get("route"), "path", "")
+    log_scim_outcome(request.method, template, response.status_code)
+    return response
 
 
 async def _authenticate_scim_request(request, call_next):

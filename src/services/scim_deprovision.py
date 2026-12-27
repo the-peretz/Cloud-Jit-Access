@@ -251,8 +251,7 @@ def enqueue_scim_deprovision(user_scim_id: str, *, reason: str, email: str | Non
     response must never depend on it -- so raising here is a signal for logs and
     alarms, not something that reaches the IdP.
 
-    Logs ``reason`` and ``user_scim_id`` only. No email: this is on the IdP sync
-    hot path and the audit log, not this logger, is the record of who was
+    Logs only a static queue outcome. The audit trail records who was
     de-provisioned.
     """
     if not isinstance(user_scim_id, str) or not user_scim_id.strip():
@@ -282,11 +281,7 @@ def enqueue_scim_deprovision(user_scim_id: str, *, reason: str, email: str | Non
     )
     if response.get("StatusCode") != 202:
         raise RuntimeError("Async SCIM de-provisioning was not accepted")
-    logger.info(
-        "Queued SCIM de-provisioning (user_scim_id=%s, reason=%s)",
-        user_scim_id,
-        reason,
-    )
+    logger.info("scim deprovision queued")
 
 
 def _github_jit_leases_for(email: str) -> list[tuple[str, str]]:
