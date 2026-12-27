@@ -1,4 +1,4 @@
-slack-bolt==1.21.3
+slack-bolt==1.31.2
 slack-sdk==3.33.5
 tencentcloud-sdk-python-organization==3.0.1264
 tencentcloud-sdk-python-cam==3.0.1264
