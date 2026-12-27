@@ -4,7 +4,7 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = "~> 5.0"
+      version = "~> 6.75"
     }
     # edge_api.tf's random_password.origin_verify: the CloudFront
     # origin-verify secret is Terraform-generated (no human in that loop --
