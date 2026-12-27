@@ -535,3 +535,35 @@ def test_deactivation_enqueues_the_credential_sweep(directory, monkeypatch):
     payload = json.loads(invoked[0]["Payload"].decode())
     assert payload["action"] == "scim_deprovision"
     assert payload["user_scim_id"] == directory["user"]["scim_id"]
+
+
+@pytest.mark.parametrize("status", [200, 401, 500])
+def test_scim_gateway_hides_mangum_access_and_exception_logs(directory, status, monkeypatch, caplog):
+    import logging
+
+    from src import app_identity_boundary as boundary
+    from src.security import directory_ingress
+
+    async def broken_app(scope, receive, send):
+        raise RuntimeError("Bearer private@example.invalid")
+
+    if status == 500:
+        # Escape the app middleware to exercise Mangum's own exception handling.
+        monkeypatch.setattr(directory_ingress, "create_scim_app", lambda: broken_app)
+    monkeypatch.setattr(boundary, "_scim_handler", None)
+    identifier = directory["user"]["scim_id"]
+    token = directory["token"] if status != 401 else ""
+    event = _scim_event("GET", f"/scim/v2/Users/{identifier}", token=token)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        response = boundary.lambda_handler(event, None)
+        logging.getLogger("mangum.http").info("unrelated request")
+
+    assert response["statusCode"] == status
+    assert "unrelated request" in caplog.messages
+    assert "private@example.invalid" not in caplog.text
+    assert "Bearer" not in caplog.text
+    assert identifier not in caplog.text
+    assert "/scim/" not in caplog.text
+    if status != 500:
+        assert f"scim GET Users {status // 100}xx" in caplog.messages

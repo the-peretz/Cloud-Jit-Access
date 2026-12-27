@@ -438,6 +438,13 @@ def _get_oauth_handler():
 
 
 _scim_handler = None
+_scim_adapter_active: ContextVar[bool] = ContextVar("scim_adapter_active", default=False)
+
+
+def _allow_mangum_log(record: logging.LogRecord) -> bool:
+    # Mangum logs raw paths and tracebacks outside the ASGI middleware.
+    # Its logger is shared with OAuth, so only suppress this request context.
+    return not _scim_adapter_active.get()
 
 
 def _get_scim_handler():
@@ -450,7 +457,17 @@ def _get_scim_handler():
 
         # lifespan="off" for the same reason the OAuth app uses it: no MCP
         # mount, so there is no lifespan to run.
-        _scim_handler = Mangum(create_scim_app(), lifespan="off")
+        adapter = Mangum(create_scim_app(), lifespan="off")
+        logging.getLogger("mangum.http").addFilter(_allow_mangum_log)
+
+        def serve(event, context):
+            reset = _scim_adapter_active.set(True)
+            try:
+                return adapter(event, context)
+            finally:
+                _scim_adapter_active.reset(reset)
+
+        _scim_handler = serve
     return _scim_handler
 
 
@@ -734,6 +751,7 @@ def handle_web_request(event: dict) -> dict:
 
     if identity_route:
         from src.security.identity_console import handle
+
         return handle(event, identity, route)
 
     # Console roles: add the signed console:<area>:<level> scopes this person's roles grant.
