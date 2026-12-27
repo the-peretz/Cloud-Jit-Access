@@ -1,0 +1,103 @@
+mock_provider "aws" {
+  mock_data "aws_iam_policy_document" {
+    defaults = { json = "{\"Version\":\"2012-10-17\",\"Statement\":[]}" }
+  }
+}
+mock_provider "aws" {
+  alias = "chatbot"
+}
+mock_provider "random" {}
+mock_provider "archive" {}
+
+variables {
+  release_commit     = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  aws_account_id     = "123456789012"
+  route53_zone_id    = "ZEXAMPLE123"
+  site_domain        = "console.example.com"
+  api_domain         = "api.example.com"
+  slack_workspace_id = "T01ABCDEFGH"
+  spa_bucket_name    = "example-console-bucket"
+  ops_email          = "ops@example.com"
+  image_digest       = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  identity = {
+    issuer                 = "https://id.example.com"
+    client_id              = "example-broker"
+    authorization_endpoint = "https://id.example.com/authorize"
+    token_endpoint         = "https://id.example.com/token"
+    jwks_uri               = "https://id.example.com/keys"
+  }
+  initial_access = {
+    admin_users      = ["U01ABCDEFGH"]
+    admin_emails     = ["admin@example.com"]
+    approval_channel = "C01ABCDEFGH"
+    reviewed_by      = "reviewer@example.com"
+  }
+}
+
+run "private_defaults" {
+  command = plan
+  assert {
+    condition     = !jsondecode(aws_s3_object.runtime.content).allowTestTokenInjection && jsondecode(aws_s3_object.runtime.content).apiBaseUrl == "https://api.example.com"
+    error_message = "Only production console settings may be published."
+  }
+  assert {
+    condition     = length(aws_dynamodb_table_item.initial_authority) == 5 && jsondecode(aws_dynamodb_table_item.initial_ruleset.item).default_action.S == "deny" && !jsondecode(aws_dynamodb_table_item.initial_authority["auto_approve"].item).value.BOOL
+    error_message = "Initial access must require explicit policy and approval."
+  }
+  assert {
+    condition     = length(aws_lambda_function.github_authority) == 0 && length(aws_iam_role.cab_ci_plan) == 0 && length(var.jit_providers) == 0
+    error_message = "Fresh installations must exclude optional integrations."
+  }
+}
+
+run "reject_empty_administrators" {
+  command = plan
+  variables {
+    initial_access = {
+      admin_users      = []
+      admin_emails     = []
+      approval_channel = "C01ABCDEFGH"
+      reviewed_by      = "reviewer@example.com"
+    }
+  }
+  expect_failures = [var.initial_access]
+}
+
+run "all_vendors" {
+  command = plan
+  variables {
+    route53_zone_id                   = null
+    jit_providers                     = ["aws", "tencent", "alicloud"]
+    flag_provider_grant_via_worker    = true
+    flag_provider_revoke_via_worker   = true
+    flag_provider_aws_gov             = true
+    provision_oci_lane                = true
+    provision_gcp_lane                = true
+    flag_provider_oci                 = true
+    flag_provider_gcp                 = true
+    github_app_id                     = "1234567"
+    github_organization_id            = "87654321"
+    github_organization_login         = "example-org"
+    github_installation_id            = "12345678"
+    github_app_private_key_secret_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:github-app-key-AbCdEf"
+    flag_github_jit_workers_enabled   = true
+    flag_github_jit_accept_requests   = true
+    flag_github_jit_grant_enabled     = true
+    identity = {
+      mode                   = "jumpcloud"
+      issuer                 = "https://id.example.com"
+      client_id              = "example-broker"
+      authorization_endpoint = "https://id.example.com/authorize"
+      token_endpoint         = "https://id.example.com/token"
+      jwks_uri               = "https://id.example.com/keys"
+    }
+  }
+  assert {
+    condition     = length(aws_route53_record.platform) == 0 && length(aws_lambda_function.gcp_lane) == 1 && length(aws_lambda_function.oci_lane) == 1 && length(aws_lambda_function.github_authority) == 1
+    error_message = "External DNS and all configured workers must coexist."
+  }
+  assert {
+    condition     = length(local.initial_documents) == 7 && contains(keys(local.operator_settings), "jumpcloud_issuer") && !contains(keys(local.operator_settings), "oidc_broker")
+    error_message = "Use the selected identity provider and initialize GitHub authority."
+  }
+}

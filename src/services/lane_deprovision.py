@@ -1,0 +1,209 @@
+"""Lane part of a SCIM offboarding (spec 5.1a, "De-provision marker and second pass").
+
+An offboarding writes the de-provision marker first (``lane_request_store.put_deprovision_marker``), so a row stamped
+or confirmed after it cannot reach ``granted``. The first pass can still miss a row that was ``processing`` or only
+just ``approved``, so a delayed second pass (``second_pass_delay_seconds`` later) walks every live partition once
+more and revokes whatever the first pass missed. Each revoke writes the end-intent mark, and its conditional status
+write makes the row terminal.
+
+Import shape (F-IMP): the proxy is reached only through ``get_provider`` (inside ``core.grants``); nothing here
+imports ``lane_proxy`` or ``oci_identity``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import time
+from collections.abc import Callable
+from datetime import datetime, timezone
+
+from src.core.errors import InvalidState, NotFound
+from src.core.grant_coverage import COVERAGE_LOOKBACK
+from src.core.grants import revoke
+from src.core.lanes import is_lane_provider, lane_alert_names, lane_display_name, lane_provider_ids, lane_timing
+from src.core.oci import marker_key
+from src.core.provider_catalog import get as get_catalog_entry, permission_config_key
+from src.services import dynamo, lane_cleanup
+from src.services.lane_cleanup import SCHEDULE_NAME_LIMIT
+from src.services.ops_notify import notify_operators
+from src.services.scheduler import create_one_shot_schedule
+
+logger = logging.getLogger(__name__)
+
+SECOND_PASS_ACTION = "lane_deprovision_second_pass"
+
+
+def _parse(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+
+
+def second_pass_schedule_name(provider_id: str, email: str, deprovisioned_at: str) -> str:
+    """``<provider>-second-pass-<32 hex of sha256(marker_key)>-<epoch>``: no email in it, and 59 characters for
+    ``oci``. Scheduler allows 64: when a longer provider id would exceed it, the provider id is cut and the digest
+    is 16 hex of ``<provider>:<marker_key>`` (deterministic, unique per user, provider and epoch)."""
+    marker = marker_key(email)
+    epoch = int(_parse(deprovisioned_at).timestamp())
+    digest = hashlib.sha256(marker.encode("utf-8")).hexdigest()[:32]
+    name = f"{provider_id}-second-pass-{digest}-{epoch}"
+    if len(name) <= SCHEDULE_NAME_LIMIT:
+        return name
+    digest = hashlib.sha256(f"{provider_id}:{marker}".encode("utf-8")).hexdigest()[:16]
+    room = SCHEDULE_NAME_LIMIT - len("-second-pass-") - len(digest) - 1 - len(str(epoch))
+    return f"{provider_id[:room]}-second-pass-{digest}-{epoch}"
+
+
+def schedule_lane_second_pass(provider_id: str, email: str, deprovisioned_at: str, *, target_arn: str) -> None:
+    """One-shot schedule firing ``second_pass_delay_seconds`` from now. Raises on failure; the caller alerts."""
+    if not isinstance(target_arn, str) or not target_arn:
+        raise ValueError("target_arn must be a non-empty string")
+    create_one_shot_schedule(
+        name=second_pass_schedule_name(provider_id, email, deprovisioned_at),
+        delay_seconds=lane_timing(provider_id).second_pass_delay_seconds,
+        target_arn=target_arn,
+        scheduler_role_arn=os.environ["SCHEDULER_ROLE_ARN"],
+        payload={
+            "action": SECOND_PASS_ACTION,
+            "provider": provider_id,
+            "email": email,
+            "deprovisioned_at": deprovisioned_at,
+        },
+        caller="lane_second_pass",
+    )
+
+
+def _alert(client, reason: str, detail: str, provider_id: str | None = None) -> None:
+    try:
+        notify_operators(client, reason=reason, detail=detail, lane_names=lane_alert_names(provider_id))
+    except Exception as error:
+        logger.error("lane_second_pass.alert_failed reason=%s exception_class=%s", reason, type(error).__name__)
+
+
+def sweep_processing_rows(email: str, *, sweep_one: Callable, max_pages: int) -> bool:
+    """Offboarding reaches lane rows still in ``processing``: the lane may already have an add in flight.
+
+    The human-grant walk covers ``grant_pending``; ``processing`` is outside ``ACTIVE_GRANT_STATUSES``. ``sweep_one``
+    revokes one row and isolates its own failures. True when the walk could not finish (a read failed or the page
+    bound was hit); a row the index has not shown yet is caught by the second pass.
+    """
+    wanted = email.strip().casefold()
+    start_key = None
+    for _ in range(max_pages):
+        try:
+            rows, start_key = dynamo.list_requests_by_status("processing", start_key=start_key)
+        except Exception as error:
+            logger.error("De-provision processing-row listing failed (exception_class=%s)", type(error).__name__)
+            return True
+        for row in rows:
+            if is_lane_provider(row.cloud_provider) and (row.user_email or "").strip().casefold() == wanted:
+                sweep_one(row)
+        if start_key is None:
+            return False
+    logger.error("De-provision processing walk hit its page bound with a live cursor")
+    return True
+
+
+def schedule_second_pass_if_configured(email: str, deprovisioned_at: str, *, client, target_arn: str | None) -> None:
+    """Schedule one delayed second pass per configured lane. A failure alerts and never raises."""
+    for provider_id in lane_provider_ids():
+        try:
+            if not dynamo.get_config_value(permission_config_key(get_catalog_entry(provider_id))):
+                continue
+            schedule_lane_second_pass(
+                provider_id, email, deprovisioned_at, target_arn=target_arn or os.environ.get("REVOKE_LAMBDA_ARN", "")
+            )
+        except Exception as error:
+            logger.error("lane_second_pass.schedule_failed exception_class=%s", type(error).__name__)
+            _alert(
+                client,
+                "lane_second_pass_failed",
+                f"The second {lane_display_name(provider_id)} de-provision pass could not be scheduled for an "
+                "offboarded user.",
+                provider_id,
+            )
+
+
+def process_lane_deprovision_second_pass(
+    event: dict,
+    *,
+    client,
+    followup_target_arn: str | None = None,
+    deadline_ms: int | None = None,
+    in_revoke_worker: bool = False,
+) -> dict:
+    """Revoke every live row of the event's lane for the departed user that the first pass can have missed.
+
+    Raises ``ValueError`` for a payload that can never be processed (the revoke Lambda drops it). Rows created at or
+    after ``deprovisioned_at`` belong to a re-provisioned user and are left alone. Returns
+    ``{"revoked", "skipped", "failed", "truncated"}``.
+    """
+    # Lazy: scim_deprovision imports this module.
+    from src.services import scim_deprovision
+
+    provider_id = event.get("provider") if isinstance(event, dict) else None
+    email = event.get("email") if isinstance(event, dict) else None
+    deprovisioned_at = event.get("deprovisioned_at") if isinstance(event, dict) else None
+    if not isinstance(provider_id, str) or not is_lane_provider(provider_id):
+        # Never guess a lane: a payload that names none (or a non-lane provider) is refused with an alert.
+        _alert(
+            client,
+            "lane_second_pass_failed",
+            "A lane de-provision second pass arrived with no valid lane in its payload and was not run. "
+            "Check the offboarded user's lane requests.",
+        )
+        raise ValueError("invalid lane second pass event")
+    if not isinstance(email, str) or not email.strip() or not isinstance(deprovisioned_at, str):
+        raise ValueError("invalid lane second pass event")
+    try:
+        created_after = (_parse(deprovisioned_at) - COVERAGE_LOOKBACK).isoformat()
+    except ValueError as error:
+        raise ValueError("invalid lane second pass event") from error
+
+    result = {"revoked": 0, "skipped": 0, "failed": 0, "truncated": False}
+    wanted = email.strip().casefold()
+    rows, complete = lane_cleanup.iter_lane_live_rows(provider_id, created_after=created_after, deadline_ms=deadline_ms)
+    if not complete:
+        result["truncated"] = True
+        _alert(
+            client,
+            "lane_second_pass_incomplete",
+            f"The {lane_display_name(provider_id)} de-provision second pass could not read every live row, so a row "
+            f"may be unrevoked. Check the departed user's {lane_display_name(provider_id)} requests.",
+            provider_id,
+        )
+    for row in rows:
+        if (row.user_email or "").strip().casefold() != wanted or not (row.created_at or "") < deprovisioned_at:
+            continue
+        try:
+            revoke(
+                row.request_id,
+                scim_deprovision.DEPROVISION_ACTOR,
+                scim_deprovision.DEPROVISION_SOURCE,
+                client=client,
+                reason="access de-provisioned in the identity provider (second pass)",
+                actor_type=scim_deprovision.DEPROVISION_ACTOR_TYPE,
+                followup_target_arn=followup_target_arn,
+                in_revoke_worker=in_revoke_worker,
+                deadline_ms=deadline_ms,
+            )
+        except (NotFound, InvalidState):
+            result["skipped"] += 1
+        except Exception as error:
+            result["failed"] += 1
+            logger.error(
+                "lane_second_pass.revoke_failed request_id=%s exception_class=%s", row.request_id, type(error).__name__
+            )
+            scim_deprovision._alert_operators(client)
+        else:
+            result["revoked"] += 1
+    logger.info(
+        "lane_second_pass.finished revoked=%d skipped=%d failed=%d truncated=%s at=%d",
+        result["revoked"],
+        result["skipped"],
+        result["failed"],
+        result["truncated"],
+        int(time.time()),
+    )
+    return result

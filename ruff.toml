@@ -1,0 +1,22 @@
+target-version = "py311"
+line-length = 120
+
+extend-exclude = [
+    "web",
+    "dist",
+    ".claude/worktrees",
+    ".worktrees",
+    # ruff 0.16 formats fenced ```python blocks in Markdown by default. Markdown
+    # is prose, not shipped code, wherever it lives in the tree -- excluded by
+    # extension rather than by directory so this holds regardless of location.
+    "*.md",
+]
+
+# Rule set pinned explicitly to E4/E7/E9 + F, to avoid mass churn on the
+# existing codebase. Ruff 0.16 widened its own default rule set beyond
+# E4/E7/E9/F, so leaving `select` unset silently pulls in the new defaults
+# on every ruff upgrade. Pinning here freezes the selection regardless of
+# what future ruff versions default to. Adopting the wider set is a
+# separate decision, made deliberately, not by default.
+[lint]
+select = ["E4", "E7", "E9", "F"]

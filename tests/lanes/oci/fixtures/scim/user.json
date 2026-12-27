@@ -1,0 +1,7 @@
+{
+  "_unverified": true,
+  "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+  "id": "user-id-1",
+  "userName": "alice@example.invalid",
+  "active": true
+}

@@ -1,0 +1,36 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [
+    {
+      "address": "aws_lambda_function.main",
+      "type": "aws_lambda_function",
+      "name": "main",
+      "mode": "managed",
+      "change": {
+        "actions": ["update"],
+        "before": {
+          "image_uri": "900000001001.dkr.ecr.us-east-1.amazonaws.com/cloud-access-bot@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        "after": {
+          "image_uri": "900000001001.dkr.ecr.us-east-1.amazonaws.com/cloud-access-bot@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+        }
+      }
+    },
+    {
+      "address": "aws_iam_role_policy.main_exec",
+      "type": "aws_iam_role_policy",
+      "name": "main_exec",
+      "mode": "managed",
+      "change": {
+        "actions": ["update"],
+        "before": {
+          "policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"dynamodb:GetItem\",\"Resource\":\"*\"},{\"Effect\":\"Allow\",\"Action\":\"ssm:GetParameter\",\"Resource\":\"*\"}]}"
+        },
+        "after": {
+          "policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"dynamodb:GetItem\",\"Resource\":\"*\"}]}"
+        }
+      }
+    }
+  ],
+  "configuration": { "root_module": { "resources": [] } }
+}

@@ -1,0 +1,52 @@
+{
+  "display_information": {
+    "name": "Cloud JIT Access",
+    "description": "Request and manage cloud access directly from Slack",
+    "background_color": "#2c3e50"
+  },
+  "features": {
+    "app_home": {
+      "home_tab_enabled": true,
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": false
+    },
+    "bot_user": {
+      "display_name": "Cloud JIT Access",
+      "always_online": false
+    },
+    "slash_commands": [
+      {
+        "command": "/cloudaccess",
+        "url": "https://slack.example.invalid/Prod/slack/events",
+        "description": "Request access to a cloud account",
+        "usage_hint": "request",
+        "should_escape": false
+      }
+    ]
+  },
+  "oauth_config": {
+    "scopes": {
+      "bot": [
+        "commands",
+        "chat:write",
+        "users:read",
+        "users:read.email",
+        "im:history"
+      ]
+    }
+  },
+  "settings": {
+    "event_subscriptions": {
+      "request_url": "https://slack.example.invalid/Prod/slack/events",
+      "bot_events": ["message.im", "app_home_opened"]
+    },
+    "interactivity": {
+      "is_enabled": true,
+      "request_url": "https://slack.example.invalid/Prod/slack/events",
+      "message_menu_options_url": "https://slack.example.invalid/Prod/slack/events"
+    },
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": false,
+    "token_rotation_enabled": false
+  }
+}

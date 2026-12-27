@@ -1,0 +1,22 @@
+{
+  "synthetic": "Not observed: a made-up external address returns 'does not exist' (see observed_nonexistent_external_user.json). Written from Google's documented domain-restricted-sharing refusal; verify the message text when a real external account is available. The lane refuses other domains before calling Google.",
+  "request": {
+    "policy": {
+      "bindings": [
+        { "members": ["user:someone@gmail.com"], "role": "roles/reader" }
+      ],
+      "version": 3
+    },
+    "updateMask": "bindings,etag"
+  },
+  "response": {
+    "status": 400,
+    "body": {
+      "error": {
+        "code": 400,
+        "message": "One or more users named in the policy do not belong to a permitted customer,  perhaps due to an organization policy.",
+        "status": "FAILED_PRECONDITION"
+      }
+    }
+  }
+}

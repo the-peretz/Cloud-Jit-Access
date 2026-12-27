@@ -1,0 +1,3 @@
+project_id     = "example-access-project"
+aws_account_id = "000000000000"
+lane_role_id   = "AROA00000000000000000"

@@ -1,0 +1,24 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.9.8",
+  "resource_changes": [
+    {
+      "address": "aws_cloudwatch_metric_alarm.deploy_hook_errors",
+      "type": "aws_cloudwatch_metric_alarm",
+      "name": "deploy_hook_errors",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "alarm_name": "cloud-access-bot-deploy-hook-errors"
+        }
+      },
+      "mode": "managed"
+    }
+  ],
+  "configuration": {
+    "root_module": {
+      "resources": []
+    }
+  }
+}

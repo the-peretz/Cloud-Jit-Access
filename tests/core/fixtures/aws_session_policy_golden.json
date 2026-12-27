@@ -1,0 +1,70 @@
+{
+  "cloudwatch-read:none": {
+    "scopes": ["cloudwatch-read"],
+    "selectors": null,
+    "sha256": "a686ff3fad867d9e462f5bb1dc5c3741429dff04abf6493d5428346768dea4f2",
+    "text": "{\"Statement\":[{\"Action\":[\"logs:GetLogEvents\",\"logs:FilterLogEvents\",\"logs:DescribeLogStreams\"],\"Effect\":\"Allow\",\"Resource\":\"*\",\"Sid\":\"cloudwatchreadlogs\"},{\"Action\":[\"cloudwatch:GetMetricData\",\"cloudwatch:ListMetrics\",\"cloudwatch:DescribeAlarms\",\"logs:DescribeLogGroups\"],\"Effect\":\"Allow\",\"Resource\":\"*\",\"Sid\":\"cloudwatchreadmetrics\"}],\"Version\":\"2012-10-17\"}"
+  },
+  "cloudwatch-read:sel": {
+    "scopes": ["cloudwatch-read"],
+    "selectors": {
+      "cloudwatch-read": [
+        "arn:aws:logs:us-east-1:123456789012:log-group:/golden/app"
+      ]
+    },
+    "sha256": "64d887cde9dde11b59135290ae7b1cbfd43922bbeca7acd1e979cf137130d904",
+    "text": "{\"Statement\":[{\"Action\":[\"logs:GetLogEvents\",\"logs:FilterLogEvents\",\"logs:DescribeLogStreams\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:logs:us-east-1:123456789012:log-group:/golden/app\",\"arn:aws:logs:us-east-1:123456789012:log-group:/golden/app:*\"],\"Sid\":\"cloudwatchreadlogs\"},{\"Action\":[\"cloudwatch:GetMetricData\",\"cloudwatch:ListMetrics\",\"cloudwatch:DescribeAlarms\",\"logs:DescribeLogGroups\"],\"Effect\":\"Allow\",\"Resource\":\"*\",\"Sid\":\"cloudwatchreadmetrics\"}],\"Version\":\"2012-10-17\"}"
+  },
+  "combo": {
+    "scopes": ["s3-read", "ec2-inventory-core", "cloudwatch-read"],
+    "selectors": {
+      "s3-read": ["golden-bucket"]
+    },
+    "sha256": "f64b6064141ec8a178ae9ec29040e735d90972de7ffd42fe9a00379ffb73d2c9",
+    "text": "{\"Statement\":[{\"Action\":[\"logs:GetLogEvents\",\"logs:FilterLogEvents\",\"logs:DescribeLogStreams\"],\"Effect\":\"Allow\",\"Resource\":\"*\",\"Sid\":\"cloudwatchreadlogs\"},{\"Action\":[\"cloudwatch:GetMetricData\",\"cloudwatch:ListMetrics\",\"cloudwatch:DescribeAlarms\",\"logs:DescribeLogGroups\"],\"Effect\":\"Allow\",\"Resource\":\"*\",\"Sid\":\"cloudwatchreadmetrics\"},{\"Action\":[\"ec2:DescribeInstances\",\"ec2:DescribeInstanceStatus\",\"ec2:DescribeVolumes\",\"ec2:DescribeVpcs\",\"ec2:DescribeSubnets\",\"ec2:DescribeSecurityGroups\",\"ec2:DescribeNetworkInterfaces\",\"ec2:DescribeTags\",\"ec2:DescribeAvailabilityZones\"],\"Effect\":\"Allow\",\"Resource\":\"*\",\"Sid\":\"ec2inventorycore\"},{\"Action\":[\"s3:ListBucket\",\"s3:GetBucketLocation\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::golden-bucket\"],\"Sid\":\"s3readbucket\"},{\"Action\":[\"s3:GetObject\",\"s3:GetObjectVersion\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::golden-bucket/*\"],\"Sid\":\"s3readobject\"}],\"Version\":\"2012-10-17\"}"
+  },
+  "dynamodb-item-read:none": {
+    "scopes": ["dynamodb-item-read"],
+    "selectors": null,
+    "sha256": "7cc64bc034f47887c831c0377a085c12dfbc747be7ff863b1160d2a5a4e54b0b",
+    "text": "{\"Statement\":[{\"Action\":[\"dynamodb:GetItem\",\"dynamodb:BatchGetItem\",\"dynamodb:Query\",\"dynamodb:Scan\",\"dynamodb:DescribeTable\"],\"Effect\":\"Allow\",\"Resource\":\"*\",\"Sid\":\"dynamodbitemread\"}],\"Version\":\"2012-10-17\"}"
+  },
+  "dynamodb-item-read:sel": {
+    "scopes": ["dynamodb-item-read"],
+    "selectors": {
+      "dynamodb-item-read": [
+        "arn:aws:dynamodb:us-east-1:123456789012:table/golden-table"
+      ]
+    },
+    "sha256": "cc466634f68358e18ca60802e910759ce71095383c8e752790e683193f2dffff",
+    "text": "{\"Statement\":[{\"Action\":[\"dynamodb:GetItem\",\"dynamodb:BatchGetItem\",\"dynamodb:Query\",\"dynamodb:Scan\",\"dynamodb:DescribeTable\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:dynamodb:us-east-1:123456789012:table/golden-table\"],\"Sid\":\"dynamodbitemread\"}],\"Version\":\"2012-10-17\"}"
+  },
+  "ec2-inventory-core": {
+    "scopes": ["ec2-inventory-core"],
+    "selectors": null,
+    "sha256": "344244b5b4d00e5be8feb5f615a03cb8a2ec87896ea7f24372491b5b2dbad504",
+    "text": "{\"Statement\":[{\"Action\":[\"ec2:DescribeInstances\",\"ec2:DescribeInstanceStatus\",\"ec2:DescribeVolumes\",\"ec2:DescribeVpcs\",\"ec2:DescribeSubnets\",\"ec2:DescribeSecurityGroups\",\"ec2:DescribeNetworkInterfaces\",\"ec2:DescribeTags\",\"ec2:DescribeAvailabilityZones\"],\"Effect\":\"Allow\",\"Resource\":\"*\",\"Sid\":\"ec2inventorycore\"}],\"Version\":\"2012-10-17\"}"
+  },
+  "s3-object-write:sel": {
+    "scopes": ["s3-object-write"],
+    "selectors": {
+      "s3-object-write": ["golden-bucket"]
+    },
+    "sha256": "a793c839e9aa917eb6c763adf792061c56af4628388cdc9ad2a0b6657a8849f7",
+    "text": "{\"Statement\":[{\"Action\":[\"s3:PutObject\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::golden-bucket/*\"],\"Sid\":\"s3objectwriteobject\"}],\"Version\":\"2012-10-17\"}"
+  },
+  "s3-read:none": {
+    "scopes": ["s3-read"],
+    "selectors": null,
+    "sha256": "a1211a632f6dd0b591b30f512450361eb5049ad6cf532b8c25c18e4017e6a197",
+    "text": "{\"Statement\":[{\"Action\":[\"s3:ListBucket\",\"s3:GetBucketLocation\"],\"Effect\":\"Allow\",\"Resource\":\"*\",\"Sid\":\"s3readbucket\"},{\"Action\":[\"s3:GetObject\",\"s3:GetObjectVersion\"],\"Effect\":\"Allow\",\"Resource\":\"*\",\"Sid\":\"s3readobject\"}],\"Version\":\"2012-10-17\"}"
+  },
+  "s3-read:sel": {
+    "scopes": ["s3-read"],
+    "selectors": {
+      "s3-read": ["golden-bucket/logs/"]
+    },
+    "sha256": "7eb929dd3cc09de817d5573b11bd3ae1e647e43a17c361826fc8b65ba460afea",
+    "text": "{\"Statement\":[{\"Action\":[\"s3:ListBucket\",\"s3:GetBucketLocation\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::golden-bucket\"],\"Sid\":\"s3readbucket\"},{\"Action\":[\"s3:GetObject\",\"s3:GetObjectVersion\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::golden-bucket/logs/*\"],\"Sid\":\"s3readobject\"}],\"Version\":\"2012-10-17\"}"
+  }
+}

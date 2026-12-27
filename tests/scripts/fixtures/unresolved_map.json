@@ -1,0 +1,40 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [
+    {
+      "address": "aws_lambda_function.main",
+      "type": "aws_lambda_function",
+      "name": "main",
+      "change": {
+        "actions": ["update"],
+        "before": {
+          "function_name": "cloud-access-bot-main",
+          "environment": [
+            {
+              "variables": {
+                "CONFIG_TABLE": "CloudAccess-Config",
+                "ACCOUNTS_TABLE": "CloudAccess-Accounts"
+              }
+            }
+          ]
+        },
+        "after": {
+          "function_name": "cloud-access-bot-main"
+        },
+        "after_unknown": {
+          "environment": [
+            {
+              "variables": true
+            }
+          ]
+        }
+      },
+      "mode": "managed"
+    }
+  ],
+  "configuration": {
+    "root_module": {
+      "resources": []
+    }
+  }
+}

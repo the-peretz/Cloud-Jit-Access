@@ -1,0 +1,6 @@
+{
+  "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
+  "detail": "The resource does not exist.",
+  "status": "404",
+  "urn:ietf:params:scim:api:messages:2.0:Error:messageId": "error.common.provider.resourceDoesNotExist"
+}

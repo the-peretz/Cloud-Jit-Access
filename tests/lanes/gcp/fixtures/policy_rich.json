@@ -1,0 +1,40 @@
+{
+  "version": 3,
+  "etag": "BwYabc123=",
+  "bindings": [
+    {
+      "role": "roles/viewer",
+      "members": [
+        "user:a@acme.example",
+        "group:eng@acme.example",
+        "serviceAccount:svc@proj-a.iam.gserviceaccount.com"
+      ]
+    },
+    {
+      "role": "roles/storage.objectViewer",
+      "members": [
+        "deleted:user:old@acme.example?uid=123",
+        "user:b@acme.example"
+      ],
+      "condition": {
+        "title": "business hours",
+        "description": "hand written",
+        "expression": "request.time.getHours(\"UTC\") < 18"
+      }
+    },
+    {
+      "role": "roles/compute.admin",
+      "members": ["domain:acme.example"],
+      "condition": {
+        "title": "cab-jit 11111111-1111-4111-8111-111111111111",
+        "expression": "request.time < timestamp(\"2030-01-01T00:00:00Z\")"
+      }
+    }
+  ],
+  "auditConfigs": [
+    {
+      "service": "allServices",
+      "auditLogConfigs": [{ "logType": "ADMIN_READ" }]
+    }
+  ]
+}

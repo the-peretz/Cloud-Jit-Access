@@ -1,0 +1,72 @@
+# Copy to a local terraform.tfvars and replace all sample values before planning.
+# Initialize the S3 backend separately with bucket, key, region and dynamodb_table.
+# Supply the published ECR image digest via TF_VAR_image_digest for plan/apply.
+aws_account_id     = "REPLACE_WITH_ACCOUNT_ID"
+aws_region         = "us-east-1"
+site_domain        = "access.example.com"
+api_domain         = "api.access.example.com"
+spa_bucket_name    = "replace-with-a-globally-unique-bucket"
+ops_email          = "ops@example.com"
+slack_workspace_id = "REPLACE_WITH_TEAM_ID"
+
+# Optional AWS Chatbot notifications require both workspace and channel IDs.
+# ops_chatbot_slack_team_id    = ""
+# ops_chatbot_slack_channel_id = ""
+
+# Optional GitHub Actions IAM roles are independent of GitHub JIT.
+# The optional plan role can read state. Restrict access to a protected branch.
+# The state bucket and DynamoDB lock table must match the backend configuration.
+# github_actions = {
+#   repository   = "owner/repository"
+#   branch       = "main"
+#   state_bucket = "replace-with-your-state-bucket"
+#   lock_table   = "replace-with-your-lock-table"
+# }
+
+# GitHub JIT workers, request intake and grants default to disabled.
+# Configure the GitHub App and its Secrets Manager ARN before enabling them.
+
+# Enable only configured providers, e.g. ["aws"]. Keep cleanup available
+# until every outstanding grant is revoked, even after disabling intake.
+jit_providers                   = []
+flag_provider_grant_via_worker  = true
+flag_provider_revoke_via_worker = true
+
+# Provision each executor first, then configure credentials or federation and
+# verify readiness before enabling requests. To stop new requests, disable
+# only flag_provider_* so existing grants can still be revoked. The GCP role
+# is protected from destruction because federation pins its unique ID.
+# provision_gcp_lane = true
+# flag_provider_gcp  = false
+# provision_oci_lane = true
+# flag_provider_oci  = false
+# oci_tenancy_labels = { DEFAULT = "Production", TEST = "Sandbox" }
+
+# Observe origin header checks during the pilot, then enforce after verification.
+api_edge_origin_verify_mode = "log"
+
+route53_zone_id = "ZEXAMPLE1234"
+identity = {
+  issuer                 = "https://identity.example.com"
+  client_id              = "replace-client-id"
+  authorization_endpoint = "https://identity.example.com/authorize"
+  token_endpoint         = "https://identity.example.com/token"
+  jwks_uri               = "https://identity.example.com/keys"
+}
+initial_access = {
+  reviewed_by      = "reviewer@example.com"
+  admin_emails     = ["admin@example.com"]
+  admin_users      = ["U0EXAMPLE01"]
+  approval_channel = "C0EXAMPLE01"
+}
+# provider_settings = { aws_region = "\"us-east-1\"" }
+
+# Export TF_VAR_release_commit as the 40-character Git SHA used in the image.
+# For JumpCloud set mode = "jumpcloud" inside identity.
+# Experimental repository access. Start with grants and intake disabled.
+# github_app_id                     = "100001"
+# github_organization_id            = "100002"
+# github_organization_login         = "example-org"
+# github_installation_id            = "100003"
+# github_app_private_key_secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:example"
+# flag_github_jit_workers_enabled   = true

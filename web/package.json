@@ -1,0 +1,53 @@
+{
+  "name": "cloud-access-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "test": "vitest",
+    "test:run": "vitest --run",
+    "test:e2e": "playwright test",
+    "lint": "eslint . --max-warnings 0"
+  },
+  "dependencies": {
+    "@radix-ui/react-collapsible": "^1",
+    "@radix-ui/react-select": "^2",
+    "@radix-ui/react-slot": "^1",
+    "@tanstack/react-query": "5.101.4",
+    "class-variance-authority": "^0.7",
+    "clsx": "^2",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "react-router": "7.18.2",
+    "tailwind-merge": "^3"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.5",
+    "@playwright/test": "^1.5",
+    "@tailwindcss/vite": "4.3.3",
+    "@testing-library/jest-dom": "^6",
+    "@testing-library/react": "^16",
+    "@testing-library/user-event": "^14",
+    "@types/react": "18.3.12",
+    "@types/react-dom": "18.3.1",
+    "@typescript-eslint/eslint-plugin": "^8",
+    "@typescript-eslint/parser": "^8",
+    "@vitejs/plugin-react": "^5",
+    "@vitest/coverage-v8": "4.1.10",
+    "eslint": "^9",
+    "eslint-plugin-react-hooks": "^5",
+    "globals": "14.0.0",
+    "jsdom": "^26",
+    "msw": "^2",
+    "tailwindcss": "4.3.3",
+    "typescript": "^5.6",
+    "vite": "^7",
+    "vitest": "4.1.10"
+  },
+  "msw": {
+    "workerDirectory": "public"
+  }
+}

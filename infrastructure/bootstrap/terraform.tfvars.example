@@ -1,0 +1,2 @@
+aws_account_id = "REPLACE_WITH_ACCOUNT_ID"
+state_bucket   = "replace-with-globally-unique-private-bucket"

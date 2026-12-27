@@ -1,0 +1,193 @@
+{
+  "request": {
+    "policy": {
+      "bindings": [
+        {
+          "members": ["user:member1@example.com"],
+          "role": "roles/owner"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000005"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000006"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000007"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000008"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000009"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000010"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000011"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000012"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000013"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000014"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000015"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000016"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000017"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000018"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000019"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000020"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000021"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000022"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000023"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000024"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:52Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000025"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        }
+      ],
+      "etag": "BwYAAAAAAAA=",
+      "version": 3
+    },
+    "updateMask": "bindings,etag"
+  },
+  "response": {
+    "body": {
+      "error": {
+        "code": 400,
+        "message": "The number of the bindings with same role, same member and different condition is over max value (20).",
+        "status": "INVALID_ARGUMENT"
+      }
+    },
+    "status": 400
+  }
+}

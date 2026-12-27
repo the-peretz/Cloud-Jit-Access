@@ -1,0 +1,24 @@
+node_modules/
+dist/
+coverage/
+playwright-report/
+test-results/
+.vite/
+
+# tsc -b (composite project) emits these into web/ when no outDir/noEmit is set.
+# tsconfig.node.json compiles vite.config.ts AND playwright.config.ts, so both
+# produce a .js/.d.ts pair beside the source that must never be committed —
+# a stale emitted playwright.config.js would shadow nothing at runtime but
+# would show up as untracked noise on every build.
+*.tsbuildinfo
+vite.config.js
+vite.config.d.ts
+playwright.config.js
+playwright.config.d.ts
+
+# Visual-capture output from e2e/screenshots.spec.ts. Regenerated on demand
+# with CAPTURE_SCREENSHOTS=1; these are review artifacts, not source.
+screenshots/
+
+vite/themeInit.js
+vite/themeInit.d.ts

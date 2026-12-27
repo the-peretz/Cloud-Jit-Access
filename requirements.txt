@@ -1,0 +1,21 @@
+slack-bolt==1.21.3
+slack-sdk==3.33.5
+tencentcloud-sdk-python-organization==3.0.1264
+tencentcloud-sdk-python-cam==3.0.1264
+tencentcloud-sdk-python-sts==3.0.1264
+boto3==1.43.44
+python-dotenv==1.2.4
+alibabacloud_cloudsso20210515==1.8.1
+alibabacloud_tea_openapi==0.4.7
+alibabacloud_resourcemanager20200331==2.6.2
+alibabacloud_sts20150401==1.2.0
+alibabacloud_ram20150501==1.5.0
+alibabacloud_tea==0.4.3
+fastapi==0.141.1
+mangum==0.21.0
+pyjwt[crypto]==2.15.1
+cryptography==50.0.2
+mcp==2.3.0
+# Floor, not a pin: the CA bundle must keep receiving root additions and revocations.
+# < 2026.10.19 trusts the compromised emSign ECC Root CA - G3 (GHSA-6q48-6c7w-9gw2).
+certifi>=2026.10.19

@@ -1,0 +1,40 @@
+{
+  "request": {
+    "pageSize": 3
+  },
+  "response": {
+    "body": {
+      "folders": [
+        {
+          "createTime": "2026-11-21T18:25:09.315Z",
+          "displayName": "folder 1",
+          "etag": "BwYAAAAAAAA=",
+          "name": "folders/100000000033",
+          "parent": "organizations/100000000032",
+          "state": "ACTIVE",
+          "updateTime": "2026-11-21T18:25:09.315Z"
+        },
+        {
+          "createTime": "2026-11-21T17:42:29.579Z",
+          "displayName": "folder 2",
+          "etag": "BwYAAAAAAAA=",
+          "name": "folders/100000000030",
+          "parent": "organizations/100000000032",
+          "state": "ACTIVE",
+          "updateTime": "2026-11-21T17:42:29.579Z"
+        },
+        {
+          "createTime": "2026-07-14T20:12:49.675Z",
+          "displayName": "folder 3",
+          "etag": "BwYAAAAAAAA=",
+          "name": "folders/100000000034",
+          "parent": "organizations/100000000032",
+          "state": "ACTIVE",
+          "updateTime": "2026-07-14T20:12:49.675Z"
+        }
+      ],
+      "nextPageToken": "NEXT_PAGE_TOKEN"
+    },
+    "status": 200
+  }
+}

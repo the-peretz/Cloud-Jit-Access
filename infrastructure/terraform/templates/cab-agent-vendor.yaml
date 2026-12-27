@@ -1,0 +1,137 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  cab-agent-vendor role + cab-agent-ceiling-v1 managed policy (agent-access
+  spec 3.7). GENERATED FILE -- do not hand-edit. Regenerate with
+  `scripts/emit_ceiling_actions.py emit-template --out
+  infrastructure/terraform/templates/cab-agent-vendor.yaml` whenever
+  src/core/agent_scope_catalog.py's SCOPES changes; a committed drift between
+  this file and a fresh emit fails
+  tests/scripts/test_emit_ceiling_actions.py.
+
+Parameters:
+  AgentVendExecRoleArn:
+    Type: String
+    Description: >
+      ARN of the agent_vend_exec IAM role (the private vending worker's own
+      execution role, infrastructure/terraform/agent_vending.tf) -- the sole
+      principal trusted to assume this account's cab-agent-vendor role.
+  ExternalId:
+    Type: String
+    NoEcho: true
+    Description: >
+      STS ExternalId the vending worker passes on AssumeRole (spec 3.7). Must
+      match the value stored at
+      /cloud-access-bot/agent-vendor-external-id (SSM SecureString) --
+      see docs/runbooks/agent-scp.md.
+
+Resources:
+  CabAgentCeilingPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: cab-agent-ceiling-v1
+      Description: >
+        Structural maximum for every cab-agent-vendor session in this
+        account (spec 3.7). The Allow list below is the sorted union of
+        every scope in src.core.agent_scope_catalog.SCOPES, derived by
+        scripts/emit_ceiling_actions.py -- never hand-typed.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CabAgentCeilingAllow
+            Effect: Allow
+            Action:
+                - "cloudwatch:DescribeAlarms"
+                - "cloudwatch:GetMetricData"
+                - "cloudwatch:ListMetrics"
+                - "dynamodb:BatchGetItem"
+                - "dynamodb:DescribeTable"
+                - "dynamodb:GetItem"
+                - "dynamodb:Query"
+                - "dynamodb:Scan"
+                - "ec2:DescribeAvailabilityZones"
+                - "ec2:DescribeInstanceStatus"
+                - "ec2:DescribeInstances"
+                - "ec2:DescribeNetworkInterfaces"
+                - "ec2:DescribeSecurityGroups"
+                - "ec2:DescribeSubnets"
+                - "ec2:DescribeTags"
+                - "ec2:DescribeVolumes"
+                - "ec2:DescribeVpcs"
+                - "logs:DescribeLogGroups"
+                - "logs:DescribeLogStreams"
+                - "logs:FilterLogEvents"
+                - "logs:GetLogEvents"
+                - "s3:GetBucketLocation"
+                - "s3:GetObject"
+                - "s3:GetObjectVersion"
+                - "s3:ListBucket"
+                - "s3:PutObject"
+            Resource: "*"
+          - Sid: CabAgentCeilingDenySensitive
+            Effect: Deny
+            Action:
+              - "iam:*"
+              - "organizations:*"
+              - "account:*"
+              - "sts:*"
+            Resource: "*"
+          - Sid: CabAgentCeilingStructuralMaximum
+            Effect: Deny
+            NotAction:
+                - "cloudwatch:DescribeAlarms"
+                - "cloudwatch:GetMetricData"
+                - "cloudwatch:ListMetrics"
+                - "dynamodb:BatchGetItem"
+                - "dynamodb:DescribeTable"
+                - "dynamodb:GetItem"
+                - "dynamodb:Query"
+                - "dynamodb:Scan"
+                - "ec2:DescribeAvailabilityZones"
+                - "ec2:DescribeInstanceStatus"
+                - "ec2:DescribeInstances"
+                - "ec2:DescribeNetworkInterfaces"
+                - "ec2:DescribeSecurityGroups"
+                - "ec2:DescribeSubnets"
+                - "ec2:DescribeTags"
+                - "ec2:DescribeVolumes"
+                - "ec2:DescribeVpcs"
+                - "logs:DescribeLogGroups"
+                - "logs:DescribeLogStreams"
+                - "logs:FilterLogEvents"
+                - "logs:GetLogEvents"
+                - "s3:GetBucketLocation"
+                - "s3:GetObject"
+                - "s3:GetObjectVersion"
+                - "s3:ListBucket"
+                - "s3:PutObject"
+            Resource: "*"
+
+  CabAgentVendorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: cab-agent-vendor
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CabAgentVendorTrust
+            Effect: Allow
+            Principal:
+              AWS: !Ref AgentVendExecRoleArn
+            Action:
+              - "sts:AssumeRole"
+              - "sts:TagSession"
+              - "sts:SetSourceIdentity"
+            Condition:
+              StringEquals:
+                "sts:ExternalId": !Ref ExternalId
+      ManagedPolicyArns:
+        - !Ref CabAgentCeilingPolicy
+
+Outputs:
+  CabAgentVendorRoleArn:
+    Description: ARN of the per-account cab-agent-vendor role
+    Value: !GetAtt CabAgentVendorRole.Arn
+  CabAgentCeilingPolicyArn:
+    Description: ARN of the cab-agent-ceiling-v1 managed policy
+    Value: !Ref CabAgentCeilingPolicy

@@ -1,0 +1,18 @@
+{
+  "request": {
+    "project": "PROBE"
+  },
+  "response": {
+    "body": {
+      "bindings": [
+        {
+          "members": ["user:member1@example.com"],
+          "role": "roles/owner"
+        }
+      ],
+      "etag": "BwYAAAAAAAA=",
+      "version": 1
+    },
+    "status": 200
+  }
+}

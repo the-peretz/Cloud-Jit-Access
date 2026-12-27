@@ -1,0 +1,28 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [
+    {
+      "address": "aws_lambda_function.deploy_hook",
+      "type": "aws_lambda_function",
+      "name": "deploy_hook",
+      "mode": "managed",
+      "change": { "actions": ["update"], "before": {}, "after": {} }
+    }
+  ],
+  "configuration": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_lambda_function.deploy_hook",
+          "type": "aws_lambda_function",
+          "name": "deploy_hook",
+          "mode": "managed",
+          "expressions": {
+            "filename": { "constant_value": "deploy_hook.zip" },
+            "handler": { "constant_value": "index.handler" }
+          }
+        }
+      ]
+    }
+  }
+}

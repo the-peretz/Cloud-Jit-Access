@@ -1,0 +1,27 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [
+    {
+      "address": "aws_lambda_function.github_grant_worker",
+      "type": "aws_lambda_function",
+      "name": "github_grant_worker",
+      "mode": "managed",
+      "change": { "actions": ["update"], "before": {}, "after": {} }
+    }
+  ],
+  "configuration": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_lambda_function.github_grant_worker",
+          "type": "aws_lambda_function",
+          "name": "github_grant_worker",
+          "mode": "managed",
+          "expressions": {
+            "image_uri": { "references": ["local.github_jit_image"] }
+          }
+        }
+      ]
+    }
+  }
+}

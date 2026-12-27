@@ -1,0 +1,49 @@
+{
+  "request": {
+    "pageSize": 3
+  },
+  "response": {
+    "body": {
+      "nextPageToken": "NEXT_PAGE_TOKEN",
+      "projects": [
+        {
+          "createTime": "2026-11-21T18:24:58.773Z",
+          "displayName": "project 1",
+          "etag": "BwYAAAAAAAA=",
+          "labels": {
+            "team": "example"
+          },
+          "name": "projects/100000000027",
+          "parent": "folders/100000000028",
+          "projectId": "proj-a",
+          "state": "ACTIVE"
+        },
+        {
+          "createTime": "2026-11-21T17:42:38.639Z",
+          "displayName": "project 2",
+          "etag": "BwYAAAAAAAA=",
+          "labels": {
+            "team": "example"
+          },
+          "name": "projects/100000000029",
+          "parent": "folders/100000000030",
+          "projectId": "proj-b",
+          "state": "ACTIVE"
+        },
+        {
+          "createTime": "2026-11-20T13:55:39.806Z",
+          "displayName": "project 3",
+          "etag": "BwYAAAAAAAA=",
+          "labels": {
+            "team": "example"
+          },
+          "name": "projects/100000000031",
+          "parent": "organizations/100000000032",
+          "projectId": "proj-c",
+          "state": "DELETE_REQUESTED"
+        }
+      ]
+    },
+    "status": 200
+  }
+}

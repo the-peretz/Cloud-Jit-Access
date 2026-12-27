@@ -1,0 +1,6 @@
+{
+  "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+  "id": "group-id-1",
+  "displayName": "JIT-ReadOnly",
+  "members": [{ "value": "user-id-1", "type": "User" }]
+}

@@ -1,0 +1,7 @@
+[
+  "ecs:DescribeDisks",
+  "ecs:DescribeInstances",
+  "oss:GetBucketInfo",
+  "oss:GetObject",
+  "oss:ListObjects"
+]

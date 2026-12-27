@@ -1,0 +1,25 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [
+    {
+      "address": "aws_dynamodb_table.policy_authority",
+      "type": "aws_dynamodb_table",
+      "name": "policy_authority",
+      "change": {
+        "actions": ["delete", "create"],
+        "before": {
+          "name": "CloudAccess-PolicyAuthority"
+        },
+        "after": {
+          "name": "CloudAccess-PolicyAuthority"
+        }
+      },
+      "mode": "managed"
+    }
+  ],
+  "configuration": {
+    "root_module": {
+      "resources": []
+    }
+  }
+}

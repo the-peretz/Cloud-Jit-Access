@@ -1,0 +1,25 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [
+    {
+      "address": "aws_api_gateway_integration.slack_events",
+      "type": "aws_api_gateway_integration",
+      "name": "slack_events",
+      "change": {
+        "actions": ["update"],
+        "before": {
+          "uri": "arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-1:900000001001:function:cloud-access-bot-slack-boundary/invocations"
+        },
+        "after": {
+          "uri": "arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/arn:aws:lambda:us-east-1:900000001001:function:cloud-access-bot-slack-boundary:live/invocations"
+        }
+      },
+      "mode": "managed"
+    }
+  ],
+  "configuration": {
+    "root_module": {
+      "resources": []
+    }
+  }
+}

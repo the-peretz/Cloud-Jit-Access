@@ -1,0 +1,33 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [
+    {
+      "address": "aws_lambda_function.main",
+      "type": "aws_lambda_function",
+      "name": "main",
+      "mode": "managed",
+      "change": { "actions": ["update"], "before": {}, "after": {} }
+    }
+  ],
+  "configuration": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_lambda_function.main",
+          "type": "aws_lambda_function",
+          "name": "main",
+          "mode": "managed",
+          "expressions": {
+            "image_uri": {
+              "references": [
+                "var.image_digest",
+                "aws_ecr_repository.app.repository_url",
+                "aws_ecr_repository.app"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

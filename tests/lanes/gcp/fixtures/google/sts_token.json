@@ -1,0 +1,20 @@
+{
+  "synthetic": "Written from Google's documented STS token-exchange response. Not recorded: the exchange needs the lane's AWS role, which exists only after the dark deploy. Replace with the real recording at probe P1.",
+  "request": {
+    "audience": "//iam.googleapis.com/projects/100000000001/locations/global/workloadIdentityPools/cab-aws/providers/cab-lane",
+    "grantType": "urn:ietf:params:oauth:grant-type:token-exchange",
+    "requestedTokenType": "urn:ietf:params:oauth:token-type:access_token",
+    "scope": "https://www.googleapis.com/auth/cloud-platform",
+    "subjectToken": "SIGNED_GET_CALLER_IDENTITY_REQUEST_URLENCODED_JSON",
+    "subjectTokenType": "urn:ietf:params:aws:token-type:aws4_request"
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "access_token": "FEDERATED_TOKEN_REDACTED",
+      "expires_in": 3599,
+      "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+      "token_type": "Bearer"
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [
+    {
+      "address": "data.aws_ssm_parameter.legacy_flag",
+      "type": "aws_ssm_parameter",
+      "name": "legacy_flag",
+      "mode": "data",
+      "change": {
+        "actions": ["delete"],
+        "before": { "name": "/cloud-access-bot/legacy-flag" },
+        "after": null
+      }
+    }
+  ],
+  "configuration": { "root_module": { "resources": [] } }
+}

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Cloud Access</title>
+    <!--
+      NO INLINE SCRIPT IN THIS FILE, EVER. The edge CSP (see
+      infrastructure/terraform/spa.tf) sends `script-src 'self'` with no
+      `'unsafe-inline'` and no hash, so the browser REFUSES an inline script in
+      production — it is dead code the moment it ships, and no local gate can
+      tell: vitest never evaluates this file, and playwright serves the build
+      through `vite preview`, which sends no CSP header.
+
+      That is not hypothetical. The pre-paint theme bootstrap sat inline here
+      until 2026-08-19 and never ran on the deployed console, so every
+      light-mode user got a dark first paint. It now lives in
+      `vite/themeInit.ts`, which emits it as a content-hashed file under
+      `dist/assets/` and injects a plain src-referencing tag (non-module,
+      non-deferred, therefore still pre-paint) right here in the head.
+
+      `readonly-guard.test.ts` fails the build if an inline script reappears.
+      Note this comment deliberately spells no literal script tag: both that
+      guard and any grep over the built HTML scan by regex, not by parser, so a
+      tag named inside a comment reads as a real one and false-positives.
+    -->
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

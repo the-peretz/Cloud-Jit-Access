@@ -1,0 +1,29 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [
+    {
+      "address": "aws_lambda_provisioned_concurrency_config.main",
+      "type": "aws_lambda_provisioned_concurrency_config",
+      "name": "main",
+      "mode": "managed",
+      "change": {
+        "actions": ["update"],
+        "before": { "qualifier": "live" },
+        "after": { "qualifier": "live" }
+      }
+    }
+  ],
+  "configuration": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_lambda_provisioned_concurrency_config.main",
+          "type": "aws_lambda_provisioned_concurrency_config",
+          "name": "main",
+          "mode": "managed",
+          "expressions": { "qualifier": { "constant_value": "live" } }
+        }
+      ]
+    }
+  }
+}

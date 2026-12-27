@@ -1,0 +1,13 @@
+{
+  "request": {
+    "lifetime": "300s",
+    "scope": ["https://www.googleapis.com/auth/cloud-platform"]
+  },
+  "response": {
+    "body": {
+      "accessToken": "ya29.REDACTED",
+      "expireTime": "2026-11-21T18:41:40Z"
+    },
+    "status": 200
+  }
+}

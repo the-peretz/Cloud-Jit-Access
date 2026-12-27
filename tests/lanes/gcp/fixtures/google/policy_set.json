@@ -1,0 +1,44 @@
+{
+  "request": {
+    "policy": {
+      "bindings": [
+        {
+          "members": ["user:member1@example.com"],
+          "role": "roles/owner"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:39Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000001"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        }
+      ],
+      "etag": "BwYAAAAAAAA=",
+      "version": 3
+    },
+    "updateMask": "bindings,etag"
+  },
+  "response": {
+    "body": {
+      "bindings": [
+        {
+          "members": ["user:member1@example.com"],
+          "role": "roles/owner"
+        },
+        {
+          "condition": {
+            "expression": "request.time < timestamp(\"2026-11-21T20:35:39Z\")",
+            "title": "cab-jit 00000000-0000-4000-8000-100000000001"
+          },
+          "members": ["user:pilot@acme.example"],
+          "role": "roles/reader"
+        }
+      ],
+      "etag": "BwYAAAAAAAA=",
+      "version": 3
+    },
+    "status": 200
+  }
+}

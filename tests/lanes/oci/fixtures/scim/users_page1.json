@@ -1,0 +1,26 @@
+{
+  "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
+  "totalResults": 3,
+  "itemsPerPage": 2,
+  "startIndex": 1,
+  "Resources": [
+    {
+      "id": "user-id-1",
+      "userName": "alice@example.invalid",
+      "groups": [
+        {
+          "value": "group-id-1"
+        }
+      ]
+    },
+    {
+      "id": "user-id-2",
+      "userName": "bob@example.invalid",
+      "groups": [
+        {
+          "value": "group-id-1"
+        }
+      ]
+    }
+  ]
+}

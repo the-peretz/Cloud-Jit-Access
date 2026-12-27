@@ -1,0 +1,250 @@
+@import "tailwindcss";
+
+/* ============================================================================
+   THEMING CONTRACT. Every colour is defined TWICE: once as a raw `--app-*`
+   custom property on `:root` (dark, the console's default) and again under
+   `[data-theme="light"]`. Tailwind's theme namespace then aliases those with
+   `@theme inline`, which emits `var(--app-*)` into each utility instead of
+   resolving the value at build time. That indirection is the whole point —
+   plain `@theme` would bake #0A0F16 into `.bg-canvas` and flipping the
+   `data-theme` attribute at runtime would do nothing.
+   ============================================================================ */
+
+/* ---- DARK (default) ------------------------------------------------------ */
+:root {
+  --app-canvas: #0a0f16;
+  --app-surface: #101921;
+  --app-surface-raised: #141e29;
+  --app-input: #0d141c;
+
+  --app-border-subtle: rgba(134, 147, 178, 0.16);
+  --app-border-strong: rgba(134, 147, 178, 0.32);
+
+  --app-ink: #ffffff;
+  --app-ink-dim: rgba(255, 255, 255, 0.72);
+  --app-ink-muted: #8693b2;
+
+  --app-accent: #0080ff;
+  --app-cyan: #02d6ff;
+  --app-link: #3fb1ff;
+  /* The magenta-red pill is THE primary action, per the brand guide. It is
+     never a large-area fill. */
+  --app-primary: #e41e5b;
+  --app-primary-hover: #c8134b;
+
+  /* Status system — five groups covering eleven statuses. `prog` and `wait`
+     are distinct on purpose: "moving through the pipeline" and "waiting on a
+     human decision" are different states to be in. */
+  --app-st-prog: #a9b2c7;
+  --app-st-prog-bg: rgba(169, 178, 199, 0.1);
+  --app-st-prog-bd: rgba(169, 178, 199, 0.3);
+
+  --app-st-wait: #e2b100;
+  --app-st-wait-bg: rgba(226, 177, 0, 0.1);
+  --app-st-wait-bd: rgba(226, 177, 0, 0.4);
+
+  --app-st-live: #02d6ff;
+  --app-st-live-bg: rgba(2, 214, 255, 0.1);
+  --app-st-live-bd: rgba(2, 214, 255, 0.38);
+
+  --app-st-end: #8693b2;
+  --app-st-end-bg: rgba(134, 147, 178, 0.1);
+  --app-st-end-bd: rgba(134, 147, 178, 0.25);
+
+  --app-st-fail: #ff3342;
+  --app-st-fail-bg: rgba(255, 51, 66, 0.1);
+  --app-st-fail-bd: rgba(255, 51, 66, 0.4);
+
+  /* On dark UI depth comes from neon glow, not drop shadow. */
+  --app-glow-live: 0 0 14px rgba(2, 214, 255, 0.35);
+  --app-glow-fail: 0 0 12px rgba(255, 51, 66, 0.3);
+  /* Shadows tint deep navy rgba(2,2,69,*) — never pure black. */
+  --app-shadow: 0 18px 50px rgba(2, 2, 69, 0.35);
+}
+
+/* ---- LIGHT --------------------------------------------------------------- */
+[data-theme="light"] {
+  --app-canvas: #f3f4f9;
+  --app-surface: #ffffff;
+  --app-surface-raised: #f9f9fc;
+  --app-input: #ffffff;
+
+  --app-border-subtle: #e0e2ec;
+  --app-border-strong: #cacfdb;
+
+  --app-ink: #101921;
+  --app-ink-dim: #272e3f;
+  --app-ink-muted: #5f6d8f;
+
+  /* ADA-safe blue on light grounds. The mock's light override leaves --blue at
+     #0080FF, which is ~3.9:1 on white and fails AA for the 12px bold eyebrows
+     and links that use it — so accent/link both step down to Blue 4 here. */
+  --app-accent: #0073e5;
+  --app-link: #0073e5;
+
+  --app-st-prog: #4d5875;
+  --app-st-prog-bg: rgba(77, 88, 117, 0.08);
+  --app-st-prog-bd: rgba(77, 88, 117, 0.28);
+
+  --app-st-wait: #8f6400;
+  --app-st-wait-bg: rgba(226, 177, 0, 0.16);
+  --app-st-wait-bd: rgba(160, 120, 0, 0.4);
+
+  --app-st-live: #0073e5;
+  --app-st-live-bg: rgba(0, 128, 255, 0.08);
+  --app-st-live-bd: rgba(0, 128, 255, 0.35);
+
+  --app-st-end: #5f6d8f;
+  --app-st-end-bg: rgba(95, 109, 143, 0.1);
+  --app-st-end-bd: rgba(95, 109, 143, 0.25);
+
+  --app-st-fail: #c11b2e;
+  --app-st-fail-bg: rgba(255, 51, 66, 0.08);
+  --app-st-fail-bd: rgba(193, 27, 46, 0.35);
+
+  --app-glow-live: none;
+  --app-glow-fail: none;
+  --app-shadow: 0 18px 50px rgba(2, 2, 69, 0.15);
+}
+
+/* ---- TAILWIND THEME ALIASES ---------------------------------------------- */
+@theme inline {
+  --font-sans: system-ui, sans-serif;
+  --font-display: system-ui, sans-serif;
+  --font-eyebrow: system-ui, sans-serif;
+  --font-num: system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+
+  --color-canvas: var(--app-canvas);
+  --color-surface: var(--app-surface);
+  --color-surface-raised: var(--app-surface-raised);
+  --color-input: var(--app-input);
+
+  --color-border-subtle: var(--app-border-subtle);
+  --color-border-strong: var(--app-border-strong);
+
+  --color-ink: var(--app-ink);
+  --color-ink-dim: var(--app-ink-dim);
+  --color-ink-muted: var(--app-ink-muted);
+
+  --color-accent: var(--app-accent);
+  --color-cyan: var(--app-cyan);
+  --color-link: var(--app-link);
+  --color-primary: var(--app-primary);
+  --color-primary-hover: var(--app-primary-hover);
+
+  --color-status-prog: var(--app-st-prog);
+  --color-status-prog-bg: var(--app-st-prog-bg);
+  --color-status-prog-bd: var(--app-st-prog-bd);
+  --color-status-wait: var(--app-st-wait);
+  --color-status-wait-bg: var(--app-st-wait-bg);
+  --color-status-wait-bd: var(--app-st-wait-bd);
+  --color-status-live: var(--app-st-live);
+  --color-status-live-bg: var(--app-st-live-bg);
+  --color-status-live-bd: var(--app-st-live-bd);
+  --color-status-end: var(--app-st-end);
+  --color-status-end-bg: var(--app-st-end-bg);
+  --color-status-end-bd: var(--app-st-end-bd);
+  --color-status-fail: var(--app-st-fail);
+  --color-status-fail-bg: var(--app-st-fail-bg);
+  --color-status-fail-bd: var(--app-st-fail-bd);
+
+  /* LEGACY ALIASES. The older palette named four tones
+     pending/active/ended/failed, and ~20 call sites outside StatusChip still
+     use them for non-status purposes — chiefly `status-failed*` for inline
+     form errors in the settings dialogs. Aliasing them onto the new five-group
+     ramp restyles every one of those call sites without touching them, and
+     keeps this change a restyle rather than a rename sweep. `pending` maps to
+     `wait` (awaiting a decision), which is what those call sites meant. */
+  --color-status-pending: var(--app-st-wait);
+  --color-status-pending-bg: var(--app-st-wait-bg);
+  --color-status-active: var(--app-st-live);
+  --color-status-active-bg: var(--app-st-live-bg);
+  --color-status-ended: var(--app-st-end);
+  --color-status-ended-bg: var(--app-st-end-bg);
+  --color-status-failed: var(--app-st-fail);
+  --color-status-failed-bg: var(--app-st-fail-bg);
+
+  --shadow-panel: var(--app-shadow);
+  --shadow-glow-live: var(--app-glow-live);
+  --shadow-glow-fail: var(--app-glow-fail);
+}
+
+/* ---- BASE ---------------------------------------------------------------- */
+html {
+  color-scheme: dark;
+}
+/* ThemeProvider writes data-theme onto <html> itself, so this is a plain
+   attribute match — no :has() indirection through a wrapper element. */
+html[data-theme="light"] {
+  color-scheme: light;
+}
+body {
+  margin: 0;
+  background: var(--app-canvas);
+  color: var(--app-ink);
+  font-family: system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+:focus-visible {
+  outline: 2px solid var(--app-accent);
+  outline-offset: 2px;
+}
+
+/* ---- MOTION -------------------------------------------------------------- */
+/* Restrained and purposeful: content rises like the brand's cloud mist. */
+@keyframes riseIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes pulseDot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+@keyframes shimmer {
+  0% {
+    opacity: 0.5;
+  }
+  50% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0.5;
+  }
+}
+
+.animate-rise-in {
+  animation: riseIn 0.3s ease-out;
+}
+.animate-shimmer {
+  animation: shimmer 1.4s ease-in-out infinite;
+}
+
+/* Honour the OS-level reduced-motion preference: the sonar/pulse/spin loops
+   below are decorative status affordances, and every one of them has a
+   non-animated fallback (shape + colour + text label all still read). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,7 @@
+[
+  "cos:GetBucket",
+  "cos:GetObject",
+  "cos:HeadObject",
+  "cvm:DescribeImages",
+  "cvm:DescribeInstances"
+]

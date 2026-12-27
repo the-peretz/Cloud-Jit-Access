@@ -1,0 +1,38 @@
+{
+  "request": {
+    "policy": {
+      "bindings": [
+        {
+          "members": ["user:member1@example.com"],
+          "role": "roles/owner"
+        }
+      ],
+      "etag": "BwYAAAAAAAA=",
+      "version": 1
+    },
+    "updateMask": "bindings,etag"
+  },
+  "response": {
+    "body": {
+      "error": {
+        "code": 403,
+        "details": [
+          {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "domain": "cloudresourcemanager.googleapis.com",
+            "metadata": {
+              "error_info_id": "CiQwMWExZmY1Yi1lZTQzLTc2NGEtODFmNy1iYzYyYTJkZGY0ZTQSHHByb2plY3RzL2NhYi1ib3QtaG9zdC1lODhlZWI=",
+              "permission": "resourcemanager.projects.setIamPolicy",
+              "resource": "projects/cab-bot-host",
+              "troubleshooter_url": "https://console.cloud.google.com/iam-admin/troubleshooter/summary;errorId=REDACTED"
+            },
+            "reason": "IAM_PERMISSION_DENIED"
+          }
+        ],
+        "message": "Permission 'resourcemanager.projects.setIamPolicy' denied on resource '//cloudresourcemanager.googleapis.com/projects/cab-bot-host' due to an IAM deny policy. Remediate access with this Troubleshooter URL or share it with your administrator - https://console.cloud.google.com/iam-admin/troubleshooter/summary;errorId=REDACTED .",
+        "status": "PERMISSION_DENIED"
+      }
+    },
+    "status": 403
+  }
+}

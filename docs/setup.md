@@ -1,0 +1,107 @@
+# Terraform installation
+
+Start with the [offline quickstart](../README.md). Use a clean checkout and a dedicated non-production AWS account in us-east-1. Several tables and the SSM prefix are shared constants. Allow for charges including CloudFront, WAF, Lambda, queues, storage and logging. Live installation and rollback still need a pilot.
+
+Run the commands from the repository root with Terraform 1.9+, AWS CLI, Docker, Python 3.11, uv and Node.js 22.12+. Install the Python dependencies in .venv as shown in the quickstart. Review code and provider locks before supplying any credentials. Keep deployment permissions out of contributor CI.
+
+## Validate offline
+
+Provider installation and npm require network access. Tests use mock AWS providers.
+
+```sh
+(cd web && npm ci && npm run build)
+terraform fmt -check -recursive infrastructure
+terraform -chdir=infrastructure/terraform init -backend=false -input=false
+terraform -chdir=infrastructure/terraform validate
+terraform -chdir=infrastructure/terraform test
+```
+
+## Prepare state
+
+Check the active account with `aws sts get-caller-identity`. Use short-lived operator credentials. Set TF_VAR_aws_account_id to that account and TF_VAR_state_bucket to a globally unique private bucket name. Review every proposed change before approving. The bootstrap root uses local state initially. Secure and back up that state separately. For an existing backend, skip bootstrap and prepare backend.hcl from the [example](../examples/backend.hcl.example).
+
+```sh
+umask 077
+terraform -chdir=infrastructure/bootstrap init
+terraform -chdir=infrastructure/bootstrap plan
+terraform -chdir=infrastructure/bootstrap apply
+terraform -chdir=infrastructure/bootstrap output -raw backend > infrastructure/terraform/backend.hcl
+cd infrastructure/terraform
+terraform init -reconfigure -backend-config=backend.hcl
+cp terraform.tfvars.example terraform.tfvars
+cd ../..
+```
+
+Edit the ignored terraform.tfvars. Match the account, domains, delegated Route 53 zone, globally unique console bucket, workspace, administrator and contact information. Keep intake off. For external DNS omit route53_zone_id, target aws_acm_certificate.platform first, publish its validation records and point both names at the corresponding CloudFront distributions. Protect plans and state like credentials. They can include administrator identities, generated origin headers and StackSet external IDs. Restrict state read access and leave the optional GitHub plan role disabled unless reviewed.
+
+## Build and deploy
+
+Use a reviewed clean commit. The following targeted apply creates the empty ECR repository for the first image. Skip that apply on later releases. Authenticate Docker to ECR with your approved credential helper. Reuse an existing immutable image when its source and digest have already been verified.
+
+```sh
+export TF_VAR_release_commit="$(git rev-parse HEAD)"
+terraform -chdir=infrastructure/terraform apply -target=aws_ecr_repository.app
+repo="$(terraform -chdir=infrastructure/terraform output -raw ecr_repository_url)"
+tag="sha-$TF_VAR_release_commit"
+docker build --platform linux/amd64 --provenance=false --build-arg GIT_SHA="$TF_VAR_release_commit" -t "$repo:$tag" .
+docker push "$repo:$tag"
+export TF_VAR_image_digest="$(aws ecr describe-images --region us-east-1 --repository-name "${repo#*/}" --image-ids imageTag="$tag" --query 'imageDetails[0].imageDigest' --output text)"
+terraform -chdir=infrastructure/terraform plan -out=review.tfplan
+```
+
+Verify the image digest, account, IAM, DNS, table creation, retention and deletion protections with a second operator. Use **fresh tables only**. The initial policy, audit provenance and projections seed administrator IDs, no workflows, automatic approval off and a deny-by-default ruleset. Later administrator changes go through the protected application API. Stop on any unexpected recreation, missing row or state loss. Terraform can reseed missing items. Limit table writes and deployment access accordingly.
+
+Configure secret references and external clients below before approving the rollout. The platform publishes the compiled console and production config.json. Terraform invokes .venv/bin/python via local-exec for CodeDeploy promotion. The runner needs AWS credentials for the same account. Review CodeDeploy alarms and alias versions after apply. Experimental GitHub workers share the stack and image and are outside this promotion helper. Treat anyone who can change this stack or image as a privileged operator.
+
+```sh
+terraform -chdir=infrastructure/terraform apply review.tfplan
+terraform -chdir=infrastructure/terraform output -raw slack_app_manifest
+```
+
+## Identity and Slack
+
+Register a confidential upstream client with `https://<api-domain>/oauth/callback`. The public spa-console callback is `https://<site-domain>/auth/callback`. Set identity in terraform.tfvars with HTTPS endpoints and an issuer matching the upstream tokens. Use mode = "jumpcloud" for compatibility. The generic broker uses client_secret_post and RS256. Require a trustworthy email and boolean verified claim. Test legacy authentication, SCIM and deprovisioning separately.
+
+Provision SecureStrings through a private secret manager workflow outside Terraform. The default broker_secret_path is /cloud-access-bot/jumpcloud-broker-client-secret for either mode. Import the rendered Slack manifest into the intended workspace, verify the team ID and install the app. Store slack-bot-token and slack-signing-secret under /cloud-access-bot/. Invite the bot to the configured private approval channel. Confirm alert subscriptions. Test direct origin restrictions and switch api_edge_origin_verify_mode to enforce after verification.
+
+Independently verify the first administrator's Slack ID and email. Compare policy projections with authority records. Test sign-in, approval and self-approval denial with separate identities. Review a short-duration rule and workflow before enabling a pilot. Review API keys, sandbox leasing and agent issuance separately.
+
+## Vendor infrastructure
+
+Each optional root under infrastructure/vendors uses independent state. Copy backend.hcl into the selected root and **change its key** to a unique vendor and target account path before init. Use a separate checkout or isolated Terraform data directory per target. Supply vendor credentials through the provider's credential chain and AWS backend credentials independently. Review permission ceilings before applying. For example, with the correct backend.hcl and terraform.tfvars in the Tencent root, run the following.
+
+```sh
+terraform -chdir=infrastructure/vendors/tencent init -backend-config=backend.hcl
+terraform -chdir=infrastructure/vendors/tencent plan
+terraform -chdir=infrastructure/vendors/tencent apply
+```
+
+- Tencent agent roles use target_account_id and a dedicated trusted_uin. Alibaba roles use target_account_id, trusted_account_id and trusted_ram_user. Keep allow_account_root false. These roles support vending and require independent review from workforce SSO.
+- Google requires a project with IAM, STS and service account credentials APIs enabled. After provisioning the AWS lane, supply project_id, aws_account_id and lane_role_id from gcp_lane_role_unique_id. Copy the two federation outputs to the platform inputs. Review [AWS federation](https://cloud.google.com/iam/docs/workload-identity-federation-with-other-clouds) and test token exchange, including rejection of a different role. Grant only reviewed project or organization permissions separately.
+- Oracle requires domain_endpoint per tenancy. The root creates three [identity domain groups](https://docs.oracle.com/en-us/iaas/tools/terraform-provider-oci/latest/docs/r/identity_domains_group.html). Check their SCIM IDs against group_ids. Bind reviewed policies separately. Use existing groups directly in configuration if already managed elsewhere.
+- AWS organization access, GovCloud roles, Identity Center directories, external apps, permission catalogs and sandbox infrastructure can belong to existing administrators. Supply their identifiers. The platform does not create external accounts or authorize itself to administer them.
+
+The [platform inputs](../infrastructure/terraform/runtime.tf) list accepted provider_settings. Each value is JSON encoded as a Terraform string. For example, use `oci_group_ids = "{\"ReadOnly\":{\"DEFAULT\":\"example-group-id\"}}"` with a verified group ID. Use no credentials here. GitHub workers require github_installation_id and the app settings in the example. Review github_max_hours before first apply.
+
+## Provider onboarding
+
+
+Only configure credentials for the providers you use. The Terraform sample enables the grant and revoke worker paths. Set jit_providers to a subset of aws, tencent and alicloud. Lambda receives these IDs in JIT_PROVIDERS. Other provider switches are independent.
+
+| Provider | Operator inputs and pilot checks |
+| --- | --- |
+| AWS | Configure aws_org_role_arn, Identity Center account mappings and permission sets. Test role assumption and removal of a temporary assignment. |
+| AWS GovCloud | Use separate partition credentials under aws-gov and partition-specific role mappings. Verify the partition before enabling flag_provider_aws_gov. |
+| Tencent Cloud | Set tencent-secret-id, tencent-secret-key and tencent-zone-id under /cloud-access-bot/. Verify user sync and a temporary CAM assignment. |
+| Alibaba Cloud | Set alicloud-access-key-id, alicloud-access-key-secret and alicloud-directory-id under the same prefix. Verify directory and permission mappings. |
+| Google Cloud | Enable provision_gcp_lane first. Bind federation to the executor role ID. Set organization ID, WIF audience, service account, member domains, gcp_role_ids and gcp_role_limits. Enable flag_provider_gcp after a readiness check. |
+| Oracle Cloud | Enable provision_oci_lane first. Set tenancy SecureStrings under /cloud-access-bot/oci/tenancy/ for the configured DEFAULT and TEST keys. Supply oci_group_ids, verify SCIM group removal, then enable flag_provider_oci. |
+| GitHub (experimental) | Register a dedicated GitHub App, provide its private key via Secrets Manager, set the organization ID, login and app ID. Restrict the deployment identity and review shared image changes. Review the installation and duration catalogs with scripts/seed_protected_policy.py in dry-run mode. Provision workers first, verify membership, sync, authority, broker and cleanup, then separately enable grants and intake. Never repurpose an ordinary application deploy role to update privileged workers. |
+
+Use only synthetic identities in shared diagnostics. Check account sync, role visibility and directory matching before any grant. Verify rejection, approval, expiry, early revocation and audit for every enabled adapter. Confirm temporary access disappears at the provider and preexisting access survives. Simulated results do not establish live behavior.
+
+## Recovery and removal
+
+Disable new intake first. Keep workers, provider credentials, expiry schedules and queues available. For GitHub retain the worker flag, and for GCP and OCI retain the provisioning toggles. Inspect failed operations, dead-letter queues and audit events. Reconcile with provider state before retrying uncertain grants. Roll back to a previously reviewed image digest and compatible configuration if necessary. Check expiry again.
+
+Before teardown, drain requests and outstanding grants, verify removals with each provider and preserve required audit records. Review a destroy plan separately. Protected resources including the GCP role may block removal by design. Retire federation and integrations before removing those protections. Revoke credentials, uninstall the Slack app and retire DNS, artifacts and state according to retention requirements.

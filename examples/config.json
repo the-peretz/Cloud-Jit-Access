@@ -1,0 +1,16 @@
+{
+  "api_base_url": "https://api.access.example.com",
+  "approval_channel": "C0EXAMPLE01",
+  "admin_users": ["U0EXAMPLE01"],
+  "admin_emails": ["admin@example.com"],
+  "auto_approve": false,
+  "oidc_broker": {
+    "issuer": "https://identity.example.com",
+    "client_id": "replace-with-confidential-client-id",
+    "authorization_endpoint": "https://identity.example.com/authorize",
+    "token_endpoint": "https://identity.example.com/token",
+    "jwks_uri": "https://identity.example.com/keys",
+    "email_claim": "email",
+    "email_verified_claim": "email_verified"
+  }
+}
