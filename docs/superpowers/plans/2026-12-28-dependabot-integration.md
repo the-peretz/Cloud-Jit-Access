@@ -19,9 +19,9 @@
 - [ ] Compare each PR against its merge base. Apply the OCI 10.1 constraint and verify locks, validate without backend. Combine pip group, cryptography and certifi pins in isolated environments and run pip check. Reconcile the eight grouped npm updates plus jest-dom 8, jsdom 31, TypeScript 7 and Vite 8. Upgrade necessary peers, adjust configs without weakening tests and verify lockfile and major-version migration notes. Keep incompatible changes separate and explain any blocks.
 
 ```
-npm ci --ignore-scripts && npm run lint && npm run build && npm run test:run -- --maxWorkers=1
+cd web && npm ci --ignore-scripts && npm run lint && npm run build && npm run test:run -- --maxWorkers=1
 ```
 
 - [ ] Repeat the targeted checks. Expect passing results with the existing security and test settings. Run `git diff --check` and stage only the files for this change.
 - [ ] Commit with `git commit -m "Integrate nine dependency updates"`. Complete independent specification and quality reviews.
-- [ ] Run single-worker browser tests, npm audit, Python and Terraform checks and a full-history secret scan. Push the integrated branch and verify GitHub CI. Keep the nine originals open until exact updates are on main.
+- [ ] Run single-worker browser tests, npm audit, Python and Terraform checks and a full-history secret scan. Push the integrated branch, open a protected source PR and verify GitHub CI. Keep the nine originals open until exact updates are on main.
