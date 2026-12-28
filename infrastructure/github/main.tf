@@ -28,6 +28,11 @@ data "github_repository" "target" {
   }
 }
 
+resource "github_repository_vulnerability_alerts" "main" {
+  repository = data.github_repository.target.name
+  enabled    = true
+}
+
 resource "github_branch_protection" "main" {
   repository_id       = data.github_repository.target.node_id
   pattern             = "main"

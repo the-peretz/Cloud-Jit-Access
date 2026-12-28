@@ -20,6 +20,14 @@ run "protected_by_default" {
 
   assert {
     condition = (
+      github_repository_vulnerability_alerts.main.repository == data.github_repository.target.name &&
+      github_repository_vulnerability_alerts.main.enabled
+    )
+    error_message = "Dependabot alerts must be enabled on the existing repository."
+  }
+
+  assert {
+    condition = (
       github_branch_protection.main.repository_id == "example" &&
       github_branch_protection.main.pattern == "main" &&
       github_branch_protection.main.enforce_admins &&
@@ -95,6 +103,14 @@ run "solo_preserves_other_controls" {
   command = plan
   variables {
     solo_maintainer = true
+  }
+
+  assert {
+    condition = (
+      github_repository_vulnerability_alerts.main.repository == data.github_repository.target.name &&
+      github_repository_vulnerability_alerts.main.enabled
+    )
+    error_message = "Dependabot alerts must be enabled on the existing repository."
   }
 
   assert {

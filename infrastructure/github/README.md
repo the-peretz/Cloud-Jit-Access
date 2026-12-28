@@ -1,8 +1,10 @@
 # Protect an existing GitHub repository
 
 This optional Terraform root reads one existing repository with default branch
-`main`. It owns the exact main protection rule, the distribution environment,
-one deployment branch policy and the repository variable `DISTRIBUTION_ENABLED`.
+`main`. It manages Dependabot vulnerability alerts, the exact main protection
+rule, the distribution environment, one deployment branch policy and the
+repository variable `DISTRIBUTION_ENABLED`. Weekly grouped version updates
+remain configured separately in `.github/dependabot.yml`.
 It leaves visibility, Git history, the default branch and cloud infrastructure
 alone. The checked-in settings have no effect on a live repository by themselves.
 
@@ -54,6 +56,8 @@ out of Terraform inputs, files and CI.
 
 In this directory, substitute real identifiers for these examples. Import
 only existing controls using the [provider import formats](https://github.com/integrations/terraform-provider-github/tree/v6.13.0/docs/resources).
+If Dependabot alerts are already enabled, [import the alert setting by repository name](https://github.com/integrations/terraform-provider-github/blob/v6.13.0/docs/resources/repository_vulnerability_alerts.md#import).
+Otherwise skip that import and review the plan to enable alerts.
 Skip the branch import for unprotected main. Use the existing numeric deployment
 policy ID from the environment's deployment branch policies API.
 
@@ -61,6 +65,7 @@ policy ID from the environment's deployment branch policies API.
 export TF_VAR_owner=example TF_VAR_repository=sample
 export TF_VAR_reviewer_ids='[123]'
 terraform init -lockfile=readonly
+terraform import github_repository_vulnerability_alerts.main sample
 terraform import github_branch_protection.main sample:main
 terraform import github_repository_environment.distribution sample:distribution
 terraform import github_repository_environment_deployment_policy.main sample:distribution:456
@@ -75,7 +80,8 @@ before authorizing changes. Keep `distribution_enabled` false during adoption.
 
 ## Verify effective settings
 
-After approved adoption, inspect GitHub's effective rules for main. Confirm
+After approved adoption, verify that Dependabot alerts are enabled in the
+repository settings. Inspect GitHub's effective rules for main. Confirm
 force pushes and deletion are blocked and a test PR requires an up-to-date
 `verify` check plus one independent approval that expires on new commits.
 In solo mode confirm the PR is still required with zero approvals.

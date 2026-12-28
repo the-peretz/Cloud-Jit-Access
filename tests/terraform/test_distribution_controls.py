@@ -57,6 +57,7 @@ def test_controls_only_adopt_existing_repository():
     assert 'full_name = "${var.owner}/${var.repository}"' in source
     assert "token" not in source
     assert set(re.findall(r'resource "([^"]+)"', source)) == {
+        "github_repository_vulnerability_alerts",
         "github_branch_protection", "github_repository_environment",
         "github_repository_environment_deployment_policy", "github_actions_variable",
     }
