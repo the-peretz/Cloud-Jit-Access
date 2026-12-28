@@ -81,7 +81,7 @@ uv pip install -r requirements.txt -r requirements-dev.txt
 .venv/bin/python -m pytest -q tests/core/test_approvals.py tests/core/test_approvals_provider_disabled_e2e.py tests/services/test_scheduler.py
 ```
 
-To try the interactive first install, use Node.js 22.22+, npm and a desktop with Chromium. Dependency downloads need network access.
+To try the interactive first install, use a desktop with Chromium, npm and Node.js 22.x (22.22.2+), 24.x (24.15.0+) or 26+. Dependency downloads need network access.
 
 ```sh
 cd web

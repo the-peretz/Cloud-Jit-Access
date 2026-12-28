@@ -4,7 +4,7 @@
 
 ## Rehearse locally
 
-Start in a checkout with Node.js 22.22+ and npm. The two dependency installation commands require network access. Run the demo on a desktop.
+Start in a checkout with npm and Node.js 22.x (22.22.2+), 24.x (24.15.0+) or 26+. The two dependency installation commands require network access. Run the demo on a desktop.
 
 ```sh
 cd web

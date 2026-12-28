@@ -8,9 +8,19 @@ Use Bash at the repository root with the project virtual environment active. Run
 
 ## Dependency upgrade checks
 
-The platform and bootstrap roots now use AWS provider 6, the Google vendor root uses provider 8 and the Alibaba vendor root uses provider 2. The platform also updates the Random provider patch release. Back up each affected state before upgrading and retain the previous checkout and lock files. For each root, review the provider migration guides for every major version skipped, initialize using the committed lock with `terraform init -lockfile=readonly` and review a private plan against the intended account. Stop on unexpected replacements, deletions or changes to access policies. AWS 6 deprecates some DynamoDB key arguments. Review any table migration separately. The offline tests cannot predict the diff against existing state.
+The platform and bootstrap roots now use AWS provider 6, the Google vendor root uses provider 8 and the Alibaba vendor root uses provider 2. The platform also updates the Random provider patch release. The OCI vendor root moves from provider 7 to 10.1.0 (#24). Its lock covers Linux amd64 and macOS arm64. Review the changes in OCI 8, 9 and 10 before planning, especially the Identity Domains group resources. Back up each affected state before upgrading and retain the previous checkout and lock files. For each root, review the provider migration guides for every major version skipped, initialize using the committed lock with `terraform init -lockfile=readonly` and review a private plan against the intended account. Stop on unexpected replacements, deletions or changes to access policies. AWS 6 deprecates some DynamoDB key arguments. Review any table migration separately. The offline tests cannot predict the diff against existing state.
 
 Before any apply, you can return to the previous checkout and run `terraform init -lockfile=readonly` again. After a state change, check provider schema compatibility and follow the recovery procedure before considering any downgrade. Keep a known-good Lambda digest and verify a Python 3.15 pilot including Slack requests and provider revocation before moving traffic.
+
+### Python and web dependencies
+
+The Python refresh (#25 and #27) updates boto3, the Alibaba Cloud SDKs, FastAPI, MCP and development tools, and raises the certifi floor to 2026.11.20. Install both requirements files together in a fresh environment and run `uv pip check` and the Python suite. Check the runtime image separately.
+
+**Blocked upgrade (#26)**. Keep cryptography 50.0.2 while alibabacloud-tea-openapi 0.4.9 requires cryptography below 51. Revisit 51.0.1 once the SDK permits it. Resolve both requirements files again before changing the pin.
+
+The web refresh (#28–#32) updates the UI dependencies, Tailwind, Testing Library, jest-dom, jsdom and Vite. Run `npm ci --strict-peer-deps`, `npm audit`, `npm run lint`, `npm run build` and `npm run test:run -- --maxWorkers=1` from `web/` before the browser checks.
+
+The build explicitly runs TypeScript 7.1.2 through the `typescript-compiler` npm alias (#31). ESLint still needs the TypeScript 5.9.3 JavaScript API because typescript-eslint 8.77.0 requires TypeScript below 6.1. Keep the alias when reconciling lockfile changes and avoid relying on which package provides `.bin/tsc`. Once the lint tooling supports TypeScript 7, consolidate the packages and verify the build and lint together.
 
 ## Prepare a release
 

@@ -8,7 +8,7 @@ follow [SECURITY.md](../../SECURITY.md).
 
 ## A prerequisite or provider installation fails
 
-From the repository root, check Python 3.11, Node.js 22.22+, Terraform 1.9+
+From the repository root, check Python 3.11, Node.js 22.x (22.22.2+), 24.x (24.15.0+) or 26+, Terraform 1.9+
 within 1.x and the tools below. Follow the [quickstart](../../README.md) to
 create the virtual environment. Provider installation needs network access.
 
