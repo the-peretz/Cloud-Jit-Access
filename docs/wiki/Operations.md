@@ -27,6 +27,29 @@ Use an isolated account and two synthetic users. Start with a single low-privile
 | Approved but missing at the provider | Worker result, provider audit and failed messages | Reconcile actual provider state before retrying. |
 | Access remains after expiry | Scheduled invocation, revoke worker, credentials and dead-letter queue | Escalate privately and verify the provider-side assignment directly. |
 
+## Review existing grants
+
+Scheduled reviews are off by default. Before enabling [`access_reviews`](../../infrastructure/terraform/access_reviews.tf), bind each human to a dedicated IAM role and verified email and Slack ID. Allow invocation only on that role’s matching Lambda alias from `access_review_aliases`. Wildcard invoke rights allow reviewer impersonation. Reserve unqualified invocation for EventBridge and restrict table writes and alias changes.
+
+Choose an interval shorter than the grants. The scan can miss short grants and provider drift. GitHub authority records, agent sessions and `grant_pending` are excluded. A pending grant may already confer access. Check the provider immediately and keep reconciliation and expiry running.
+
+As an independent reviewer, use your dedicated AWS profile and deployment region. Set `ALIAS_ARN` to your alias. Inspect the private list and flag a review only after confirming the need has ended.
+
+```sh
+python -m scripts.access_review --alias "$ALIAS_ARN" list
+python -m scripts.access_review --alias "$ALIAS_ARN" flag-for-revocation "$REVIEW_ID" --reason "DEMO-42 closed"
+```
+
+**A flag does not revoke access.** Immediately send the request ID, review ID and reason privately to an administrator with `approvals:write`. The administrator must call `POST /v1/grants/{request_id}/revoke` with a reason referencing the review and verify terminal status, provider removal and audit evidence. Certification never extends access. See [scheduled access reviews](../access-reviews.md) for certification, deadlines and retention.
+
+## Send redacted events to a SIEM
+
+Export defaults to off. Configure one or two HTTPS webhooks in [`siem_destinations`](../../infrastructure/terraform/siem.tf). Supply the trusted host and secret ARN only. Store the URL and authorization header in Secrets Manager outside Terraform. Keep both out of logs and shell history.
+
+Each webhook sends only `event_id`, `event_time`, `action` and an optional recognized `provider`. Actor, account, request and details stay out of the payload. Restrict stream access because the source images contain full records. Persist and deduplicate by `event_id` (also the `Idempotency-Key` header) before returning a 2xx response. A timeout can cause duplicate delivery.
+
+Watch iterator age and each destination’s failure queue. The queue holds metadata only. Follow [SIEM recovery](../siem.md#delivery-and-recovery) promptly while stream records remain available.
+
 ## Pause new access
 
 Disable intake for the affected provider. Keep workers, provider credentials, schedules and queues available while grants are outstanding. For Google and Oracle, keep the executor provisioned. For GitHub, keep the App installation and workers available. For leased AWS accounts, use the [sandbox runbook](../runbooks/aws-sandbox-isb.md).

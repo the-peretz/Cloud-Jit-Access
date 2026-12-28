@@ -11,13 +11,19 @@ ROOT = Path(__file__).resolve().parents[1]
 FORMS = ".github/ISSUE_TEMPLATE"
 WIKI = "docs/wiki"
 PR = ".github/pull_request_template.md"
-DOCS = [
+HELP_PAGES = [
     "README.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
     "CHANGELOG.md",
     "docs/setup.md",
-    *(f"{WIKI}/{page}.md" for page in ("Home", "Architecture", "Distribution", "Troubleshooting")),
+    f"{WIKI}/Home.md",
+    f"{WIKI}/Architecture.md",
+]
+DOCS = HELP_PAGES + [
+    str(page.relative_to(ROOT))
+    for page in sorted((ROOT / WIKI).glob("*.md"))
+    if str(page.relative_to(ROOT)) not in HELP_PAGES
 ]
 
 
@@ -99,6 +105,33 @@ def test_distribution():
         assert term in guide
 
 
+@pytest.mark.parametrize(
+    "page,terms",
+    [
+        ("Home", ("https://the-peretz.github.io/Cloud-Jit-Access/", "make doctor")),
+        ("First-install", ("make doctor", "400,000", "vite.config.ts", "npm run build")),
+        ("Request-and-review", ("Download aggregate CSV", "coverage,partial", "median_seconds", "automatic")),
+        ("Policy-and-identity", ("../risk-approvals.md", "risk_approvals", "max_hours", "GitHub")),
+        (
+            "Operations",
+            (
+                "../access-reviews.md",
+                "access_review_aliases",
+                "flag-for-revocation",
+                "POST /v1/grants/{request_id}/revoke",
+                "grant_pending",
+            ),
+        ),
+        ("Operations", ("../siem.md", "siem_destinations", "Idempotency-Key", "Secrets Manager")),
+        ("Distribution", ("PRODUCTION_EVIDENCE", "report_sha256", "24 hours", "production-evidence.json")),
+    ],
+)
+def test_wiki_operator_guidance(page, terms):
+    guide = read(f"{WIKI}/{page}.md")
+    for term in terms:
+        assert term in guide
+
+
 def test_diagnostics():
     guide = read(f"{WIKI}/Troubleshooting.md")
     for term in (
@@ -119,7 +152,7 @@ def test_diagnostics():
 @pytest.mark.parametrize("path", DOCS + [PR])
 def test_links_and_shell_examples(path):
     page = read(path)
-    if path in DOCS[:7]:
+    if path in HELP_PAGES:
         assert "Distribution.md" in page and "Troubleshooting.md" in page
     for url in re.findall(r"\]\(([^)]+)\)", page):
         dest = url.partition("#")[0]

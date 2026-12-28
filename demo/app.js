@@ -39,8 +39,8 @@ const tabs = ["Overview", "Requests", "Active grants", "Audit log"];
 const descriptions = [
   "Track temporary access across your cloud accounts and repositories.",
   "Select a request to review its justification and history.",
-  "Select a grant to simulate expiry or revoke access early.",
-  "Inspect each decision and access change in this session.",
+  "Review confirmed grants, simulate expiry or revoke access early.",
+  "Select an event to inspect its redacted SIEM preview.",
 ];
 const tones = {
   Active: "green",
@@ -49,6 +49,7 @@ const tones = {
   Expired: "muted",
   Revoked: "purple",
 };
+const durations = [30, 60, 120, 240];
 const reasons = [
   "Investigate a service incident",
   "Verify a deployment",
@@ -72,9 +73,20 @@ const date = (age) => {
     ? d.toLocaleDateString("en-US", { month: "short", day: "numeric" })
     : "Today";
 };
-function transition(r, status, actor) {
+// Advance a synthetic clock per request. Approvals follow creation by 90 s
+// for new requests, with varied delays in the historical sample.
+function transition(r, status, actor, delay = 90) {
+  const time = r.events.length
+    ? r.events[0].time + (status === "Expired" ? r.duration * 60 : delay) * 1000
+    : now.getTime() - r.age * 86400000;
   r.status = status;
-  r.events.unshift({ status, actor, order: ++eventNumber });
+  r.events.unshift({
+    status,
+    actor,
+    time,
+    id: crypto.randomUUID(),
+    order: ++eventNumber,
+  });
 }
 let eventNumber = 0;
 function request(person, cloud, duration, reason, age = 0) {
@@ -105,7 +117,7 @@ function seed() {
       const r = request(
         people[(day + j) % 7],
         cloud,
-        [30, 60, 120, 240][j % 4],
+        durations[j % durations.length],
         reasons[j % 3],
         29 - day,
       );
@@ -114,7 +126,7 @@ function seed() {
         transition(r, "Denied", "Jordan Lee");
         continue;
       }
-      transition(r, "Active", "Jordan Lee");
+      transition(r, "Active", "Jordan Lee", 30 + hash * 2);
       if (r.age || j % 4 === 0) transition(r, "Expired", "Timer");
     }
   });
@@ -223,6 +235,50 @@ const action = {
   Revoked: "Revoked",
   Expired: "Expired",
 };
+function metrics(rows) {
+  const grants = rows.filter(granted);
+  const hours = grants.reduce((sum, r) => sum + r.duration, 0) / 60;
+  const seconds = grants
+    .map(
+      (r) =>
+        (r.events.find((e) => e.status === "Active")?.time -
+          r.events.find((e) => e.status === "Pending")?.time) /
+        1000,
+    )
+    .filter((n) => Number.isFinite(n) && n >= 0)
+    .sort((a, b) => a - b);
+  const n = seconds.length;
+  const median = n
+    ? (seconds[Math.floor((n - 1) / 2)] + seconds[Math.floor(n / 2)]) / 2
+    : null;
+  $("#metrics div").replaceChildren(
+    element("b", rows.length + (rows.length === 1 ? " request" : " requests")),
+    element("span", hours + " granted hours"),
+    element(
+      "span",
+      n
+        ? median + " s median approval · " + n + (n === 1 ? " pair" : " pairs")
+        : "No approval pairs",
+    ),
+  );
+  $("#csv").onclick = () => {
+    // Fixed keys and numeric aggregates only, even for arbitrary search text.
+    const csv =
+      [
+        "metric,value",
+        "coverage,filtered",
+        "unique_requests," + rows.length,
+        "granted_hours," + hours,
+        "median_seconds," + (median ?? ""),
+        "valid_pairs," + n,
+      ].join("\r\n") + "\r\n";
+    const link = element("a");
+    link.download = "demo-metrics.csv";
+    link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  };
+}
 function list() {
   const audit = tab === 3;
   const match = search.value.trim().toLowerCase();
@@ -250,6 +306,8 @@ function list() {
       .toLowerCase()
       .includes(match),
   );
+  $("#metrics").hidden = tab !== 1;
+  if (tab === 1) metrics(rows.map(({ r }) => r));
   const size = tab ? 10 : 5;
   $("#records").innerHTML =
     `<div class="row head"><span>${audit ? "Actor" : "Requester"}</span><span>Provider</span><span>${audit ? "Request" : "Role"}</span><span>Duration</span><span>${audit ? "Event" : "Status"}</span><span>Date</span></div>` +
@@ -257,7 +315,7 @@ function list() {
       .slice(page * size, (page + 1) * size)
       .map(({ r, event }) => {
         const name = audit ? event.actor : r.person;
-        return `<button class="row" data-id="${r.id}">
+        return `<button class="row" data-id="${r.id}" data-order="${event.order}">
       <span class="person"><span class="avatar" style="--tone:${colors[r.id % 7]}">${name
         .split(" ")
         .map((s) => s[0])
@@ -268,13 +326,17 @@ function list() {
       })
       .join("") +
     (rows.length ? "" : '<p class="top">No records match these filters.</p>');
-  document
-    .querySelectorAll("[data-id]")
-    .forEach(
-      (b) =>
-        (b.onclick = () =>
-          details(records.find((r) => r.id === Number(b.dataset.id)))),
-    );
+  document.querySelectorAll("[data-id]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        const r = records.find((r) => r.id === Number(b.dataset.id));
+        details(
+          r,
+          false,
+          audit && r.events.find((e) => e.order === Number(b.dataset.order)),
+        );
+      }),
+  );
   $("#pagination").innerHTML =
     `${rows.length} records · Page ${page + 1} of ${Math.max(1, Math.ceil(rows.length / size))}<div><button id="prev" ${page ? "" : "disabled"}>← Previous</button><button id="next" ${(page + 1) * size >= rows.length ? "disabled" : ""}>Next →</button></div>`;
   $("#prev").onclick = () => {
@@ -325,7 +387,10 @@ function show(label, title, ...body) {
   $("#content select, #content button.primary")?.focus();
 }
 function field(label, id, values) {
-  const select = element("select", ...values.map((value) => element("option", value)));
+  const select = element(
+    "select",
+    ...values.map((value) => element("option", value)),
+  );
   select.id = id;
   return element("label", label, select);
 }
@@ -335,13 +400,24 @@ function tools(...buttons) {
   buttons.at(-1).className = "primary";
   return box;
 }
+function risk(duration) {
+  return duration > 120
+    ? "Human approval required · Sensitive requests over two hours bypass automatic approval."
+    : "Try 240 min to trigger the sensitive request policy.";
+}
 function create(tour) {
+  const notice = element("p", risk(30));
+  notice.className = "notice";
+  notice.setAttribute("role", "status");
   const submit = element("button", "Submit request →");
   submit.id = "submit";
   show(
     tour ? "Walkthrough · 1 of 4" : "Simulated request",
     "Request access",
-    element("p", "As Alex Morgan, choose a temporary role. No account or credentials are needed."),
+    element(
+      "p",
+      "As Alex Morgan, choose a temporary role. No account or credentials are needed.",
+    ),
     field(
       "Provider and role",
       "target",
@@ -349,22 +425,93 @@ function create(tour) {
         (v, i) => v + " · " + roles[i] + (i === 6 ? " (experimental)" : ""),
       ),
     ),
-    field("Duration", "duration", ["30 min", "60 min", "120 min", "240 min"]),
+    field(
+      "Duration",
+      "duration",
+      durations.map((minutes) => minutes + " min"),
+    ),
     field("Justification", "reason", reasons),
+    notice,
     tools(submit),
   );
+  $("#duration").onchange = (event) => {
+    notice.textContent = risk(parseInt(event.target.value, 10));
+  };
   $("#submit").onclick = () => {
     const r = request(
       "Alex Morgan",
       $("#target").selectedIndex,
-      parseInt($("#duration").value, 10),
-      $("#reason").value,
+      durations[$("#duration").selectedIndex],
+      reasons[$("#reason").selectedIndex],
     );
     navigate(1);
     details(r, tour);
   };
 }
-function details(r, tour = false) {
+function review(r, tour) {
+  // This dataset models confirmed human grants only. GitHub is out of scope.
+  if (r.review && r.status !== "Active")
+    return element("p", r.review + " · Casey Kim");
+  if (r.review) {
+    return element(
+      "p",
+      r.review +
+        " · Casey Kim. " +
+        (r.review === "Certified"
+          ? "Original expiry unchanged."
+          : "Administrator follow-up required. A flag alone does not revoke access."),
+    );
+  }
+  if (r.status !== "Active" || providers[r.cloud] === "GitHub") return "";
+  const certify = element("button", "Certify");
+  const flag = element("button", "Flag for revocation");
+  function record(decision) {
+    r.review = decision;
+    details(r, tour);
+  }
+  certify.onclick = () => record("Certified");
+  flag.onclick = () => record("Flagged");
+  const box = element(
+    "div",
+    element("b", "Independent review · Casey Kim"),
+    element("p", "Neither decision changes access or expiry."),
+    certify,
+    flag,
+  );
+  box.className = "notice";
+  return box;
+}
+function siemTime(time) {
+  // Match Python datetime.isoformat() for UTC, including optional microseconds.
+  const iso = new Date(time).toISOString();
+  return iso.endsWith(".000Z")
+    ? iso.slice(0, -5) + "+00:00"
+    : iso.slice(0, -1) + "000+00:00";
+}
+function preview(r, event) {
+  const actions = {
+    Pending: "request.created",
+    Active: "request.approved",
+    Denied: "request.denied",
+    Expired: "grant.expired",
+    Revoked: "grant.revoked",
+  };
+  const payload = {
+    event_id: event.id,
+    event_time: siemTime(event.time),
+    action: actions[event.status],
+    provider: ["aws", "gcp", "aws-gov", "oci", "tencent", "alicloud", "github"][
+      r.cloud
+    ],
+  };
+  return element(
+    "details",
+    element("summary", "SIEM preview"),
+    element("p", "Redacted sample · No data sent."),
+    element("pre", JSON.stringify(payload, null, 2)),
+  );
+}
+function details(r, tour = false, event = null) {
   const pending = r.status === "Pending",
     active = r.status === "Active";
   const step = pending ? 2 : active ? 3 : 4;
@@ -389,19 +536,38 @@ function details(r, tour = false) {
     tour ? "Walkthrough · " + step + " of 4" : "Request #" + r.id,
     r.status === "Active" ? "Active grant" : r.status,
     element("p", hint),
+    pending && r.duration > 120 ? element("b", risk(r.duration)) : "",
+    event ? preview(r, event) : "",
     line("Requester", r.person),
-    line("Provider", providers[r.cloud] + (r.cloud === 6 ? " (experimental)" : "")),
+    line(
+      "Provider",
+      providers[r.cloud] + (r.cloud === 6 ? " (experimental)" : ""),
+    ),
     line("Role", roles[r.cloud]),
     line("Duration", r.duration + " min"),
     element("p", r.reason),
     element("b", "History · #" + r.id),
-    element("ol", ...r.events.slice().reverse().map((e) =>
-      element("li", element("time", date(r.age)), action[e.status] + " · " + e.actor),
-    )),
+    element(
+      "ol",
+      ...r.events
+        .slice()
+        .reverse()
+        .map((e) =>
+          element(
+            "li",
+            element("time", date(r.age)),
+            action[e.status] + " · " + e.actor,
+          ),
+        ),
+    ),
+    review(r, tour),
     pending
       ? tools(decision("Deny", "Denied"), decision("Approve", "Active"))
       : active
-        ? tools(decision("Revoke", "Revoked"), decision("Simulate expiry", "Expired"))
+        ? tools(
+            decision("Revoke", "Revoked"),
+            decision("Simulate expiry", "Expired"),
+          )
         : tools(audit),
   );
   document.querySelectorAll("[data-state]").forEach(
@@ -419,6 +585,76 @@ function details(r, tour = false) {
       navigate(3);
     };
 }
+function check(label) {
+  const input = element("input");
+  input.type = "checkbox";
+  return element("label", input, label);
+}
+function install() {
+  const admin = check("Add sample administrator");
+  const doctor = element("button", "Run demo doctor");
+  const evidence = element("button", "Release evidence");
+  const report = element("p", "Run the offline checks on this sample draft.");
+  report.setAttribute("role", "status");
+  admin.onchange = () =>
+    (report.textContent = "Draft changed. Run the checks again.");
+  doctor.onclick = () => {
+    report.textContent = admin.firstChild.checked
+      ? "Offline checks passed · Verify live sign-in and provider removal in a pilot."
+      : "Missing administrator · Add the sample administrator and retry.";
+  };
+  evidence.onclick = release;
+  show(
+    "Setup · Simulation only",
+    "First install",
+    element(
+      "ol",
+      element(
+        "li",
+        "Prepare a pilot account, private state and DNS. Keep intake closed.",
+      ),
+      element("li", "Connect Slack and OIDC. Assign a first administrator."),
+      element(
+        "li",
+        "Review the AWS provider draft and run make doctor before deployment.",
+      ),
+    ),
+    admin,
+    report,
+    tools(evidence, doctor),
+  );
+}
+function release() {
+  const checks = [
+    "Protect main and verify offline checks and security review for the exact commit.",
+    "Test fresh install, OIDC, SCIM and Slack decisions in isolation.",
+    "Verify expiry and early revocation directly at all seven providers.",
+    "Rehearse recovery, rollback and teardown. Obtain independent review of the private report.",
+  ].map(check);
+  const status = element("p");
+  status.setAttribute("role", "status");
+  function update() {
+    status.textContent =
+      checks.filter((c) => c.firstChild.checked).length + " of 4 rehearsed";
+  }
+  checks.forEach((c) => (c.onchange = update));
+  update();
+  const back = element("button", "Back to install");
+  back.onclick = install;
+  show(
+    "Rehearsal only",
+    "Release evidence",
+    element("b", "Stable publication blocked"),
+    element(
+      "p",
+      "A real pilot and reviewed private attestation are required. This checklist is synthetic.",
+    ),
+    ...checks,
+    status,
+    tools(back),
+  );
+}
+$("#guide").onclick = install;
 $("nav").innerHTML = tabs.map((t) => `<button>${t}</button>`).join("");
 document
   .querySelectorAll("nav button")

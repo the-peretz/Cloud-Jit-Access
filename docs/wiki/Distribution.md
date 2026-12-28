@@ -51,6 +51,14 @@ Keep the previous deployment digest and state backups. Follow [installation](../
 from a reviewed checkout for the AWS build and ECR promotion. A new build needs
 its own review and digest. A GHCR signature covers only the signed image.
 
+## Check the protected attestation
+
+For stable publication, copy the [failing template](../../examples/production-evidence.json) outside Git. Verify grant, expiry and revocation for every provider in the isolated pilot. A skipped check blocks publication. Independently recompute `report_sha256` from the private report and match the repository, reviewed commit, version and `distribution` environment to the dispatch.
+
+Store the attestation only in the protected `distribution` environment secret `PRODUCTION_EVIDENCE`. Check for inherited secrets with the same name. Keep the report and attestation out of dispatch inputs, artifacts and logs. Remove the secret after the attempt.
+
+The [gate](../../scripts/stable_gate.py) rejects future reviews and reviews older than 24 hours. Repeat the pilot if the candidate changes. Reviewers must inspect the actual report because the gate cannot observe the pilot or authenticate the digest independently.
+
 ## Maintainers and forks
 
 The [distribution workflow](../../.github/workflows/distribution.yml) and

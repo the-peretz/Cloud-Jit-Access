@@ -28,6 +28,15 @@ Approval and successful assignment are separate events. Check **Home → My acti
 
 After expiry, check **Recently ended**. During a pilot, also have an operator confirm removal at the provider. **Request again** starts another request subject to the current rules.
 
+## Interpret console metrics
+
+Apply filters before choosing **Download aggregate CSV**. Only loaded pages count. If the file says `coverage,partial`, load the remaining pages or resolve the fetch error and export again. Even `coverage,filtered` covers only the current filters and visible scope. Keep downloads private.
+
+- **Requests → Access summary** counts unique requests by provider. Granted hours run from grant to scheduled expiry, falling back to approved hours if expiry is absent. Check the missing-duration count. A four-hour grant revoked after one hour can still contribute four hours. This cannot measure actual usage.
+- **Audit log → Approval latency** is available to administrators. The median uses one interval per request, from creation to the first subsequent manual or automatic approval. It includes no provisioning time. Filtering to approvals alone drops creation events. Clear the action filter and widen the date range across both events, then check valid and unmatched counts. An empty `median_seconds` means no valid pairs.
+
+See the [summary and CSV calculations](../../web/src/lib/requestAnalytics.ts).
+
 ## Other kinds of access
 
 - GitHub requests use a separate repository catalog. A missing repository is a reason to check the App installation and catalog sync.
