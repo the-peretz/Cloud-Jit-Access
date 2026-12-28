@@ -484,7 +484,7 @@ def notify(state: FollowupState, deps: FollowupDeps) -> None:
 def _notify_auto_route(state: FollowupState, deps: FollowupDeps, status_name: str) -> None:
     channel = valid_approval_channel(deps.read_config("approval_channel"))
     if not channel:
-        logger.warning("github_jit.followup.approval_channel_invalid intent_id=%s", state.intent_id)
+        logger.warning("github_jit.followup.approval_channel_invalid")
         return
 
     audit_notice = state.slack_audit_notice
@@ -794,7 +794,7 @@ def resolve_approval_post(state: FollowupState, deps: FollowupDeps) -> str:
 
     channel = valid_approval_channel(deps.read_config("approval_channel"))
     if not channel:
-        logger.warning("github_jit.followup.approval_channel_invalid intent_id=%s", state.intent_id)
+        logger.warning("github_jit.followup.approval_channel_invalid")
         return "no_channel"
 
     claim_key = approval_post_claim_key(state.intent_id)
@@ -894,12 +894,12 @@ def resolve_approval_post(state: FollowupState, deps: FollowupDeps) -> str:
             )
         except GatewayError:
             deps.replay_store.mark_unresolved(claim_key, claimant=claimant, now=deps.now)
-            logger.warning("github_jit.followup.approval_post_unresolved intent_id=%s", state.intent_id)
+            logger.warning("github_jit.followup.approval_post_unresolved")
             return "unresolved"
 
         if found == "missing_scope":
             deps.replay_store.mark_unresolved(claim_key, claimant=claimant, now=deps.now)
-            logger.warning("github_jit.followup.approval_post_unresolved intent_id=%s", state.intent_id)
+            logger.warning("github_jit.followup.approval_post_unresolved")
             return "unresolved"
 
         if found is not None:
@@ -922,7 +922,7 @@ def resolve_approval_post(state: FollowupState, deps: FollowupDeps) -> str:
         # `unresolved`, not fall through to a second automatic attempt.
         if "released_reason" not in previous:
             deps.replay_store.mark_unresolved(claim_key, claimant=claimant, now=deps.now)
-            logger.warning("github_jit.followup.approval_post_unresolved intent_id=%s", state.intent_id)
+            logger.warning("github_jit.followup.approval_post_unresolved")
             return "unresolved"
 
         # Fall through to the post path below with a FRESH attempt_started_at
@@ -1053,7 +1053,7 @@ def resolve_unresolved_by_ts(intent_id: str, ts: str, deps: FollowupDeps) -> str
 
     channel = valid_approval_channel(deps.read_config("approval_channel"))
     if not channel:
-        logger.warning("github_jit.followup.approval_channel_invalid intent_id=%s", intent_id)
+        logger.warning("github_jit.followup.approval_channel_invalid")
         return "no_channel"
 
     found = deps.gateway.fetch_approval_post_by_ts(channel=channel, ts=ts, intent_id=intent_id)
@@ -1283,5 +1283,5 @@ def run_followup(intent_id: str, deps: FollowupDeps) -> dict:
     notify(state, deps)
 
     status_name, reason = state.status
-    logger.info("github_jit.followup.done intent_id=%s status=%s", intent_id, status_name)
+    logger.info("github_jit.followup.done status=%s", status_name)
     return {"intent_id": intent_id, "status": status_name, "reason": reason}

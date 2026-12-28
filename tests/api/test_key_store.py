@@ -144,3 +144,14 @@ class TestTouchLastUsed:
         now = datetime(2026, 8, 8, 12, 0, 0, tzinfo=timezone.utc)
         assert key_store.touch_last_used(key_id, now=now) is True
         assert key_store.touch_last_used(key_id, now=now + timedelta(seconds=61)) is True
+
+
+def test_key_lifecycle_logs_omit_identifiers(api_keys_table, caplog):
+    with caplog.at_level("INFO", logger=key_store.__name__):
+        record, wire = key_store.create_api_key(
+            "owner@acme.example", ["requests:create"], created_by="admin@acme.example"
+        )
+        assert key_store.revoke_api_key(record["key_id"], revoked_by="admin@acme.example")
+    assert "api key revoked" in caplog.text
+    for value in (record["key_id"], wire, "owner@acme.example", "admin@acme.example"):
+        assert value not in caplog.text

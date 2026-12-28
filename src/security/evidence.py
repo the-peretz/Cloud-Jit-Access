@@ -560,13 +560,7 @@ def verify_slack_request(
     channel_id, message_ts = _extract_click_coordinate(document)
 
     signed_at = datetime.fromtimestamp(signed_epoch, tz=UTC)
-    logger.info(
-        "security.evidence.slack_verified workspace=%s actor=%s action=%s intent_id=%s",
-        workspace_id,
-        actor_id,
-        action.value,
-        intent_id,
-    )
+    logger.info("security.evidence.slack_verified")
     return VerifiedSlackAction(
         actor_id=actor_id,
         workspace_id=workspace_id,

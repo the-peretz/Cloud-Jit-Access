@@ -167,12 +167,10 @@ def provision(*, account_id: str, trusted_uin: str, apply: bool) -> None:
     trust_policy = _build_trust_policy(trusted_uin)
     ceiling_policy = _build_ceiling_policy(actions)
 
-    print(f"Target Tencent account (uin): {account_id}")
-    print(f"Trusted principal (uin): {trusted_uin}")
+    print("Trusted principal: one Tencent account")
     print(f"Role name: {_ROLE_NAME}")
     print(f"Ceiling policy name: {_POLICY_NAME}")
     print(f"Ceiling action count: {len(actions)}")
-    print(f"Trust policy:\n{json.dumps(trust_policy, indent=2)}")
     print(f"Ceiling policy:\n{json.dumps(ceiling_policy, indent=2)}")
 
     if not apply:
@@ -184,7 +182,7 @@ def provision(*, account_id: str, trusted_uin: str, apply: bool) -> None:
     client = _get_cam_client()
 
     if _role_exists(client, _ROLE_NAME):
-        print(f"Role {_ROLE_NAME} already exists in account {account_id} -- skipping create.")
+        print(f"Role {_ROLE_NAME} already exists -- skipping create.")
     else:
         create_role_request = models.CreateRoleRequest()
         create_role_request.RoleName = _ROLE_NAME

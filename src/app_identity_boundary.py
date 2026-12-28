@@ -1457,7 +1457,7 @@ def handle_github_jit_followup(event: dict) -> dict:
     """
     intent_id = event.get("intent_id")
     if not isinstance(intent_id, str) or not intent_id or len(intent_id) > _MAX_FOLLOWUP_INTENT_ID_LENGTH:
-        logger.warning("github_jit.followup.malformed_intent_id intent_id=%r", intent_id)
+        logger.warning("github_jit.followup.malformed_intent_id")
         return {"statusCode": 400}
 
     from src.security.github_followup import run_followup
@@ -1545,7 +1545,7 @@ def handle_github_jit_resolve_approval_post(event: dict) -> dict:
         )
         return {"statusCode": 400}
 
-    logger.warning("github_jit.operator.github_jit_resolve_approval_post intent_id=%s", intent_id)
+    logger.warning("github_jit.operator.github_jit_resolve_approval_post")
 
     from src.security.github_followup import resolve_unresolved_by_ts
 
@@ -1575,7 +1575,7 @@ def handle_github_jit_authorize_repost(event: dict) -> dict:
         )
         return {"statusCode": 400}
 
-    logger.warning("github_jit.operator.github_jit_authorize_repost intent_id=%s", intent_id)
+    logger.warning("github_jit.operator.github_jit_authorize_repost")
 
     from src.security.github_followup import authorize_repost
 

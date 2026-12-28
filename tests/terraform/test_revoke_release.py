@@ -76,7 +76,7 @@ def test_scheduler_may_still_invoke_the_unqualified_function():
 def test_scheduler_may_also_invoke_the_alias():
     perm = block(LAMBDA, "aws_lambda_permission", "allow_scheduler_alias")
     assert "aws_lambda_alias.revoke_live.name" in perm
-    assert "scheduler.amazonaws.com" in perm
+    assert re.search(r'\bprincipal\s*=\s*"scheduler\.amazonaws\.com"', perm)
 
 
 def test_the_static_account_sync_schedule_targets_the_alias():
@@ -100,8 +100,7 @@ def test_scheduler_policy_keeps_the_bare_arn_and_gains_the_alias():
     be present through the expand/contract window."""
     policy = block(IAM, "aws_iam_role_policy", "scheduler_policy")
     assert "aws_lambda_function.revoke.arn" in policy, (
-        "the BARE ARN protects every one-shot schedule already in EventBridge; "
-        "verify in-flight revoke schedules"
+        "the BARE ARN protects every one-shot schedule already in EventBridge; verify in-flight revoke schedules"
     )
     assert "aws_lambda_alias.revoke_live.arn" in policy, (
         "the ALIAS ARN is required for the retargeted account_sync schedule "

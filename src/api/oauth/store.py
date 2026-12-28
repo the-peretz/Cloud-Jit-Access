@@ -113,7 +113,7 @@ def save_client(*, redirect_uris: list[str], client_name: str, now: datetime | N
         "ttl": int(moment.timestamp()) + _tokens.CLIENT_TTL_SECONDS,
     }
     _oauth_core.put_oauth_client_record(item)
-    logger.info("oauth client registered client_id=%s", item["client_id"])
+    logger.info("oauth client registered")
     return item
 
 
@@ -192,13 +192,8 @@ def create_flow(
         "ttl": int(moment.timestamp()) + _tokens.FLOW_TTL_SECONDS,
     }
     _oauth_core.put_oauth_flow_record(item)
-    # As of Task 5, /oauth/authorize passes flow_id=jumpcloud_state, so the
-    # flow id IS the live anti-CSRF `state` for as long as this flow is
-    # unconsumed. Logging it in full here would hand a log reader exactly the
-    # value an attacker needs to pair with their own JumpCloud `code` at
-    # /oauth/callback. Truncated to 8 chars: enough to correlate this line
-    # with the DynamoDB row, not enough to reconstruct the remaining entropy.
-    logger.info("oauth flow opened flow_id_prefix=%s client_id=%s", item["flow_id"][:8], client_id)
+    # The flow ID doubles as live anti-CSRF state.
+    logger.info("oauth flow opened")
     return item
 
 
@@ -228,7 +223,7 @@ def attach_identity_to_flow(flow_id: str, *, email: str, now: datetime | None = 
     )
     if not wrote:
         return None
-    logger.info("oauth flow identity attached flow_id=%s", flow_id)
+    logger.info("oauth flow identity attached")
     # The WIRE form carries the flow id in front of the secret:
     # "<flow_id>.<code>". RFC 6749's token request carries only `code`, and no
     # real client would send a non-standard `flow_id` field -- so the id rides
@@ -261,13 +256,13 @@ def consume_flow_code(flow_id, code, *, now: datetime | None = None) -> dict | N
     if not code_hash or not code_salt:
         return None
     if not verify_secret(code if isinstance(code, str) else "", code_salt, code_hash):
-        logger.warning("oauth code mismatch flow_id=%s", flow_id)
+        logger.warning("oauth code mismatch")
         return None
     if int(moment.timestamp()) >= int(flow.get("ttl", 0)):
-        logger.warning("oauth code expired flow_id=%s", flow_id)
+        logger.warning("oauth code expired")
         return None
     if not _oauth_core.consume_oauth_flow_code_record(flow_id):
-        logger.warning("oauth code reuse flow_id=%s", flow_id)
+        logger.warning("oauth code reuse")
         return None
     return flow
 
@@ -354,12 +349,7 @@ def issue_token(
         "created_at": moment.isoformat(),
     }
     _oauth_core.put_oauth_token_record(item)
-    logger.info(
-        "oauth token issued token_id=%s kind=%s session_id=%s",
-        generated.credential_id,
-        kind,
-        session_id,
-    )
+    logger.info("oauth token issued")
     return _public_token(item), generated.full_value
 
 
@@ -389,7 +379,7 @@ def _authenticate(full_value, prefix: str, kind: str, now: datetime | None) -> d
     if int(moment.timestamp()) >= int(record.get("expires_at", 0)):
         return None
     if not verify_secret(secret, record.get("salt", ""), record.get("token_hash", "")):
-        logger.warning("oauth token secret mismatch token_id=%s", token_id)
+        logger.warning("oauth token secret mismatch")
         return None
     return _public_token(record)
 
@@ -408,7 +398,7 @@ def revoke_token(token_id: str) -> bool:
     """Flip ``revoked``. False if unknown or already revoked (idempotent)."""
     revoked = _oauth_core.revoke_oauth_token_record(token_id, _utc_now().isoformat())
     if revoked:
-        logger.info("oauth token revoked token_id=%s", token_id)
+        logger.info("oauth token revoked")
     return revoked
 
 
@@ -428,7 +418,7 @@ def revoke_session(session_id) -> int:
             continue
         if revoke_token(record["token_id"]):
             revoked += 1
-    logger.info("oauth session revoked session_id=%s count=%d", session_id, revoked)
+    logger.info("oauth session revoked count=%d", revoked)
     return revoked
 
 

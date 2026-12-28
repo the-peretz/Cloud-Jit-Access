@@ -88,7 +88,7 @@ _KEY_CONFLICT_MESSAGE = "This Idempotency-Key was already used with a different 
 _JUSTIFICATION_MESSAGE = "Tell us what you'll use the sandbox for: a justification is required."
 _JIRA_MESSAGE = "The Jira ticket must be a key like RND-1234 or an https:// link."
 
-_JIRA_KEY = re.compile(r"[A-Z][A-Z0-9]+-[0-9]+")
+_JIRA_PROJECT = re.compile(r"[A-Z][A-Z0-9]+")
 
 #: view name -> (CloudAccess-Config key, default, integers only)
 _TERMS = {
@@ -251,7 +251,8 @@ def _clean_jira_ref(jira_ref: Any) -> str | None:
     ref = jira_ref.strip()
     if not ref:
         return None
-    if _JIRA_KEY.fullmatch(ref):
+    project, _, number = ref.partition("-")
+    if _JIRA_PROJECT.fullmatch(project) and number.isascii() and number.isdecimal():
         return ref
     if ref.startswith("https://") and not any(char.isspace() for char in ref) and urlsplit(ref).hostname:
         return ref

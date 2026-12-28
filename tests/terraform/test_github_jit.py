@@ -432,7 +432,7 @@ def test_each_github_lambda_has_its_own_execution_role():
     }, sorted(scheduler_roles)
     for scheduler_role in scheduler_roles:
         scheduler_block = _block(text, "aws_iam_role", scheduler_role)
-        assert "scheduler.amazonaws.com" in scheduler_block
+        assert re.search(r'\bService\s*=\s*"scheduler\.amazonaws\.com"', scheduler_block)
         assert "lambda.amazonaws.com" not in scheduler_block, (
             f"{scheduler_role} must not also be assumable as a Lambda execution role"
         )
@@ -3624,8 +3624,6 @@ def test_the_picker_gate_and_the_public_handler_invariant_are_satisfied_BY_LOCAT
     )
 
 
-
-
 def _env_assignments(block: str) -> dict[str, str]:
     variables = block.split("variables = {", maxsplit=1)[1].split("\n    }", maxsplit=1)[0]
     out = {}
@@ -4111,7 +4109,7 @@ def test_the_config_blocked_filter_has_an_alarm_to_ops_email():
 
 
 def test_the_decision_request_policy_error_pattern_matches_the_token_decision_dispatch_logs():
-    """    Pinned against the source with `ast`, quoted the same way as
+    """Pinned against the source with `ast`, quoted the same way as
     `github_config_blocked` (CloudWatch Logs requires quoting a
     non-alphanumeric term).
     """
@@ -4177,8 +4175,6 @@ def test_the_decision_request_policy_error_filter_has_an_alarm_to_ops_email():
 
     lines = [line.strip() for line in alarm_block.splitlines() if line.strip().startswith("count")]
     assert lines == [], f"github_decision_request_policy_error alarm must not be count-gated, found: {lines}"
-
-
 
 
 def test_the_authority_log_group_is_declared_and_gated_like_the_function():

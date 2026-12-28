@@ -312,31 +312,46 @@ function navigate(index, filter = "") {
   if (!tab) overview();
   list();
 }
-function show(label, title, html) {
-  $("#content").innerHTML =
-    `<small>${label}</small><h2 id="title">${title}</h2>${html}`;
+function element(tag, ...children) {
+  const node = document.createElement(tag);
+  node.append(...children);
+  return node;
+}
+function show(label, title, ...body) {
+  const heading = element("h2", title);
+  heading.id = "title";
+  $("#content").replaceChildren(element("small", label), heading, ...body);
   if (!modal.open) modal.showModal();
   $("#content select, #content button.primary")?.focus();
 }
 function field(label, id, values) {
-  return `<label>${label}<select id="${id}">${values.map((v) => `<option>${v}</option>`).join("")}</select></label>`;
+  const select = element("select", ...values.map((value) => element("option", value)));
+  select.id = id;
+  return element("label", label, select);
+}
+function tools(...buttons) {
+  const box = element("div", ...buttons);
+  box.className = "tools";
+  buttons.at(-1).className = "primary";
+  return box;
 }
 function create(tour) {
+  const submit = element("button", "Submit request →");
+  submit.id = "submit";
   show(
     tour ? "Walkthrough · 1 of 4" : "Simulated request",
     "Request access",
-    `
-    <p>As Alex Morgan, choose a temporary role. No account or credentials are needed.</p>
-    ${field(
+    element("p", "As Alex Morgan, choose a temporary role. No account or credentials are needed."),
+    field(
       "Provider and role",
       "target",
       providers.map(
         (v, i) => v + " · " + roles[i] + (i === 6 ? " (experimental)" : ""),
       ),
-    )}
-    ${field("Duration", "duration", ["30 min", "60 min", "120 min", "240 min"])}
-    ${field("Justification", "reason", reasons)}
-    <div class="tools"><button class="primary" id="submit">Submit request →</button></div>`,
+    ),
+    field("Duration", "duration", ["30 min", "60 min", "120 min", "240 min"]),
+    field("Justification", "reason", reasons),
+    tools(submit),
   );
   $("#submit").onclick = () => {
     const r = request(
@@ -358,25 +373,36 @@ function details(r, tour = false) {
     : active
       ? "Access is active. Fast-forward the timer to see automatic removal."
       : "The audit log preserves the request and each decision.";
+  function line(label, value) {
+    const row = element("div", element("span", label), value);
+    row.className = "line";
+    return row;
+  }
+  function decision(label, state) {
+    const button = element("button", label);
+    button.dataset.state = state;
+    return button;
+  }
+  const audit = element("button", "View audit log →");
+  audit.id = "audit";
   show(
     tour ? "Walkthrough · " + step + " of 4" : "Request #" + r.id,
     r.status === "Active" ? "Active grant" : r.status,
-    `
-    <p>${hint}</p>
-    <div class="line"><span>Requester</span>${r.person}</div>
-    <div class="line"><span>Provider</span>${providers[r.cloud]}${r.cloud === 6 ? " (experimental)" : ""}</div>
-    <div class="line"><span>Role</span>${roles[r.cloud]}</div>
-    <div class="line"><span>Duration</span>${r.duration} min</div>
-    <p>${r.reason}</p>
-    <b>History · #${r.id}</b><ol>${r.events
-      .slice()
-      .reverse()
-      .map(
-        (e) =>
-          `<li><time>${date(r.age)}</time>${action[e.status]} · ${e.actor}</li>`,
-      )
-      .join("")}</ol>
-    <div class="tools">${pending ? '<button data-state="Denied">Deny</button><button class="primary" data-state="Active">Approve</button>' : active ? '<button data-state="Revoked">Revoke</button><button class="primary" data-state="Expired">Simulate expiry</button>' : '<button class="primary" id="audit">View audit log →</button>'}</div>`,
+    element("p", hint),
+    line("Requester", r.person),
+    line("Provider", providers[r.cloud] + (r.cloud === 6 ? " (experimental)" : "")),
+    line("Role", roles[r.cloud]),
+    line("Duration", r.duration + " min"),
+    element("p", r.reason),
+    element("b", "History · #" + r.id),
+    element("ol", ...r.events.slice().reverse().map((e) =>
+      element("li", element("time", date(r.age)), action[e.status] + " · " + e.actor),
+    )),
+    pending
+      ? tools(decision("Deny", "Denied"), decision("Approve", "Active"))
+      : active
+        ? tools(decision("Revoke", "Revoked"), decision("Simulate expiry", "Expired"))
+        : tools(audit),
   );
   document.querySelectorAll("[data-state]").forEach(
     (b) =>

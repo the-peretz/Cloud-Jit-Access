@@ -183,7 +183,7 @@ def provision(
     if apply and not trusted_ram_user and not allow_account_root:
         raise AccountRootTrustNotAllowed(
             "--apply with no --trusted-ram-user would provision a trust policy scoped to "
-            f"acs:ram::{trusted_account_id}:root -- every principal in that account, not just "
+            "the account root -- every principal in that account, not just "
             "this bot's own credential. Pass --trusted-ram-user to scope the trust to one RAM "
             "user, or pass --allow-account-root to confirm the wider trust is intentional."
         )
@@ -192,18 +192,15 @@ def provision(
     trust_policy = _build_trust_policy(trusted_account_id, trusted_ram_user)
     ceiling_policy = _build_ceiling_policy(actions)
 
-    print(f"Target Alicloud account: {account_id}")
     if trusted_ram_user:
-        print(f"Trusted principal: user/{trusted_ram_user} in account {trusted_account_id}")
+        print("Trusted principal: one RAM user")
     else:
         print(
-            f"Trusted principal: root of account {trusted_account_id} "
-            "(WIDE -- pass --trusted-ram-user to scope this to one RAM user instead)"
+            "Trusted principal: root of account (WIDE -- pass --trusted-ram-user to scope this to one RAM user instead)"
         )
     print(f"Role name: {_ROLE_NAME}")
     print(f"Ceiling policy name: {_POLICY_NAME}")
     print(f"Ceiling action count: {len(actions)}")
-    print(f"Trust policy:\n{json.dumps(trust_policy, indent=2)}")
     print(f"Ceiling policy:\n{json.dumps(ceiling_policy, indent=2)}")
 
     if not apply:
@@ -215,7 +212,7 @@ def provision(
     client = _get_ram_client()
 
     if _role_exists(client, _ROLE_NAME):
-        print(f"Role {_ROLE_NAME} already exists in account {account_id} -- skipping create.")
+        print(f"Role {_ROLE_NAME} already exists -- skipping create.")
     else:
         client.create_role(
             models.CreateRoleRequest(
