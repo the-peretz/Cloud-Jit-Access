@@ -1,6 +1,7 @@
 {
   "compilerOptions": {
     "composite": true,
+    "rewriteRelativeImportExtensions": true,
     "skipLibCheck": true,
     "module": "ESNext",
     "moduleResolution": "bundler",

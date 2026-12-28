@@ -41,7 +41,7 @@ def test_dev_requirements_pin_every_tool_the_suite_imports():
     explains."""
     text = DEV_REQUIREMENTS.read_text()
 
-    for pin in ("moto==5.1.21", "pytest==9.2.0", "ruff==0.16.2"):
+    for pin in ("moto==5.2.7", "pytest==9.2.0", "ruff==0.17.8"):
         assert pin in text, pin
 
 
@@ -53,5 +53,5 @@ def test_dev_requirements_pin_httpx_and_pre_commit():
     runs the org's .pre-commit-config.yaml and must be reproducible too."""
     text = DEV_REQUIREMENTS.read_text()
 
-    for pin in ("httpx==0.28.1", "pre-commit==4.6.2"):
+    for pin in ("httpx==0.29.0", "pre-commit==4.7.0"):
         assert pin in text, pin

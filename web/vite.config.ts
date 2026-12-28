@@ -3,7 +3,7 @@ import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "node:path";
-import { themeInit } from "./vite/themeInit";
+import { themeInit } from "./vite/themeInit.ts";
 
 // Count the entry and everything it loads synchronously, even if Rollup
 // extracts shared code into vendor chunks. Dynamic routes have their own cost.
@@ -39,7 +39,7 @@ export default defineConfig({
   // the edge CSP is `script-src 'self'` with no 'unsafe-inline', so the browser
   // refuses an inline script in production. See vite/themeInit.ts.
   plugins: [react(), tailwindcss(), themeInit(), initialJsBudget()],
-  resolve: { alias: { "@": path.resolve(__dirname, "./src") } },
+  resolve: { alias: { "@": path.resolve(import.meta.dirname, "./src") } },
   build: {
     outDir: "dist",
     // Hashed filenames are what let us cache assets immutably and only
