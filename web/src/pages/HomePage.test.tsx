@@ -551,6 +551,36 @@ describe("HomePage", () => {
     expect(screen.getByRole("table", { name: /recently ended/i })).toBeInTheDocument();
   });
 
+  it("retries a failed refresh while retaining the previous rows", async () => {
+    const tokens: (string | null)[] = [];
+    server.use(
+      http.get(`${API_BASE}/v1/requests`, ({ request }) => {
+        tokens.push(new URL(request.url).searchParams.get("next_token"));
+        if (tokens.length === 2) {
+          return HttpResponse.json(
+            { code: "transient", message: "Backend busy", request_id: "req-503" },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json({
+          items: [{ ...ENDED_ROW, account_name: tokens.length === 1 ? "before" : "after" }],
+          next_token: "page-2",
+        });
+      }),
+    );
+    const { queryClient } = renderApp(<HomePage />);
+    await screen.findByText("before");
+    await queryClient.refetchQueries({ queryKey: ["requests"] });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Backend busy");
+    expect(screen.getByText("before")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /try again/i }));
+    expect(await screen.findByText("after")).toBeInTheDocument();
+    expect(screen.queryByText("before")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(tokens).toEqual([null, null, null]);
+  });
+
   // --- ended-status vocabulary --------------------------------------------
   /**
    * THE mutation-tested assertion. `initializing`, `processing`,
@@ -670,9 +700,7 @@ describe("HomePage", () => {
    * An empty FIRST page carrying a live token, whose Load more then fails,
    * leaves `isEmpty` true — so the error takes the `showErrorInstead` door
    * while `hasMore` is still true. Gating on `!showErrorAlongside` would leave
-   * BOTH controls on screen: "Try again" (refetch) beside "Load more"
-   * (fetchNextPage), two buttons firing two different requests for what looks
-   * like one action. Hence `Section`'s gate is `!isError`.
+   * both Try again and Load more offering the same retry. Hence `Section`'s gate is `!isError`.
    */
   it("offers only Try again in the active section when an empty first page's next page fails", async () => {
     let call = 0;

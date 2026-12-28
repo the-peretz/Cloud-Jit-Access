@@ -5,7 +5,7 @@ import { renderApp } from "../test/render";
 import { CONTROL_SELECTOR, controlName, expectOnlyReadOnlyControls } from "../test/readOnly";
 import { server } from "../mocks/server";
 import { API_BASE, setMockIdentity } from "../mocks/handlers";
-import { ME_ADMIN, ME_USER } from "../mocks/data";
+import { ME_ADMIN, ME_USER, REQUESTS } from "../mocks/data";
 import { RequestsPage } from "./RequestsPage";
 
 // MSW is not started globally (src/test/setup.ts is jest-dom + cleanup only),
@@ -499,16 +499,20 @@ describe("RequestsPage", () => {
    * An empty FIRST page carrying a live token, whose Load more then fails,
    * leaves `isEmpty` true — so the error takes the `showErrorInstead` door
    * while `hasMore` is still true. Gating on `!showErrorAlongside` would leave
-   * BOTH controls on screen: "Try again" (refetch) beside "Load more"
-   * (fetchNextPage), two buttons firing two different requests for what looks
-   * like one action. Hence the gate is `!query.isError`.
+   * both Try again and Load more offering the same retry. Hence the gate is `!query.isError`.
    */
   it("offers only Try again, not Load more, when an empty first page's next page fails", async () => {
-    let call = 0;
+    const tokens: (string | null)[] = [];
     server.use(
-      http.get(`${API_BASE}/v1/requests`, () => {
-        call += 1;
-        if (call === 1) return HttpResponse.json({ items: [], next_token: "page-2" });
+      http.get(`${API_BASE}/v1/requests`, ({ request }) => {
+        tokens.push(new URL(request.url).searchParams.get("next_token"));
+        if (tokens.length === 1) return HttpResponse.json({ items: [], next_token: "page-2" });
+        if (tokens.length === 3) {
+          return HttpResponse.json({
+            items: [{ ...REQUESTS[0], request_id: "r-recovered" }],
+            next_token: null,
+          });
+        }
         return HttpResponse.json(
           { code: "transient", message: "Backend busy", request_id: "req-503" },
           { status: 503, headers: { "x-request-id": "req-503" } },
@@ -521,6 +525,41 @@ describe("RequestsPage", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Backend busy");
     expect(screen.getByRole("button", { name: /try again/i })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /load more/i })).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /try again/i }));
+    expect(await screen.findByRole("link", { name: /r-recovered/ })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(tokens).toEqual([null, "page-2", "page-2"]);
+  });
+
+  it("retries a failed refresh while retaining the previous rows", async () => {
+    const tokens: (string | null)[] = [];
+    server.use(
+      http.get(`${API_BASE}/v1/requests`, ({ request }) => {
+        tokens.push(new URL(request.url).searchParams.get("next_token"));
+        if (tokens.length === 2) {
+          return HttpResponse.json(
+            { code: "transient", message: "Backend busy", request_id: "req-503" },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json({
+          items: [{ ...REQUESTS[0], request_id: tokens.length === 1 ? "r-before" : "r-after" }],
+          next_token: "page-2",
+        });
+      }),
+    );
+    const { queryClient } = renderApp(<RequestsPage />, { route: "/requests" });
+    await screen.findByRole("link", { name: /r-before/ });
+    await queryClient.refetchQueries({ queryKey: ["requests"] });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Backend busy");
+    expect(screen.getByRole("link", { name: /r-before/ })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: /try again/i }));
+    expect(await screen.findByRole("link", { name: /r-after/ })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /r-before/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(tokens).toEqual([null, null, null]);
   });
 
   it("surfaces the API error envelope including the request_id", async () => {
