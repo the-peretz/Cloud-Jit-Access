@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "node node_modules/typescript-compiler/bin/tsc -b && vite build",
+    "build": "tsc -b && vite build",
     "preview": "vite preview",
     "test": "vitest",
     "test:run": "vitest --run",
@@ -34,8 +34,6 @@
     "@testing-library/user-event": "^14",
     "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
-    "@typescript-eslint/eslint-plugin": "^8",
-    "@typescript-eslint/parser": "^8",
     "@vitejs/plugin-react": "^5",
     "@vitest/coverage-v8": "5.1.2",
     "eslint": "10.17.0",
@@ -44,9 +42,11 @@
     "jsdom": "^31.3.0",
     "msw": "3.0.13",
     "tailwindcss": "4.3.5",
-    "typescript": "^5.6",
-    "typescript-compiler": "npm:typescript@7.1.2",
+    "typescript": "7.1.2",
     "vite": "^8.4.6",
     "vitest": "5.1.2"
-  }
+  },
+  "workspaces": [
+    "lint"
+  ]
 }

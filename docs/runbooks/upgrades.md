@@ -16,11 +16,11 @@ Before any apply, you can return to the previous checkout and run `terraform ini
 
 The Python refresh (#25 and #27) updates boto3, the Alibaba Cloud SDKs, FastAPI, MCP and development tools, and raises the certifi floor to 2026.11.20. Install both requirements files together in a fresh environment and run `uv pip check` and the Python suite. Check the runtime image separately.
 
-**Blocked upgrade (#26)**. Keep cryptography 50.0.2 while alibabacloud-tea-openapi 0.4.9 requires cryptography below 51. Revisit 51.0.1 once the SDK permits it. Resolve both requirements files again before changing the pin.
+**Blocked upgrade (#26)**. Keep cryptography 50.0.2 while alibabacloud-tea-openapi 0.4.9 requires cryptography below 51. Revisit 51.0.1 once the SDK permits it. Check for newer compatible patches and security advisories on every refresh. Resolve both requirements files together on Python 3.11 and 3.15. Run `python -m pip check` and `python -m pytest -q tests/terraform/test_toolchain_pinned.py` in each environment to verify the pin against the installed SDK’s active requirements.
 
 The web refresh (#28–#32) updates the UI dependencies, Tailwind, Testing Library, jest-dom, jsdom and Vite. Run `npm ci --strict-peer-deps`, `npm audit`, `npm run lint`, `npm run build` and `npm run test:run -- --maxWorkers=1` from `web/` before the browser checks.
 
-The build explicitly runs TypeScript 7.1.2 through the `typescript-compiler` npm alias (#31). ESLint still needs the TypeScript 5.9.3 JavaScript API because typescript-eslint 8.77.0 requires TypeScript below 6.1. Keep the alias when reconciling lockfile changes and avoid relying on which package provides `.bin/tsc`. Once the lint tooling supports TypeScript 7, consolidate the packages and verify the build and lint together.
+The web root runs TypeScript 7.1.2 with `tsc -b` (#31). The private `lint` workspace uses TypeScript 5.9.3 because typescript-eslint 8.78.0 requires the JavaScript API below 6.1. Keep one lockfile in `web/`. When updating lint dependencies, use `npm install --workspace lint --install-strategy=nested --strict-peer-deps` from `web/`. Check `npm ls typescript` to confirm the parser, plugin and `ts-api-utils` all resolve 5.9.3. The latter declares a broad peer range and can load the wrong API if hoisted. Remove the workspace once the full lint stack supports TypeScript 7 and the strict install, lint and build pass together.
 
 ## Prepare a release
 
