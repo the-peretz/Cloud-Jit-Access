@@ -11,7 +11,10 @@ from uuid import UUID
 import boto3
 from botocore.config import Config
 
-# A standalone zip cannot import the application. Tests pin this to core.audit.
+from src.core.provider_catalog import registered_ids
+
+# The worker packages only the stdlib provider catalog alongside this module.
+# Tests pin the action list to core.audit, which depends on application services.
 ACTIONS = frozenset(
     {
         "agent.admin.approved",
@@ -80,7 +83,7 @@ ACTIONS = frozenset(
         "workflow.updated",
     }
 )
-PROVIDERS = frozenset({"aws", "tencent", "alicloud", "gcp", "oci", "github", "aws-gov"})
+PROVIDERS = frozenset(registered_ids()) | {"github"}
 
 
 def _payload(image):

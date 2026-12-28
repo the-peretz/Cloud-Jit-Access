@@ -19,9 +19,16 @@ variable "siem_destinations" {
 }
 
 data "archive_file" "siem" {
-  count       = length(var.siem_destinations) > 0 ? 1 : 0
-  type        = "zip"
-  source_file = "${path.module}/../../src/siem_export.py"
+  count = length(var.siem_destinations) > 0 ? 1 : 0
+  type  = "zip"
+  source {
+    filename = "siem_export.py"
+    content  = file("${path.module}/../../src/siem_export.py")
+  }
+  source {
+    filename = "src/core/provider_catalog.py"
+    content  = file("${path.module}/../../src/core/provider_catalog.py")
+  }
   output_path = "${path.module}/.build/siem.zip"
 }
 

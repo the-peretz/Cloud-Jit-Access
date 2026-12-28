@@ -51,6 +51,10 @@ run "siem_on" {
     }
   }
   assert {
+    condition     = toset([for source in data.archive_file.siem[0].source : source.filename]) == toset(["siem_export.py", "src/core/provider_catalog.py"])
+    error_message = "The standalone worker needs the canonical provider catalog."
+  }
+  assert {
     condition = aws_dynamodb_table.audit_log.stream_enabled && aws_dynamodb_table.audit_log.stream_view_type == "NEW_IMAGE" && length(aws_lambda_function.siem) == 2 && alltrue([
       for key, dest in var.siem_destinations :
       aws_lambda_function.siem[key].environment[0].variables["HOST"] == dest.host &&

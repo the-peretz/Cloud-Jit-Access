@@ -255,10 +255,11 @@ resource "aws_dynamodb_table" "slack_users" {
 resource "aws_dynamodb_table" "audit_log" {
   stream_enabled   = length(var.siem_destinations) > 0
   stream_view_type = length(var.siem_destinations) > 0 ? "NEW_IMAGE" : null
-  name             = "CloudAccess-AuditLog"
-  billing_mode     = "PAY_PER_REQUEST"
-  hash_key         = "date"
-  range_key        = "timestamp"
+
+  name         = "CloudAccess-AuditLog"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "date"
+  range_key    = "timestamp"
 
   attribute {
     name = "date"
