@@ -12,14 +12,14 @@
 
 ### Task 1 — Report access activity and approval latency
 
-**Files:** `web/src/pages/RequestsPage.tsx, web/src/components/RequestAnalytics.tsx, web/src/lib/requestAnalytics.ts`. Tests in `web/src/lib/requestAnalytics.test.ts`.
+**Files:** `web/src/pages/RequestsPage.tsx, web/src/pages/AuditPage.tsx, web/src/components/RequestAnalytics.tsx, web/src/lib/requestAnalytics.ts`. Tests in `web/src/lib/requestAnalytics.test.ts`.
 
 - [ ] Inspect the existing interfaces in the listed files. Add regression cases in `web/src/lib/requestAnalytics.test.ts`. Confirm filtered scope, empty and partial lists, invalid times, duplicate IDs and export safety.
 - [ ] Run `cd web && npm run test:run -- --maxWorkers=1 src/lib/requestAnalytics.test.ts src/pages/RequestsPage.test.tsx` from the project root in the prepared workspace. Expect the new behavior to fail before implementation.
-- [ ] Show an accessible summary of loaded unique requests, provider counts, approval median and valid sample size, granted hours and missing data. Use only approved decisions with valid nonnegative intervals. Provide aggregate CSV download without identities, raw roles or free text. Explain incomplete pages. Apply this core operation within the existing contracts.
+- [ ] Show an accessible summary of loaded unique requests, provider counts, approval median and valid sample size, granted hours and missing data. Pair request.created and request.approved or request.auto_approved by request ID on the authorized Audit page. Use only valid nonnegative intervals. The mutable resolved_at field can reflect expiry or denial, making it unsuitable for measuring approval time. Provide aggregate CSV download without identities, raw roles or free text. Explain incomplete pages. Apply this core operation within the existing contracts.
 
 ```
-const latencyMs = Date.parse(row.resolved_at!) - Date.parse(row.created_at)
+const latencyMs = Date.parse(approval.timestamp) - Date.parse(created.timestamp)
 ```
 
 - [ ] Repeat `cd web && npm run test:run -- --maxWorkers=1 src/lib/requestAnalytics.test.ts src/pages/RequestsPage.test.tsx`. Expect the new cases and existing tests to pass. Run `git diff --check` and verify no unrelated files changed.
