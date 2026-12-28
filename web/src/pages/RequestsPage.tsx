@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { PageHeader } from "../components/layout/PageHeader";
+import { RequestAnalytics } from "../components/RequestAnalytics";
 import { FilterBar, type FilterField } from "../components/FilterBar";
 import { StatusChip } from "../components/StatusChip";
 import { ProviderIcon } from "../components/ProviderIcon";
@@ -165,6 +166,9 @@ export function RequestsPage() {
         <NewRequestDialog open={newRequestOpen} onOpenChange={setNewRequestOpen} />
       )}
       <FilterBar fields={fields} onChange={setFilter} onClear={clearFilters} />
+      {!query.isPending && !showErrorInstead && (
+        <RequestAnalytics requests={rows} partial={hasMore || query.isError} />
+      )}
 
       {showErrorInstead ? (
         <ErrorState error={query.error} onRetry={retryList(query)} />

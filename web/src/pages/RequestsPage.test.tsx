@@ -592,6 +592,7 @@ describe("RequestsPage", () => {
    * affordances — they reveal already-fetched detail and issue nothing.
    */
   const ALLOWED_CONTROLS = [
+    /^Download aggregate CSV$/,
     /^clear filters$/i,
     /^load more$/i,
     /^loading…$/i,
@@ -720,4 +721,17 @@ describe("RequestsPage", () => {
       expect(call).toBe(2);
     });
   });
+});
+
+it("updates the access summary as pages load and filters change", async () => {
+  renderApp(<RequestsPage />, { route: "/requests" });
+  const summary = await screen.findByRole("region", { name: "Access summary" });
+  expect(summary).toHaveTextContent("Partial results");
+  expect(summary).toHaveTextContent("Unique requests2");
+  await userEvent.click(screen.getByRole("button", { name: /load more/i }));
+  await waitFor(() => expect(summary).toHaveTextContent("Unique requests4"));
+  await userEvent.selectOptions(screen.getByLabelText("Status"), "granted");
+  const filtered = await screen.findByRole("region", { name: "Access summary" });
+  expect(filtered).toHaveTextContent("All pages loaded");
+  expect(filtered).toHaveTextContent("Unique requests1");
 });

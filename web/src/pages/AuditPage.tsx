@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo } from "react";
 import { Link, useSearchParams } from "react-router";
 import { PageHeader } from "../components/layout/PageHeader";
+import { RequestAnalytics } from "../components/RequestAnalytics";
 import { FilterBar, type FilterField } from "../components/FilterBar";
 import { ProviderIcon } from "../components/ProviderIcon";
 import { EmptyState } from "../components/EmptyState";
@@ -211,6 +212,9 @@ export function AuditPage() {
         description="Every recorded action across the estate. Ordering is newest-first within a page; pages may interleave."
       />
       <FilterBar fields={fields} onChange={setFilter} onClear={clearFilters} />
+      {isAdmin && !identityError && !isBusy && !rangeError && !showErrorInstead && (
+        <RequestAnalytics events={rows} partial={hasMore || query.isError} />
+      )}
 
       {identityError ? (
         // NOT the refusal: nobody checked admin-ness, the check itself failed.
