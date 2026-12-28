@@ -64,7 +64,8 @@ flowchart TD
     B --> C[Build amd64 image and scan with Trivy]
     C --> D[Save image and SPDX inventory]
     D --> E{Distribution environment approval}
-    E -->|Approved| F[Push version to GHCR and check digest]
+    E -->|Approved| L[Check private production evidence]
+    L -->|Accepted| F[Push version to GHCR and check digest]
     F --> G[Sign and verify image with Cosign]
     G --> H[Sign and verify checksums for source, notes and SPDX]
     H --> I[Stage draft release]
@@ -80,7 +81,11 @@ flowchart TD
    environment to main with independent reviewers and bypass disabled.
 2. Review the [Offline checks](../../.github/workflows/checks.yml) push run for
    the exact main SHA. Confirm the publishing job can write contents and packages
-   and request an OIDC token. Only then explicitly enable `DISTRIBUTION_ENABLED=true`
+   and request an OIDC token. Complete the [isolated pilot](../release.md#stable-publication-pilot)
+   and configure the protected environment secret `PRODUCTION_EVIDENCE` using
+   the [distribution runbook](../runbooks/distribution.md#private-production-evidence).
+   Reviewers must verify the private results. Missing, stale or mismatched
+   attestations block publication. Only then explicitly enable `DISTRIBUTION_ENABLED=true`
    through the default-off Terraform input `distribution_enabled`.
 3. Review migration notes with `python -m scripts.upgrade notes` on full history.
    Dispatch **Public distribution** on main with `reviewed_sha` and a higher

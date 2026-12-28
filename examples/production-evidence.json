@@ -1,0 +1,57 @@
+{
+  "repository": "OWNER/REPOSITORY",
+  "commit": "FULL_REVIEWED_SHA",
+  "version": "vMAJOR.MINOR.PATCH",
+  "environment": "distribution",
+  "reviewed_at": "YYYY-MM-DDTHH:MM:SSZ",
+  "report_sha256": "PRIVATE_REPORT_SHA256",
+  "checks": {
+    "isolated_install": false,
+    "oidc": false,
+    "passing_checks": false,
+    "protected_main": false,
+    "recovery": false,
+    "rollback": false,
+    "scim": false,
+    "security_review": false,
+    "slack": false,
+    "teardown": false
+  },
+  "providers": {
+    "alicloud": {
+      "expiry": false,
+      "grant": false,
+      "revocation": false
+    },
+    "aws": {
+      "expiry": false,
+      "grant": false,
+      "revocation": false
+    },
+    "aws-gov": {
+      "expiry": false,
+      "grant": false,
+      "revocation": false
+    },
+    "gcp": {
+      "expiry": false,
+      "grant": false,
+      "revocation": false
+    },
+    "github": {
+      "expiry": false,
+      "grant": false,
+      "revocation": false
+    },
+    "oci": {
+      "expiry": false,
+      "grant": false,
+      "revocation": false
+    },
+    "tencent": {
+      "expiry": false,
+      "grant": false,
+      "revocation": false
+    }
+  }
+}

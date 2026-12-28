@@ -5,11 +5,23 @@ This workflow publishes a source ZIP and a signed Linux amd64 Lambda image. Priv
 ## Enable after review
 
 1. Protect `main` with required reviews, a successful Offline checks workflow and restricted pushes. Review changes to the workflow, distribution scripts, Dockerfile and dependencies. Restrict creation and changes of `v*` tags to the release process. Allow the workflow to create release tags.
-2. Create the **distribution** environment in advance. Limit deployments to `main`, require independent reviewers and disable self-approval. A missing environment can be automatically created without protection. Keep the repository variable `DISTRIBUTION_ENABLED` unset until these controls are verified, then set it to `true`.
+2. Create the **distribution** environment in advance. Limit deployments to `main`, require independent reviewers and disable self-approval and administrator bypass. A missing environment can be automatically created without protection. Keep the repository variable `DISTRIBUTION_ENABLED` unset until these controls are verified, then set it to `true`.
 3. Allow the repository token to read Actions runs, write releases and GHCR packages, and request GitHub OIDC tokens in the publishing job. Grant package access to this repository. Reserve `ghcr.io/<lowercase-owner>/<lowercase-repository>` for this workflow alone. GHCR tags are mutable. Serialization and a preflight lookup cannot prevent another writer from racing the push. Set package visibility to public for anonymous pulls and check it after the first push.
 4. Use GitHub-hosted Ubuntu runners with access to Docker registries, Trivy databases, GitHub releases and Sigstore. Recheck official action commit IDs and Linux tool checksums on upgrades. See [Trivy releases](https://github.com/aquasecurity/trivy/releases) and [Cosign releases](https://github.com/sigstore/cosign/releases).
 
 Keyless signing shares identity and signing metadata with public Sigstore infrastructure. Expect permanent, searchable transparency log entries, including workflow identity and artifact digests, even if a release later fails or is deleted. Never dispatch for confidential material. See [Sigstore signing](https://docs.sigstore.dev/cosign/signing/signing_with_containers/).
+
+## Private production evidence
+
+Complete the [stable publication pilot](../release.md#stable-publication-pilot) for this release. Copy the [deliberately failing template](../../examples/production-evidence.json) outside the repository. Preserve its exact keys and set each result to JSON `true` only after independent verification. Every provider needs a successful grant, expiry and revocation. Missing, skipped and unknown results block the release.
+
+- Use the exact GitHub `OWNER/REPOSITORY` spelling, lowercase 40-character reviewed main commit, proposed stable version and target environment `distribution`.
+- Set `report_sha256` to the lowercase SHA-256 of the final private report. The reviewer must recompute it from the retained bytes and match it to the attestation. Set `reviewed_at` to the actual approval time in UTC (`YYYY-MM-DDTHH:MM:SSZ`). The gate accepts reviews up to 24 hours old and rejects future times. Repeat the review after expiry and repeat the pilot for a changed candidate.
+- Set the protected **distribution environment secret** `PRODUCTION_EVIDENCE` to this JSON. Restrict secret administrators and confirm there is no same-named repository or organization secret that could be inherited. Keep the report, attestation and all credentials out of Git, dispatch inputs, logs and artifacts. Remove the secret after the attempt.
+
+Before environment approval, compare the private record to the actual dispatch and verify reviewer controls. The [gate](../../scripts/stable_gate.py) checks the attestation just before publication. It relies on environment protections and honest reviewers. It cannot determine the secret's scope, authenticate a report digest on its own or observe the pilot. The distribution script separately rechecks branch protection and the checks run. Restrict release writers to the workflow and never invoke publication directly.
+
+For an offline rehearsal run `python -m pytest -q tests/scripts/test_stable_gate.py`. This uses synthetic data and exercises both acceptance and refusal without publishing.
 
 ## Release
 
