@@ -124,7 +124,11 @@ FUNCTIONS_WITH_FLAGS = (
 #: Standalone workers excluded by name, paired with its file. Kept beside
 #: FUNCTIONS_WITH_FLAGS because the set-equality test below needs the union of
 #: the two to be EVERY aws_lambda_function in the configuration.
-FUNCTIONS_WITHOUT_FLAGS = (("deploy_hook", "deploy_hook.tf"), ("access_reviews", "access_reviews.tf"))
+FUNCTIONS_WITHOUT_FLAGS = (
+    ("deploy_hook", "deploy_hook.tf"),
+    ("access_reviews", "access_reviews.tf"),
+    ("siem", "siem.tf"),
+)
 
 
 def _declared_lambda_functions() -> dict[str, str]:
@@ -156,7 +160,7 @@ class TestTheFunctionInventoryIsComplete:
         that nobody added to either tuple, whose flags would then be
         un-killable while every other test in this class still passed."""
         declared = _declared_lambda_functions()
-        assert len(declared) == 18, sorted(declared)
+        assert len(declared) == 19, sorted(declared)
 
         accounted = {name for name, _ in FUNCTIONS_WITH_FLAGS} | {name for name, _ in FUNCTIONS_WITHOUT_FLAGS}
         assert set(declared) == accounted, (
@@ -172,11 +176,15 @@ class TestTheFunctionInventoryIsComplete:
             assert declared[name] == filename, f"{name} lives in {declared[name]}, not {filename}"
 
     def test_sixteen_functions_carry_the_flags(self):
-        """Pins the split the spec states (16 of 18, with two standalone workers), so a deletion from
+        """Pins the split the spec states (16 of 19, with three standalone workers), so a deletion from
         FUNCTIONS_WITH_FLAGS cannot pass by moving the name into the excluded
         tuple without that showing up here."""
         assert len(FUNCTIONS_WITH_FLAGS) == 16
-        assert FUNCTIONS_WITHOUT_FLAGS == (("deploy_hook", "deploy_hook.tf"), ("access_reviews", "access_reviews.tf"))
+        assert FUNCTIONS_WITHOUT_FLAGS == (
+            ("deploy_hook", "deploy_hook.tf"),
+            ("access_reviews", "access_reviews.tf"),
+            ("siem", "siem.tf"),
+        )
 
 
 class TestKillSwitchesTableIsOnEveryFunction:
@@ -202,6 +210,9 @@ class TestKillSwitchesTableIsOnEveryFunction:
                 env,
                 re.MULTILINE,
             ), f"{name} does not assign KILL_SWITCHES_TABLE from the table resource"
+
+    def test_siem_has_only_destination_references(self):
+        assert _env_names(_tf("siem.tf"), "siem") == {"HOST", "SECRET_ARN"}
 
     def test_standalone_reviews_have_no_flags(self):
         assert _env_names(_tf("access_reviews.tf"), "access_reviews") == {"REQUESTS", "REVIEWS", "REVIEWERS"}
@@ -233,7 +244,7 @@ def _role_of_function(name: str, filename: str) -> str:
     the grant onto a role no function uses and leave the real one un-killable.
     """
     body = _block(_no_comments(_tf(filename)), "aws_lambda_function", name)
-    match = re.search(r"^\s*role\s*=\s*aws_iam_role\.([\w-]+)(?:\[0\])?\.arn", body, re.MULTILINE)
+    match = re.search(r"^\s*role\s*=\s*aws_iam_role\.([\w-]+)(?:\[0\]|\[each\.key\])?\.arn", body, re.MULTILINE)
     assert match, f"{name} declares no `role = aws_iam_role.<x>.arn`"
     return match.group(1)
 
@@ -256,7 +267,7 @@ def _policies_attached_to(role: str) -> list[str]:
         for policy_name in re.findall(r'resource\s+"aws_iam_role_policy"\s+"([\w-]+)"', stripped):
             body = _block(stripped, "aws_iam_role_policy", policy_name)
             if re.search(
-                rf"^\s*role\s*=\s*aws_iam_role\.{re.escape(role)}(?:\[0\])?\.(?:id|name)\b", body, re.MULTILINE
+                rf"^\s*role\s*=\s*aws_iam_role\.{re.escape(role)}(?:\[0\]|\[each\.key\])?\.(?:id|name)\b", body, re.MULTILINE
             ):
                 bodies.append(body)
     return bodies

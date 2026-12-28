@@ -90,7 +90,7 @@ resource "aws_kms_key" "logs" {
             aws_iam_role.github_revoke_worker_exec.arn,
             aws_iam_role.github_reconciliation_exec.arn,
             aws_iam_role.apigateway_cloudwatch.arn,
-          ], aws_iam_role.oci_lane_exec[*].arn, aws_iam_role.gcp_lane_exec[*].arn, aws_iam_role.access_reviews[*].arn)
+          ], aws_iam_role.oci_lane_exec[*].arn, aws_iam_role.gcp_lane_exec[*].arn, aws_iam_role.access_reviews[*].arn, values(aws_iam_role.siem)[*].arn)
         }
         Action = [
           "kms:Encrypt",
