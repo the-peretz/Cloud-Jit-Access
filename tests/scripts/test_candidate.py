@@ -45,7 +45,9 @@ def docker_archive(path, sha, failure):
             archive.addfile(item, io.BytesIO(raw))
 
 
-@pytest.mark.parametrize("failure", ["none", "platform", "sha", "digest", "high", "tool", "missing", "spdx"])
+@pytest.mark.parametrize(
+    "failure", ["none", "platform", "sha", "digest", "high", "tool", "missing", "spdx", "null", "name", "SPDXID"]
+)
 def test_local_only(checkout, monkeypatch, failure):
     from scripts import candidate
 
@@ -77,7 +79,11 @@ def test_local_only(checkout, monkeypatch, failure):
         elif failure != "missing":
             if failure == "digest":
                 (output / "config").write_text("sha256:" + "0" * 64)
-            document = {"spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT", "packages": [{"name": "pkg"}]}
+            package = {"name": "pkg", "SPDXID": "SPDXRef-Package-pkg"}
+            if failure in ("name", "SPDXID"):
+                package[failure] = " "
+            packages = [None] if failure == "null" else [package]
+            document = {"spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT", "packages": packages}
             Path(args[-1]).write_text("{}" if failure == "spdx" else json.dumps(document))
 
     monkeypatch.setattr(distribution, "run", run)

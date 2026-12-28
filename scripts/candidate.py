@@ -53,6 +53,11 @@ def prepare(output, version, sha):
         or document.get("SPDXID") != "SPDXRef-DOCUMENT"
         or not isinstance(document.get("packages"), list)
         or not document["packages"]
+        or not all(
+            isinstance(package, dict)
+            and all(isinstance(package.get(key), str) and package[key].strip() for key in ("name", "SPDXID"))
+            for package in document["packages"]
+        )
     ):
         raise ValueError("Invalid SPDX inventory")
     provenance = output / "provenance.json"
