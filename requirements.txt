@@ -14,7 +14,7 @@ alibabacloud_tea==0.4.3
 fastapi==0.168.4
 mangum==0.22.0
 pyjwt[crypto]==2.15.1
-cryptography==50.0.2
+cryptography==51.0.1
 mcp==2.4.1
 # Floor, not a pin: the CA bundle must keep receiving root additions and revocations.
 # < 2026.10.19 trusts the compromised emSign ECC Root CA - G3 (GHSA-6q48-6c7w-9gw2).
