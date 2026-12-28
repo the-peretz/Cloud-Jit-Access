@@ -17,6 +17,7 @@ import {
   TableRow,
 } from "../components/ui/table";
 import { flattenPages, useAuditQuery } from "../api/queries";
+import { retryList } from "../api/retryList";
 import { useMe } from "../api/ApiProvider";
 import type { AuditEvent, Provider } from "../api/types";
 import { formatDateTime, formatRelative, lastNDays } from "../lib/time";
@@ -230,7 +231,7 @@ export function AuditPage() {
           <EmptyState title="This date range cannot be queried" description={rangeError} />
         </div>
       ) : showErrorInstead ? (
-        <ErrorState error={query.error} onRetry={() => void query.refetch()} />
+        <ErrorState error={query.error} onRetry={retryList(query)} />
       ) : isBusy ? (
         <div className="space-y-2" aria-busy="true" data-testid="audit-busy">
           {[0, 1, 2, 3, 4].map((i) => (
@@ -276,11 +277,9 @@ export function AuditPage() {
         </div>
       )}
 
-      {/* A page-N failure with rows on screen: reported under the table that
-          survives it, with Try again re-attempting that page. */}
       {showErrorAlongside && (
         <div className="mt-4">
-          <ErrorState error={query.error} onRetry={() => void query.fetchNextPage()} />
+          <ErrorState error={query.error} onRetry={retryList(query)} />
         </div>
       )}
 
