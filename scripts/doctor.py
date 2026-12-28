@@ -1,0 +1,303 @@
+"""Offline first-install checks for platform.tfvars.json and reviewed operator inputs."""
+
+import argparse
+import json
+import math
+import re
+from pathlib import Path
+
+BASE = ("aws", "tencent", "alicloud")
+SWITCHES = {
+    "aws-gov": "flag_provider_aws_gov",
+    "gcp": "flag_provider_gcp",
+    "oci": "flag_provider_oci",
+    "sandbox": "flag_sandbox_leases",
+    "github": "flag_github_jit_workers_enabled",
+}
+SETTINGS = set(
+    """
+aws_identity_store_id aws_sso_instance_arn aws_region aws_gov_region aws_gov_identity_store_id
+aws_gov_sso_instance_arn aws_gov_org_role_arn gcp_role_ids gcp_role_limits oci_group_ids
+sandbox_pool_root_ou_id role_config_ids alicloud_access_config_ids aws_permission_set_ids
+aws_gov_permission_set_ids isb_hub_account_id isb_api_url isb_lease_template_id ops_channel
+""".split()
+)
+DOMAIN = r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}"
+EMAIL = r"[a-zA-Z0-9._+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]+"
+OIDC = r"https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^?#@\s]*)?"
+ROLE = r":iam::\d{12}:role/[\w+=,.@/-]+"
+ID = r"[1-9]\d{0,19}"
+UUID = r"[a-fA-F0-9]{8}(?:-?[a-fA-F0-9]{4}){3}-?[a-fA-F0-9]{12}"
+DIGEST = "sha256:[a-f0-9]{64}"
+
+
+def matches(value, pattern):
+    return isinstance(value, str) and re.fullmatch(pattern, value, re.ASCII) is not None
+
+
+def strings(values, pattern):
+    return isinstance(values, list) and bool(values) and all(matches(v, pattern) for v in values)
+
+
+def mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def present(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    return result
+
+
+def number(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError
+    return value
+
+
+def decode(text):
+    if not isinstance(text, str):
+        raise ValueError
+    return json.loads(text, object_pairs_hook=unique, parse_constant=number, parse_float=number)
+
+
+def gcp_roles(settings):
+    roles = mapping(settings.get("gcp_role_ids"))
+    limits = mapping(settings.get("gcp_role_limits"))
+    for name, role in roles.items():
+        hours = mapping(limits.get(name)).get("max_hours")
+        if not present(name) or not matches(role, r"(?:(?:projects|organizations)/[\w.-]+/)?roles/[\w.]+"):
+            return False
+        if type(hours) not in (int, float) or hours <= 0:
+            return False
+    return bool(roles)
+
+
+def oci_groups(value):
+    groups = mapping(value)
+    for name, slots in groups.items():
+        if not present(name) or not mapping(slots) or not slots.keys() <= {"DEFAULT", "TEST"}:
+            return False
+        if not all(matches(group, UUID) for group in slots.values()):
+            return False
+    return bool(groups)
+
+
+def diagnose(config):
+    checks = []
+    get = config.get
+
+    def check(key, valid, action):
+        state = "skipped" if valid is None else "pass" if valid else "fail"
+        checks.append({"id": key, "state": state, "action": "" if valid else action})
+
+    check(
+        "terraform",
+        matches(get("aws_account_id"), r"\d{12}")
+        and get("aws_region", "us-east-1") == "us-east-1"
+        and matches(get("site_domain"), DOMAIN)
+        and matches(get("api_domain"), DOMAIN)
+        and get("site_domain") != get("api_domain")
+        and present(get("spa_bucket_name"))
+        and matches(get("ops_email"), EMAIL)
+        and (get("route53_zone_id") is None or matches(get("route53_zone_id"), "Z[A-Z0-9]+")),
+        "Set aws_account_id, us-east-1, distinct site_domain and api_domain, spa_bucket_name, ops_email and optional route53_zone_id.",
+    )
+    identity = mapping(get("identity"))
+    check(
+        "oidc",
+        identity.get("mode", "oidc") in ("oidc", "jumpcloud")
+        and all(
+            matches(identity.get(k), OIDC) for k in ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri")
+        )
+        and present(identity.get("client_id"))
+        and all(present(identity.get(k, k)) for k in ("email_claim", "email_verified_claim")),
+        "Set identity mode oidc or jumpcloud, HTTPS issuer, authorization_endpoint, token_endpoint, jwks_uri, client_id and nonempty claim names.",
+    )
+    access = mapping(get("initial_access"))
+    check(
+        "slack",
+        matches(get("slack_workspace_id"), "T[A-Z0-9]{7,}")
+        and present(access.get("reviewed_by"))
+        and strings(access.get("admin_emails"), EMAIL)
+        and strings(access.get("admin_users"), "[UW][A-Z0-9]{7,}")
+        and matches(access.get("approval_channel"), "C[A-Z0-9]{7,}"),
+        "Set slack_workspace_id and initial_access with reviewed_by, admin_emails, admin_users and approval_channel.",
+    )
+    check(
+        "runtime",
+        matches(get("release_commit"), "[a-f0-9]{40}")
+        and matches(get("image_digest"), DIGEST)
+        and get("flag_provider_grant_via_worker") is True
+        and get("flag_provider_revoke_via_worker") is True,
+        "Supply release_commit (40 hex), image_digest (sha256) and enable flag_provider_grant_via_worker and flag_provider_revoke_via_worker.",
+    )
+
+    base = get("jit_providers", [])
+    enabled = {k for k in BASE if isinstance(base, list) and k in base}
+    enabled.update(k for k, flag in SWITCHES.items() if get(flag) is True)
+    if get("flag_github_jit_accept_requests") is True or get("flag_github_jit_grant_enabled") is True:
+        enabled.add("github")
+    check(
+        "providers",
+        bool(enabled)
+        and isinstance(base, list)
+        and all(k in BASE for k in base)
+        and all(isinstance(v, bool) for k, v in config.items() if k.startswith(("flag_", "provision_"))),
+        "Select at least one provider. Use jit_providers for aws, tencent and alicloud and boolean switches for other lanes.",
+    )
+
+    raw = get("provider_settings", {})
+    settings = {}
+    for name, text in mapping(raw).items():
+        if name in SETTINGS:
+            try:
+                settings[name] = decode(text)
+            except (ValueError, RecursionError):
+                continue
+    check(
+        "settings",
+        isinstance(raw, dict) and len(settings) == len(raw),
+        "Use only provider_settings keys from infrastructure/terraform/runtime.tf. JSON-encode each value as a string.",
+    )
+    setting = settings.get
+
+    for key, prefix, partition in (("aws", "aws_", "arn:aws"), ("aws-gov", "aws_gov_", "arn:aws-us-gov")):
+        if key in enabled:
+            role = get("aws_org_role_arn") if key == "aws" else setting("aws_gov_org_role_arn")
+            check(
+                key,
+                matches(role, partition + ROLE)
+                and matches(setting(prefix + "identity_store_id"), r"d-[a-f0-9]{10}|" + UUID)
+                and matches(setting(prefix + "sso_instance_arn"), partition + r":sso:::instance/(?:sso)?ins-[\w-]{16}")
+                and (key == "aws" or matches(setting("aws_gov_region"), "us-gov-(east|west)-1")),
+                f"Verify partition and {prefix}org_role_arn, {prefix}identity_store_id, {prefix}sso_instance_arn."
+                + (" Set aws_gov_region." if key == "aws-gov" else ""),
+            )
+
+    sync = get("flag_sync_provider_role_catalogs") is True
+    for key, field, prefix in (
+        ("tencent", "role_config_ids", "rc-"),
+        ("alicloud", "alicloud_access_config_ids", "ac-"),
+    ):
+        if key in enabled or (sync and field in mapping(raw)):
+            roles = mapping(setting(field))
+            valid = bool(roles) and all(
+                present(k) and matches(v, prefix + "[A-Za-z0-9]{1,48}") for k, v in roles.items()
+            )
+            check(
+                key,
+                field not in mapping(raw) if sync else valid,
+                f"Supply {field} with {prefix} IDs or enable flag_sync_provider_role_catalogs and remove both manual catalogs.",
+            )
+
+    if "gcp" in enabled:
+        check(
+            "gcp",
+            get("provision_gcp_lane") is True
+            and matches(get("gcp_organization_id"), ID)
+            and matches(
+                get("gcp_wif_audience"),
+                r"//iam\.googleapis\.com/projects/\d+/locations/global/workloadIdentityPools/[\w-]+/providers/[\w-]+",
+            )
+            and matches(get("gcp_service_account_email"), r"[a-z][a-z0-9-]+@[a-z][a-z0-9-]+\.iam\.gserviceaccount\.com")
+            and strings(get("gcp_allowed_member_domains"), DOMAIN)
+            and gcp_roles(settings),
+            "Set provision_gcp_lane, gcp_organization_id, gcp_wif_audience, gcp_service_account_email, gcp_allowed_member_domains and gcp_role_ids with positive max_hours in gcp_role_limits.",
+        )
+    if "oci" in enabled:
+        check(
+            "oci",
+            get("provision_oci_lane") is True and oci_groups(setting("oci_group_ids")),
+            "Set provision_oci_lane and map roles in oci_group_ids to DEFAULT or TEST SCIM group IDs.",
+        )
+    if "github" in enabled:
+        check(
+            "github",
+            get("flag_github_jit_workers_enabled") is True
+            and all(matches(get(k), ID) for k in ("github_app_id", "github_organization_id", "github_installation_id"))
+            and matches(get("github_organization_login"), r"(?=.{1,39}$)(?!\d+$)[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*")
+            and matches(
+                get("github_app_private_key_secret_arn"),
+                r"arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:[\w+=.@/-]+",
+            )
+            and (get("github_jit_image_digest") is None or matches(get("github_jit_image_digest"), DIGEST)),
+            "Experimental GitHub requires workers, app, installation and organization IDs, organization login, github_app_private_key_secret_arn and a valid digest if pinned.",
+        )
+    if "sandbox" in enabled:
+        check(
+            "sandbox",
+            "aws" in enabled
+            and matches(get("isb_m2m_role_arn"), "arn:aws" + ROLE)
+            and matches(setting("isb_hub_account_id"), r"\d{12}")
+            and matches(setting("isb_lease_template_id"), UUID)
+            and matches(setting("isb_api_url"), "https://" + DOMAIN + r"(?:/[\w-]*)*")
+            and matches(setting("sandbox_pool_root_ou_id"), "ou-[a-z0-9]{4,32}-[a-z0-9]{8,32}"),
+            "Enable AWS and set isb_m2m_role_arn, isb_hub_account_id, isb_lease_template_id, HTTPS isb_api_url and sandbox_pool_root_ou_id.",
+        )
+
+    check(
+        "runtime.live",
+        None,
+        "Review private state, Terraform plan, image provenance, broker and Slack SecureStrings. Verify callbacks, admin login and worker health in a pilot.",
+    )
+    check("scim", None, "If using SCIM, configure Provisioning separately and test /scim/v2 push and deprovisioning.")
+    for provider, guide in {
+        "aws": "Verify permission sets and role assumption.",
+        "aws-gov": "Verify separate partition credentials and permission sets.",
+        "tencent": "Verify Tencent API credentials and zone ID in SSM.",
+        "alicloud": "Verify Alibaba API credentials and directory ID in SSM.",
+        "gcp": "Verify executor federation and token exchange.",
+        "oci": "Verify tenancy credentials in SSM and SCIM removal.",
+        "github": "Experimental. Verify app access and cleanup before intake or grants.",
+    }.items():
+        if provider in enabled:
+            target = "github:$ORG_ID" if provider == "github" else provider + ":$DEPLOYMENT_ACCOUNT"
+            check(
+                provider + ".live",
+                None,
+                f'{guide} After deployment run python -m scripts.platform_admin check --target "{target}"',
+            )
+    if "sandbox" in enabled:
+        check("sandbox.live", None, "Verify private ISB external ID, pool isolation, expiry and cleanup separately.")
+    return checks
+
+
+class DoctorParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse includes unrecognized input verbatim in its default diagnostics.
+        self.exit(2, "Usage: python -m scripts.doctor --config FILE [--json]\n")
+
+
+def main(argv=None):
+    parser = DoctorParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        config = decode(args.config.read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            raise ValueError
+    except (ValueError, OSError, RecursionError):
+        checks = [{"id": "input", "state": "fail", "action": "Supply a readable UTF-8 JSON object with unique keys."}]
+        code = 2
+    else:
+        checks = diagnose(config)
+        code = int(any(row["state"] == "fail" for row in checks))
+    if args.json:
+        print(json.dumps({"mode": "offline", "checks": checks}))
+    else:
+        print("Installation preflight (offline). Live health checks skipped.")
+        for index, row in enumerate(checks, 1):
+            print(f"{index}. {row['id']} [{row['state']}] {row['action']}".rstrip())
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

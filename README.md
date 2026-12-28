@@ -92,6 +92,8 @@ npm run demo
 
 Playwright opens an offline browser with synthetic administrator data at a loopback address. Close the window to exit. Follow [First install](docs/wiki/First-install.md) from bootstrap and identity through provider drafts, Terraform review and verification. Use synthetic inputs only. The checklist records manual confirmations in memory. See [Getting started](docs/wiki/Getting-started.md) for headless tests and Terraform validation.
 
+Run `make doctor` for an offline installation preflight with synthetic inputs. Check a private console export with `python3 -m scripts.doctor --config platform.tfvars.json --json`. A draft alone will flag missing deployment inputs. See [First install](docs/wiki/First-install.md#run-the-offline-preflight) for remediation and separate live checks.
+
 ## Operate and contribute
 
 - [Troubleshooting](docs/wiki/Troubleshooting.md) covers installation and recovery.

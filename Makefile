@@ -1,5 +1,5 @@
 .NOTPARALLEL:
-.PHONY: help build check tf-lint github-check upgrade-check
+.PHONY: help build check tf-lint github-check upgrade-check doctor
 
 PYTHON ?= python3
 TF_ROOTS := infrastructure/bootstrap infrastructure/github infrastructure/terraform $(wildcard infrastructure/vendors/*/)
@@ -7,7 +7,12 @@ TF_ROOTS := infrastructure/bootstrap infrastructure/github infrastructure/terraf
 bounded = $(PYTHON) scripts/timeout.py
 
 help:
-	@echo 'Local targets: build, check, tf-lint, github-check, upgrade-check'
+	@echo 'Local targets: build, check, tf-lint, github-check, upgrade-check, doctor'
+
+DOCTOR_CONFIG ?= examples/doctor.json
+doctor: export DOCTOR_CONFIG := $(DOCTOR_CONFIG)
+doctor:
+	@$(bounded) 30 $(PYTHON) -m scripts.doctor --config "$$DOCTOR_CONFIG"
 
 build:
 	$(bounded) 900 docker build --platform linux/amd64 --provenance=false --build-arg GIT_SHA="$(shell git rev-parse HEAD)" -t cloud-access-bot:local .
