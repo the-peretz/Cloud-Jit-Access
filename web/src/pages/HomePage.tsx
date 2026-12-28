@@ -16,6 +16,7 @@ import {
   TableRow,
 } from "../components/ui/table";
 import { flattenPages, useGrantsQuery, useRequestsQuery } from "../api/queries";
+import { retryList } from "../api/retryList";
 import { useMe } from "../api/ApiProvider";
 import type { Grant, Provider, RequestRecord, RequestStatus } from "../api/types";
 import { formatDateTime, formatRelative } from "../lib/time";
@@ -98,11 +99,10 @@ export function HomePage() {
   const identityPending = me.isPending;
   const identityError = me.isError;
 
-  // Retrying a list alone can never clear a /v1/me failure, so every retry
-  // re-fetches identity too.
-  const retry = (refetchList: () => void) => () => {
+  // If identity failed, retry /v1/me as well so the lists can load.
+  const retry = (retryOperation: () => void) => () => {
     if (identityError) void me.refetch();
-    refetchList();
+    retryOperation();
   };
 
   return (
@@ -122,7 +122,7 @@ export function HomePage() {
         error={grants.error ?? me.error}
         hasMore={Boolean(grants.hasNextPage)}
         isFetchingMore={grants.isFetchingNextPage}
-        onRetryInitial={retry(() => void grants.refetch())}
+        onRetry={retry(retryList(grants))}
         onLoadMore={() => void grants.fetchNextPage()}
         rowCount={activeRows.length}
         countLabel={`${activeRows.length} LIVE`}
@@ -150,7 +150,7 @@ export function HomePage() {
         error={requests.error ?? me.error}
         hasMore={Boolean(requests.hasNextPage)}
         isFetchingMore={requests.isFetchingNextPage}
-        onRetryInitial={retry(() => void requests.refetch())}
+        onRetry={retry(retryList(requests))}
         onLoadMore={() => void requests.fetchNextPage()}
         rowCount={endedRows.length}
         emptyTitle="Nothing has ended recently"
@@ -202,7 +202,7 @@ function Section({
   error,
   hasMore,
   isFetchingMore,
-  onRetryInitial,
+  onRetry,
   onLoadMore,
   rowCount,
   countLabel,
@@ -219,7 +219,7 @@ function Section({
   error: unknown;
   hasMore: boolean;
   isFetchingMore: boolean;
-  onRetryInitial: () => void;
+  onRetry: () => void;
   onLoadMore: () => void;
   rowCount: number;
   /** eyebrow count marker (e.g. "N LIVE"), shown beside the h2 only
@@ -232,18 +232,10 @@ function Section({
   children: React.ReactNode;
 }) {
   const isEmpty = rowCount === 0;
-  // An INITIAL-load failure replaces the section; a later-page failure leaves
-  // the rows already fetched standing with the error beneath them, so a
-  // transient 503 on page five does not wipe pages one to four.
+  // Visible rows determine where the error appears. The query determines what to retry.
   const showErrorInstead = isError && isEmpty;
   const showErrorAlongside = isError && !isEmpty;
-  // Gated on `isError`, NOT on `showErrorAlongside`. An empty FIRST page
-  // carrying a live token whose next page then fails leaves `isEmpty` true, so
-  // the error takes the `showErrorInstead` door — and gating on
-  // `showErrorAlongside` alone would leave Load more rendered beside it, giving
-  // the user two buttons that fire two different fetches (refetch vs
-  // fetchNextPage) for one apparent action. Whenever an error is on screen,
-  // Try again is the single retry affordance.
+  // Keep Try again as the only action even if an empty page still has a token.
   const showLoadMore = hasMore && !isError;
 
   // The count marker renders ONLY alongside the rows themselves. Showing it
@@ -265,7 +257,7 @@ function Section({
       </div>
 
       {showErrorInstead ? (
-        <ErrorState error={error} onRetry={onRetryInitial} />
+        <ErrorState error={error} onRetry={onRetry} />
       ) : isPending ? (
         // Scoped per section so a test can assert THIS section is still
         // resolving — the identity gate is only observable as "busy while the
@@ -306,7 +298,7 @@ function Section({
 
       {showErrorAlongside && (
         <div className="mt-4">
-          <ErrorState error={error} onRetry={onLoadMore} />
+          <ErrorState error={error} onRetry={onRetry} />
         </div>
       )}
 
