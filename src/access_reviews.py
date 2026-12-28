@@ -39,7 +39,7 @@ def epoch(value):
 
 
 def pages(table):
-    projected = FIELDS + ("status", "grant_kind", "retire_requested_at", "revoked_at")
+    projected = FIELDS + ("status", "grant_kind", "retire_requested_at", "lane_end_requested_at", "revoked_at")
     names = {f"#f{i}": k for i, k in enumerate(projected)}
     params = {
         "Limit": PAGE_SIZE,
@@ -65,6 +65,7 @@ def snapshot(requests, records, scheduled):
             or "grant_kind" in row
             or str(row.get("cloud_provider")).strip().casefold() == "github"
             or "retire_requested_at" in row
+            or "lane_end_requested_at" in row
             or "revoked_at" in row
             or not all(isinstance(row.get(k), str) and row[k].strip() for k in FIELDS)
             or not 0 < epoch(row["granted_at"]) <= scheduled
@@ -108,7 +109,7 @@ def decide(requests, records, event, actor, identity):
         "Key": {"request_id": row["request_id"]},
         "ConditionExpression": match
         + " AND #s IN (:a,:g,:f) AND attribute_not_exists(revoked_at) AND attribute_not_exists(retire_requested_at)"
-        + " AND attribute_not_exists(grant_kind)",
+        + " AND attribute_not_exists(grant_kind) AND attribute_not_exists(lane_end_requested_at)",
         "ExpressionAttributeNames": fields | {"#s": "status"},
         "ExpressionAttributeValues": {f":v{i}": row[k] for i, k in enumerate(FIELDS)}
         | {":a": "approved", ":g": "granted", ":f": "finalizing"},

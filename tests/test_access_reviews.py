@@ -169,3 +169,26 @@ def test_cli_follows_cursor_without_identity_payload(monkeypatch, capsys):
     access_review.main()
     assert calls == [{"action": "list"}, {"action": "list", "cursor": "next"}]
     assert [json.loads(line)["page"] for line in capsys.readouterr().out.splitlines()] == [1, 2]
+
+
+def test_snapshot_skips_lane_revocation_in_progress(tables):
+    requests, _ = tables
+    requests.put_item(Item=grant(cloud_provider="gcp", lane_end_requested_at=stamp(-1)))
+    assert snapshot() == 0
+    assert invoke("list")["items"] == []
+
+
+@pytest.mark.parametrize("action", ["certify", "flag-for-revocation"])
+def test_lane_revocation_after_snapshot_prevents_decision(tables, action):
+    requests, _ = tables
+    requests.put_item(Item=grant(cloud_provider="oci"))
+    assert snapshot() == 1
+    key = invoke("list")["items"][0]["review_id"]
+    requests.update_item(
+        Key={"request_id": "one"},
+        UpdateExpression="SET lane_end_requested_at = :at",
+        ExpressionAttributeValues={":at": stamp(0)},
+    )
+    with pytest.raises(ValueError, match="changed"):
+        invoke(action, review_id=key, reason="ticket 123")
+    assert "decision" not in invoke("list")["items"][0]
