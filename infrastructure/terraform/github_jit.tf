@@ -2273,7 +2273,7 @@ resource "aws_lambda_function" "github_authority" {
   }
 
   environment {
-    variables = {
+    variables = merge({
       # PLAN 4 TASK 10 / TASK 19a: the rollout flags this function's own
       # `count` gates, projected as FLAG_* (spec 4.4).
       #
@@ -2359,7 +2359,9 @@ resource "aws_lambda_function" "github_authority" {
       # and adding a variable here would be the first step toward changing
       # that.
       KILL_SWITCHES_TABLE = aws_dynamodb_table.kill_switches.name
-    }
+      }, var.risk_approvals == null ? {} : {
+      RISK_APPROVALS = jsonencode(var.risk_approvals)
+    })
   }
 }
 

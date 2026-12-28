@@ -894,6 +894,35 @@ class TestReevaluationBeforeExecution:
             requester_email=REQUESTER,
         )
 
+    @pytest.mark.parametrize("workflow", [True, False])
+    def test_guardrails_preempt_auto_approval(self, harness, monkeypatch, workflow):
+        from src.core.workflows import WorkflowDecision
+        from src.github_jit import authority
+
+        decision = WorkflowDecision(workflow_id="wf_123", name="sample", duration_hours=1) if workflow else None
+        monkeypatch.setattr(authority, "github_workflow_decision", lambda **kwargs: decision)
+        monkeypatch.setenv("RISK_APPROVALS", '{"accounts":["' + REPO_ID + '"]}')
+        record = self._approved(harness, harness.inputs(auto_approve=True))
+        assert record.evaluation["approval_mode"] == "manual"
+        assert record.evaluation["requires_human"] is True
+        assert record.evaluation["workflow_id"] is None
+
+    def test_new_guardrail_requires_reapproval(self, harness, monkeypatch):
+        from src.github_jit.authority import reevaluate_before_execution
+
+        inputs = harness.inputs(auto_approve=True)
+        record = self._approved(harness, inputs)
+        monkeypatch.setenv("RISK_APPROVALS", '{"permissions":["Wr*"]}')
+        verdict = reevaluate_before_execution(
+            store=harness.store,
+            intent=record.intent,
+            approved_duration_hours=4,
+            stored_evaluation=record.evaluation,
+            inputs=inputs,
+            now=NOW,
+        )
+        assert verdict.outcome == "requires_reapproval"
+
     def test_an_unchanged_policy_re_evaluates_clean(self, harness):
         from src.github_jit.authority import reevaluate_before_execution
 

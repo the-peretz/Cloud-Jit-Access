@@ -197,3 +197,18 @@ class TestTheLoadItself:
             assert auto_approve(client=object(), request_id="r-missing") is False
 
         assert approve.call_count == 0
+
+
+def test_new_guardrail_blocks_stored_and_legacy_auto_decisions(monkeypatch):
+    from src.core.approvals import auto_approve
+
+    monkeypatch.setenv("RISK_APPROVALS", '{"accounts":["123456789012"]}')
+    for mode in ("workflow:wf_123", "global", None):
+        request = _delivered_request(mode)
+        with (
+            patch("src.core.approvals.core_config.auto_approve_enabled", return_value=True),
+            patch("src.core.approvals.approve") as approve,
+            patch("src.core.approvals.get_access_request", return_value=request),
+        ):
+            assert not auto_approve(object(), request.request_id)
+            approve.assert_not_called()

@@ -697,3 +697,29 @@ variable "oci_tenancy_labels" {
   type        = object({ DEFAULT = string, TEST = string })
   default     = { DEFAULT = "DEFAULT", TEST = "TEST" }
 }
+
+variable "risk_approvals" {
+  description = "Manual approval guardrails. See docs/risk-approvals.md for supported patterns and exact account or repository IDs."
+  # An object type would discard unknown keys and coerce numeric IDs to strings.
+  type    = any
+  default = null
+
+  validation {
+    condition = var.risk_approvals == null ? true : try(
+      length(jsonencode(var.risk_approvals)) <= 384 &&
+      length(keys(var.risk_approvals)) > 0 &&
+      alltrue([
+        for key, value in var.risk_approvals :
+        key == "max_hours" ? can(regex("^[1-9][0-9]*$", jsonencode(value))) :
+        contains(["permissions", "accounts"], key) &&
+        startswith(jsonencode(value), "[") && length(value) > 0 &&
+        alltrue([
+          for entry in value :
+          startswith(jsonencode(entry), "\"") &&
+          can(regex(key == "accounts" ? "^[a-zA-Z0-9._:/@+=,-]+$" : "^[a-zA-Z0-9._:/@+=,*?-]+$", entry))
+        ])
+      ]), false
+    )
+    error_message = "Supply a nonempty object up to 384 JSON bytes with permissions (patterns), accounts (exact string IDs) or max_hours (positive integer). Omit unused fields."
+  }
+}

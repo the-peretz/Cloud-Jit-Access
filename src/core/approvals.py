@@ -33,6 +33,7 @@ from src.core.policies import evaluate_request
 from src.core.presenter import NULL_PRESENTER
 from src.core.provider_catalog import get as get_provider_entry
 from src.core.provider_gate import OP_APPROVE, is_provider_enabled, require_provider_enabled
+from src.core.risk import requires_manual_review
 from src.core.sandbox import work_hook
 from src.core.sandbox_gate import (
     NOT_LEASED_MESSAGE,
@@ -2401,6 +2402,10 @@ def auto_approve(client, request_id: str) -> bool:
             "Refusing to auto-approve request %s: GitHub grants are issued by the GitHub authority",
             request_id,
         )
+        return False
+
+    # Deployment policy may have tightened since the delivery snapshot.
+    if requires_manual_review(request.permission, request.account_id, request.requested_duration_hours):
         return False
 
     if request.approval_mode is None:

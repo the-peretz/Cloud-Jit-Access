@@ -541,3 +541,56 @@ class TestPurity:
 
         assert "list_workflows" not in called
         assert "user_group_ids" not in called
+
+
+@pytest.mark.parametrize(
+    ("config", "hours", "expected"),
+    [
+        (None, None, False),
+        ('{"permissions":["rEad*"]}', 1, True),
+        ('{"permissions":["Read"]}', 1, False),
+        ('{"accounts":["123456789012"]}', 1, True),
+        ('{"accounts":["123"]}', 1, False),
+        ('{"max_hours":4}', 4, False),
+        ('{"max_hours":4}', 5, True),
+        ('{"max_hours":4}', None, True),
+        ('{"max_hours":4}', 0, True),
+        ('{"max_hours":4}', True, True),
+        ('{"accounts":["other"],"permissions":["*ONLY"],"max_hours":8}', 4, True),
+    ],
+)
+def test_manual_review(monkeypatch, config, hours, expected):
+    from src.core import risk
+
+    monkeypatch.delenv("RISK_APPROVALS", raising=False)
+    if config is not None:
+        monkeypatch.setenv("RISK_APPROVALS", config)
+    assert risk.requires_manual_review("ReadOnly", "123456789012", hours) is expected
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        "",
+        "oops",
+        "[]",
+        "null",
+        "{}",
+        '{"permission":["x"]}',
+        '{"permissions":[]}',
+        '{"permissions":["x",false]}',
+        '{"accounts":[" "]}',
+        '{"accounts":"123"}',
+        '{"permissions":["[bad"]}',
+        '{"max_hours":false}',
+        '{"max_hours":"3"}',
+        '{"max_hours":0}',
+        '{"max_hours":1.5}',
+        '{"max_hours":1,"max_hours":9}',
+    ],
+)
+def test_invalid_guardrails_force_manual_review(monkeypatch, config):
+    from src.core import risk
+
+    monkeypatch.setenv("RISK_APPROVALS", config)
+    assert risk.requires_manual_review("ReadOnly", "123456789012", 1)
