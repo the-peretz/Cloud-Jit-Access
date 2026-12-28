@@ -6,6 +6,8 @@ import math
 import re
 from pathlib import Path
 
+from src.core.gcp import LEGACY_BASIC_ROLES
+
 BASE = ("aws", "tencent", "alicloud")
 SWITCHES = {
     "aws-gov": "flag_provider_aws_gov",
@@ -74,7 +76,7 @@ def gcp_roles(settings):
         hours = mapping(limits.get(name)).get("max_hours")
         if not present(name) or not matches(role, r"(?:(?:projects|organizations)/[\w.-]+/)?roles/[\w.]+"):
             return False
-        if type(hours) not in (int, float) or hours <= 0:
+        if role in LEGACY_BASIC_ROLES or type(hours) not in (int, float) or hours <= 0:
             return False
     return bool(roles)
 
@@ -209,7 +211,7 @@ def diagnose(config):
             and matches(get("gcp_service_account_email"), r"[a-z][a-z0-9-]+@[a-z][a-z0-9-]+\.iam\.gserviceaccount\.com")
             and strings(get("gcp_allowed_member_domains"), DOMAIN)
             and gcp_roles(settings),
-            "Set provision_gcp_lane, gcp_organization_id, gcp_wif_audience, gcp_service_account_email, gcp_allowed_member_domains and gcp_role_ids with positive max_hours in gcp_role_limits.",
+            "Set provision_gcp_lane, gcp_organization_id, gcp_wif_audience, gcp_service_account_email, gcp_allowed_member_domains and gcp_role_ids with positive max_hours in gcp_role_limits. Exclude legacy basic roles.",
         )
     if "oci" in enabled:
         check(

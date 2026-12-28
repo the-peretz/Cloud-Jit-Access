@@ -52,7 +52,7 @@
     "aws_gov_org_role_arn": "\"arn:aws-us-gov:iam::000000000000:role/Example\"",
     "role_config_ids": "{\"ReadOnly\":\"rc-example\"}",
     "alicloud_access_config_ids": "{\"ReadOnly\":\"ac-example\"}",
-    "gcp_role_ids": "{\"Viewer\":\"roles/viewer\"}",
+    "gcp_role_ids": "{\"Viewer\":\"roles/logging.viewer\"}",
     "gcp_role_limits": "{\"Viewer\":{\"max_hours\":1}}",
     "oci_group_ids": "{\"ReadOnly\":{\"DEFAULT\":\"11111111-1111-1111-1111-111111111111\"}}",
     "isb_hub_account_id": "\"000000000000\"",

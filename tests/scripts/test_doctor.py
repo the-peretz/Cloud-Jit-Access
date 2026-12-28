@@ -81,6 +81,12 @@ def test_invalid_prerequisite(config, tmp_path, capsys, field, invalid, check):
     assert row["state"] == "fail" and row["action"]
 
 
+@pytest.mark.parametrize("role", ["roles/owner", "roles/editor", "roles/viewer"])
+def test_gcp_rejects_legacy_basic_roles(config, tmp_path, capsys, role):
+    config["provider_settings"]["gcp_role_ids"] = json.dumps({"Viewer": role})
+    assert report(config, tmp_path, capsys)["gcp"]["state"] == "fail"
+
+
 def test_console_draft_and_sync_ownership(tmp_path, capsys):
     draft = {"jit_providers": ["tencent", "alicloud"], "flag_sync_provider_role_catalogs": True}
     checks = report(draft, tmp_path, capsys)
