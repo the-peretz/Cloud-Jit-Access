@@ -24,6 +24,7 @@ LAMBDA_WRITERS = {
     "slack_boundary": "slack_boundary_exec",
     "api": "api_role",
     "deploy_hook": "deploy_hook_exec",
+    "access_reviews": "access_reviews",
     "github_authority": "github_authority_exec",
     "github_revoke_worker": "github_revoke_worker_exec",
     "github_reconcile": "github_reconciliation_exec",

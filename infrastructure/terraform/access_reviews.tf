@@ -24,10 +24,9 @@ variable "access_reviews" {
 }
 
 locals {
-  review_enabled      = var.access_reviews == null ? 0 : 1
-  reviewers           = var.access_reviews == null ? {} : var.access_reviews.reviewers
-  review_name         = "${var.project_name}-access-reviews"
-  review_read_actions = ["dynamodb:Scan", "dynamodb:ConditionCheckItem"]
+  review_enabled = var.access_reviews == null ? 0 : 1
+  reviewers      = var.access_reviews == null ? {} : var.access_reviews.reviewers
+  review_name    = "${var.project_name}-access-reviews"
 }
 
 resource "aws_dynamodb_table" "access_reviews" {
@@ -57,6 +56,7 @@ resource "aws_cloudwatch_log_group" "access_reviews" {
   count             = local.review_enabled
   name              = "/aws/lambda/${local.review_name}"
   retention_in_days = 30
+  kms_key_id        = aws_kms_key.logs.arn
 }
 
 resource "aws_iam_role" "access_reviews" {
@@ -74,9 +74,21 @@ resource "aws_iam_role_policy" "access_reviews" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
-      { Effect = "Allow", Action = local.review_read_actions, Resource = aws_dynamodb_table.access_requests.arn },
-      { Effect = "Allow", Action = ["dynamodb:PutItem", "dynamodb:GetItem", "dynamodb:Scan", "dynamodb:UpdateItem"], Resource = aws_dynamodb_table.access_reviews[0].arn },
-      { Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.access_reviews[0].arn}:*" }
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:Scan", "dynamodb:ConditionCheckItem"]
+        Resource = aws_dynamodb_table.access_requests.arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:PutItem", "dynamodb:GetItem", "dynamodb:Scan", "dynamodb:UpdateItem"]
+        Resource = aws_dynamodb_table.access_reviews[0].arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+        Resource = "${aws_cloudwatch_log_group.access_reviews[0].arn}:*"
+      }
     ]
   })
 }
@@ -108,14 +120,17 @@ resource "aws_lambda_alias" "access_reviewer" {
   function_version = aws_lambda_function.access_reviews[0].version
 }
 
-resource "aws_iam_role_policy" "access_reviewer" {
+data "aws_iam_role" "access_reviewer" {
   for_each = local.reviewers
-  name     = local.review_name
-  role     = each.key
-  policy = jsonencode({
-    Version   = "2012-10-17"
-    Statement = [{ Effect = "Allow", Action = "lambda:InvokeFunction", Resource = aws_lambda_alias.access_reviewer[each.key].arn }]
-  })
+  name     = each.key
+}
+
+resource "aws_lambda_permission" "access_reviewer" {
+  for_each      = local.reviewers
+  function_name = aws_lambda_function.access_reviews[0].function_name
+  qualifier     = aws_lambda_alias.access_reviewer[each.key].name
+  principal     = data.aws_iam_role.access_reviewer[each.key].arn
+  action        = "lambda:InvokeFunction"
 }
 
 resource "aws_cloudwatch_event_rule" "access_reviews" {

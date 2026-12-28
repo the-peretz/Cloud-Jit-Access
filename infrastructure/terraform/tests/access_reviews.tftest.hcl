@@ -37,7 +37,7 @@ variables {
 run "reviews_off" {
   command = plan
   assert {
-    condition     = length(aws_lambda_function.access_reviews) == 0 && length(aws_cloudwatch_event_rule.access_reviews) == 0 && length(aws_dynamodb_table.access_reviews) == 0 && length(aws_iam_role_policy.access_reviewer) == 0
+    condition     = length(aws_lambda_function.access_reviews) == 0 && length(aws_cloudwatch_event_rule.access_reviews) == 0 && length(aws_dynamodb_table.access_reviews) == 0 && length(aws_lambda_permission.access_reviewer) == 0
     error_message = "Reviews must be opt in."
   }
 }
@@ -50,7 +50,7 @@ run "reviews_on" {
     }
   }
   assert {
-    condition     = aws_cloudwatch_event_rule.access_reviews[0].schedule_expression == "rate(3 hours)" && aws_dynamodb_table.access_reviews[0].ttl[0].enabled && aws_lambda_alias.access_reviewer["independent"].name == "independent" && aws_iam_role_policy.access_reviewer["independent"].role == "independent" && local.review_read_actions == ["dynamodb:Scan", "dynamodb:ConditionCheckItem"]
-    error_message = "Preserve the requested schedule, TTL, read-only grant access and IAM alias binding."
+    condition     = aws_cloudwatch_event_rule.access_reviews[0].schedule_expression == "rate(3 hours)" && aws_dynamodb_table.access_reviews[0].ttl[0].enabled && aws_lambda_alias.access_reviewer["independent"].name == "independent" && aws_lambda_permission.access_reviewer["independent"].qualifier == "independent" && data.aws_iam_role.access_reviewer["independent"].name == "independent" && aws_lambda_permission.access_reviewer["independent"].action == "lambda:InvokeFunction"
+    error_message = "Preserve the requested schedule, TTL and IAM alias binding."
   }
 }

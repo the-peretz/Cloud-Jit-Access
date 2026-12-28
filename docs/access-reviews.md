@@ -11,7 +11,7 @@ access_reviews = {
 }
 ```
 
-Use one role per human, with a trust policy limited to that person's federated identity. Verify both identifiers against the directory. Terraform attaches an inline policy allowing invocation of only the matching Lambda alias. The worker trusts the alias from Lambda's invocation context. **Anyone with wildcard invoke rights can impersonate a reviewer.** Before enabling, check effective permissions across the account. Restrict each reviewer to their alias, reserve unqualified invocation for EventBridge, and exclude direct review table access, alias administration and role changes. Never share or reassign roles. Remove a departing reviewer's role access immediately, then remove the mapping. Protect the Terraform state and Lambda configuration as directory data.
+Use one role per human, with a trust policy limited to that person's federated identity. Verify both identifiers against the directory. Terraform resolves the dedicated IAM role ARN and grants that principal permission to invoke only its matching Lambda alias. The worker trusts the alias from Lambda's invocation context. **Anyone with wildcard invoke rights can impersonate a reviewer.** Before enabling, check effective permissions across the account. Restrict each reviewer to their alias, reserve unqualified invocation for EventBridge, and exclude direct review table access, alias administration and role changes. Never share or reassign roles. Remove a departing reviewer's role access immediately, then remove the mapping. Protect the Terraform state and Lambda configuration as directory data.
 
 ## Scope and timing
 

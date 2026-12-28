@@ -95,7 +95,7 @@ def test_the_default_matches_the_terraform_name():
 #: Every aws_lambda_function that runs the SHARED application image, by
 #: terraform resource name, paired with the file it lives in.
 #:
-#: FIFTEEN OF SIXTEEN. The one omission is deliberate and is asserted BY
+#: The standalone workers are excluded deliberately and asserted BY
 #: NAME below, so it reads as a decision rather than as a function someone
 #: forgot:
 #:
@@ -121,10 +121,10 @@ FUNCTIONS_WITH_FLAGS = (
     ("gcp_lane", "gcp_lane.tf"),
 )
 
-#: The one excluded by name, paired with its file. Kept beside
+#: Standalone workers excluded by name, paired with its file. Kept beside
 #: FUNCTIONS_WITH_FLAGS because the set-equality test below needs the union of
 #: the two to be EVERY aws_lambda_function in the configuration.
-FUNCTIONS_WITHOUT_FLAGS = (("deploy_hook", "deploy_hook.tf"),)
+FUNCTIONS_WITHOUT_FLAGS = (("deploy_hook", "deploy_hook.tf"), ("access_reviews", "access_reviews.tf"))
 
 
 def _declared_lambda_functions() -> dict[str, str]:
@@ -156,7 +156,7 @@ class TestTheFunctionInventoryIsComplete:
         that nobody added to either tuple, whose flags would then be
         un-killable while every other test in this class still passed."""
         declared = _declared_lambda_functions()
-        assert len(declared) == 17, sorted(declared)
+        assert len(declared) == 18, sorted(declared)
 
         accounted = {name for name, _ in FUNCTIONS_WITH_FLAGS} | {name for name, _ in FUNCTIONS_WITHOUT_FLAGS}
         assert set(declared) == accounted, (
@@ -172,11 +172,11 @@ class TestTheFunctionInventoryIsComplete:
             assert declared[name] == filename, f"{name} lives in {declared[name]}, not {filename}"
 
     def test_sixteen_functions_carry_the_flags(self):
-        """Pins the split the spec states (16 of 17, the Google lane being the sixteenth), so a deletion from
+        """Pins the split the spec states (16 of 18, with two standalone workers), so a deletion from
         FUNCTIONS_WITH_FLAGS cannot pass by moving the name into the excluded
         tuple without that showing up here."""
         assert len(FUNCTIONS_WITH_FLAGS) == 16
-        assert len(FUNCTIONS_WITHOUT_FLAGS) == 1
+        assert FUNCTIONS_WITHOUT_FLAGS == (("deploy_hook", "deploy_hook.tf"), ("access_reviews", "access_reviews.tf"))
 
 
 class TestKillSwitchesTableIsOnEveryFunction:
@@ -202,6 +202,9 @@ class TestKillSwitchesTableIsOnEveryFunction:
                 env,
                 re.MULTILINE,
             ), f"{name} does not assign KILL_SWITCHES_TABLE from the table resource"
+
+    def test_standalone_reviews_have_no_flags(self):
+        assert _env_names(_tf("access_reviews.tf"), "access_reviews") == {"REQUESTS", "REVIEWS", "REVIEWERS"}
 
     def test_the_deploy_hook_is_deliberately_excluded(self):
         """Plan 3's CodeDeploy readiness hook: a zip on the managed runtime
