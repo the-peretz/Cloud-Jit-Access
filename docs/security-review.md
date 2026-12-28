@@ -17,16 +17,36 @@ needed to confirm which alerts clear. No alerts were suppressed or dismissed.
 
 ## Manual review of retained SHA-256 uses
 
-* **38** — In `src/api/keys.py`, API keys and OAuth credentials use a
-  32-byte random secret, a per-credential 16-byte random salt and a
-  constant-time digest comparison. Preserve the existing verifier and
-  stored records. Never reuse this format for human-selected passwords.
-* **39** — In `src/security/policy_authority.py`, the digest identifies a
-  canonical policy document across storage and retrieval. Changing it
-  would invalidate existing provenance comparisons.
-* **40** — In `src/security/web_ingress.py`, body and query digests bind
-  the request to a signed assertion. Signer and verifier must agree on
-  the bytes. The digest alone provides no authentication or confidentiality.
+All three are false positives for the password-hashing rule in the reviewed
+paths. Keep the existing formats. This is a local assessment and the alerts
+may recur. `tests/security/test_digest_contracts.py` checks compatibility
+with synthetic inputs. It cannot establish the origin of deployed records
+or verify production KMS configuration.
 
-These three findings may recur. Revisit the decision if credential sources,
-document serialization or the signed assertion format change.
+* **38 — Generated credential verification.** `src/api/keys.py` mints API
+  keys, `src/api/oauth/tokens.py` mints access tokens, refresh tokens and
+  authorization codes, and `src/api/scim/tokens.py` mints SCIM tokens.
+  Each issuer uses `secrets.token_urlsafe(32)` and a separate
+  `secrets.token_hex(16)` salt. The shared `hash_secret` returns a hex
+  SHA-256 digest of decoded salt bytes followed by the UTF-8 secret.
+  `verify_secret` compares the candidate with the stored digest using
+  `hmac.compare_digest`. The helper accepts arbitrary strings, so the
+  assessment depends on the issuers. Reopen if an issuer changes its
+  randomness source or size, imports credentials of unknown origin or
+  accepts human-selected secrets. Passwords require a dedicated password
+  hashing scheme.
+* **39 — Policy provenance.** In `src/security/policy_authority.py`,
+  `document_digest` normalizes DynamoDB Decimal values and hashes compact,
+  sorted-key JSON for `content_sha256`. The tests pin the same identity
+  across key order and numeric representation changes. This fingerprint
+  alone cannot authenticate the author. Reopen if serialization, number
+  handling or the use of provenance as evidence changes.
+* **40 — Signed request binding.** In `src/security/web_ingress.py`,
+  `bind_request` hashes the body bytes after transport decoding and the
+  UTF-8 raw query string. `WebAssertionSigner` includes both fields in
+  the KMS-signed payload. `WebAssertionVerifier` verifies the signature
+  before comparing both fields with recomputed digests. The tests pin
+  body whitespace, repeated query parameters and their encoding. These
+  digests provide no confidentiality or independent authentication.
+  Reopen if transport decoding, query normalization, signature coverage
+  or verification order changes.
