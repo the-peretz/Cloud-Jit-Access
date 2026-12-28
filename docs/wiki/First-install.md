@@ -17,6 +17,10 @@ Playwright opens Chromium at a loopback address. It serves built assets from dis
 
 ![Synthetic Platform page showing the five readiness checks](../images/first-install.png)
 
+## Check the startup budget
+
+Run `npm run build` in `web` after installing dependencies. Look for **Initial JavaScript**. The [Vite build check](../../web/vite.config.ts) fails above 400,000 uncompressed bytes across entry chunks and their static imports, counting shared chunks once. If it fails, check for a new import that pulls a route into the initial bundle. Dynamically loaded routes still cost time when opened. The budget measures neither network transfer nor page load time.
+
 ## Walk through the checklist
 
 1. **Bootstrap.** In the demo, assume a pilot account, private state, lock, DNS and immutable image are ready. For a real deployment, follow [setup](../setup.md) first. The deployed console requires an administrator sign-in.

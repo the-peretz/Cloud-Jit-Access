@@ -30,6 +30,22 @@ Eligibility and approval are separate. The policy engine treats `allow` and `req
 
 Start with automatic approval off and no workflows. Test an allowed request, a denial, an overlapping group and an unauthorized self-decision. Before enabling an automatic workflow, review every production account it might match and check behavior for missing group membership and long durations.
 
+## Require human approval
+
+Use the optional [Terraform input](../../infrastructure/terraform/variables.tf) `risk_approvals` to override automatic approval for eligible requests. Any one match is enough, even with a matching automatic workflow.
+
+```hcl
+risk_approvals = {
+  permissions = ["*Admin*", "write"]
+  accounts    = ["R_example"]
+  max_hours   = 4
+}
+```
+
+This sends a GitHub `write` request or any role on repository ID `R_example` to a human. Permission patterns ignore case. Account and repository IDs must match exactly. A five-hour request also needs review even if a workflow shortens it. Four hours alone does not trigger review. Missing cloud duration triggers this check, while GitHub resolves its protected role default first.
+
+GitHub rechecks before execution authorization. If a previously automatic approval now requires a human, GitHub cancels the intent. Submit a new request. Existing grants and issued authorizations remain unaffected. Follow the [deployment and validation guide](../risk-approvals.md) to update all handlers together.
+
 ## Change policy safely
 
 The [Terraform baseline](../../infrastructure/terraform/runtime.tf) seeds fresh tables with an explicit administrator inventory and a deny default. Use the protected application interface for later policy changes. If an edit conflicts with another administrator's update, reload and review the new order before saving again.
