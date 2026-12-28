@@ -21,7 +21,7 @@ UNKNOWN = {"status": "unknown"}
 
 
 def tables():
-    return {
+    names = {
         **{key: get_table_name(key) for key in TABLE_MAP},
         "image_reservations": "CloudAccess-ImageReservations",
         "boundary_api_keys": os.getenv("BOUNDARY_API_KEYS_TABLE", f"{observe.project_name()}-boundary-api-keys"),
@@ -29,6 +29,12 @@ def tables():
         "policy_authority": os.getenv("POLICY_AUTHORITY_TABLE", "CloudAccess-PolicyAuthority"),
         "protected_messages": os.getenv("PROTECTED_MESSAGES_TABLE", "CloudAccess-ProtectedMessages"),
     }
+    # Terraform creates this table only for a non-null access_reviews object.
+    # Operators deploying via tfvars can supply just the physical table name.
+    reviews = os.getenv("ACCESS_REVIEWS_TABLE")
+    if reviews or os.getenv("TF_VAR_access_reviews", "").strip() not in ("", "null"):
+        names["access_reviews"] = reviews or f"{observe.project_name()}-access-reviews"
+    return names
 
 
 def _freshness(at, now, limit, outcome="completed"):
@@ -230,7 +236,9 @@ def main(argv=None):
                 print("Written but NOT ANNOUNCED. Notify operations manually.", file=sys.stderr)
             result = {"written": args.action, "flag": args.flag}
         elif args.action == "backups":
-            result = inventory(_client("dynamodb"), tables())
+            names = tables()
+            _require_local_tables(names.values())
+            result = inventory(_client("dynamodb"), names)
         elif args.action == "restore-plan":
             _require_local_tables(tables().values())
             _verify_target(args)
