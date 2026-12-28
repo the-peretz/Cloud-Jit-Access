@@ -2,6 +2,8 @@
 
 Cloud JIT Access manages time-limited access from the first request through removal. Pick a guide based on what you need to do.
 
+[Open the public demo](https://the-peretz.github.io/Cloud-Jit-Access/) with synthetic data. Use invented inputs only. For a local configuration check, start with `make doctor` in [First install](First-install.md#run-the-offline-preflight).
+
 | I want to… | Start here |
 | --- | --- |
 | See the console without connecting a cloud account | [Getting started](Getting-started.md) |
@@ -14,6 +16,12 @@ Cloud JIT Access manages time-limited access from the first request through remo
 | Connect AWS, GovCloud, Tencent, Alibaba, Google, Oracle or GitHub | [Providers](Providers.md) |
 | Connect an MCP client or evaluate temporary agent credentials | [Agents and API](Agents-and-API.md) |
 | Investigate a missing role, failed grant or overdue revocation | [Operations](Operations.md) |
+
+## Operator guides
+
+- [Check filtered request metrics and approval times](Request-and-review.md#interpret-console-metrics)
+- [Require human approval for sensitive access](Policy-and-identity.md#require-human-approval)
+- [Review existing grants](Operations.md#review-existing-grants) or [send redacted events to a SIEM](Operations.md#send-redacted-events-to-a-siem)
 
 ![Console showing active and recently ended access](../images/access-dashboard.png)
 

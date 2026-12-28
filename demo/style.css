@@ -597,3 +597,66 @@ time {
     padding: 5px 3px;
   }
 }
+#guide,
+#csv,
+summary,
+.notice button {
+  color: var(--cyan);
+  cursor: pointer;
+}
+#guide {
+  padding: 4px 0;
+}
+#metrics {
+  background: var(--bg);
+  padding: 8px 22px;
+  border-block: 1px solid var(--edge);
+  font-size: 13px;
+}
+#metrics div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 22px;
+}
+.notice,
+pre {
+  border-radius: 8px;
+  padding: 12px;
+  font-size: 13px;
+  background: var(--bg);
+}
+.notice p {
+  margin: 4px 0;
+}
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+dialog label:has(input) {
+  flex-direction: row;
+  align-items: flex-start;
+  cursor: pointer;
+}
+dialog input {
+  accent-color: var(--cyan);
+}
+dialog .tools {
+  flex-wrap: wrap;
+}
+@media (max-width: 610px) {
+  dialog {
+    padding: 20px 16px;
+  }
+  #metrics {
+    padding: 10px;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  #csv {
+    padding-left: 0;
+  }
+  .notice button,
+  dialog .tools button {
+    padding-inline: 8px;
+  }
+}
