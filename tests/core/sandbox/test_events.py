@@ -96,6 +96,7 @@ def test_an_event_from_a_foreign_account_is_acked_and_does_nothing(lw, caplog):
     assert result == []
     assert queued(lw) == []
     assert lw.alerts() == []
+    assert "000000000000" not in caplog.text
     assert "foreign" in caplog.text.lower() or "unexpected" in caplog.text.lower()
 
 

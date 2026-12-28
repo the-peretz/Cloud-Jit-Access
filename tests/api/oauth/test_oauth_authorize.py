@@ -153,19 +153,18 @@ class TestAuthorizeRedirect:
         stored = flows.call_args.kwargs
         assert stored["flow_id"] == stored["jumpcloud_state"]
 
-    def test_the_full_jumpcloud_state_never_reaches_the_log_only_a_prefix_does(
-        self, client, registered_client, flows, caplog
-    ):
+    def test_neither_jumpcloud_state_nor_its_prefix_reaches_the_log(self, client, registered_client, flows, caplog):
         """flow_id IS jumpcloud_state (see test above) -- the live anti-CSRF
         value. Logging it in full while the flow is unconsumed would hand a
         log reader exactly what they need to pair with their own JumpCloud
-        `code` at /oauth/callback. Only an 8-char prefix may appear."""
+        `code` at /oauth/callback."""
         with caplog.at_level("INFO"):
             response = client.get("/oauth/authorize", params=_params(), follow_redirects=False)
         query = parse_qs(urlsplit(response.headers["location"]).query)
         full_state = query["state"][0]
         assert full_state not in caplog.text
-        assert full_state[:8] in caplog.text
+        assert full_state[:8] not in caplog.text
+        assert "oauth authorize -> jumpcloud" in caplog.text
 
 
 class TestAuthorizeResourceIndicator:

@@ -154,3 +154,12 @@ class TestRegisterRateLimit:
         response = client.post("/oauth/register", json=VALID_BODY)
         assert response.status_code == 429
         saved.assert_not_called()
+
+
+def test_redirect_validation_error_is_private(client, saved):
+    with patch("src.api.routers.oauth.validate_redirect_uris", side_effect=ValueError("private detail")):
+        response = client.post("/oauth/register", json=VALID_BODY)
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_redirect_uri"
+    assert "private detail" not in response.text
+    saved.assert_not_called()

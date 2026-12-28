@@ -67,7 +67,8 @@ def test_dry_run_is_the_default_and_makes_no_ram_call(capsys):
     assert "WIDE" in out
 
 
-def test_cli_wires_trusted_ram_user_through_to_the_trust_policy(capsys):
+@patch("scripts.provision_alicloud_agent_role._build_trust_policy", wraps=_build_trust_policy)
+def test_cli_wires_trusted_ram_user_through_to_the_trust_policy(build, capsys):
     with patch("scripts.provision_alicloud_agent_role._get_ram_client") as fake_get_client:
         exit_code = main(
             [
@@ -82,8 +83,10 @@ def test_cli_wires_trusted_ram_user_through_to_the_trust_policy(capsys):
     assert exit_code == 0
     fake_get_client.assert_not_called()
     out = capsys.readouterr().out
-    assert "acs:ram::1234567890123456:user/cab-vending-bot" in out
-    assert "acs:ram::1234567890123456:root" not in out
+    assert "RAM user" in out
+    assert "cab-vending-bot" not in out
+    assert "1234567890123456" not in out
+    build.assert_called_once_with("1234567890123456", "cab-vending-bot")
 
 
 class TestAccountRootTrustGate:

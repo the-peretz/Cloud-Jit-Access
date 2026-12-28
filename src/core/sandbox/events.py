@@ -128,11 +128,6 @@ def _text(value) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def _printable(value, limit: int = 32) -> str:
-    """An untrusted value shaped for a log line: truncated, with everything but a safe alphabet replaced."""
-    return re.sub(r"[^A-Za-z0-9:._-]", "?", str(value)[:limit])
-
-
 def _body(record: dict) -> dict:
     try:
         body = json.loads(record["body"])
@@ -162,14 +157,10 @@ def _lease_for(detail: dict) -> dict | None:
     return store.get_lease(lease_id)
 
 
-def _trigger_convergence(body: dict, detail: dict, *, detail_type: str, message_id) -> None:
+def _trigger_convergence(body: dict, detail: dict) -> None:
     lease = _lease_for(detail)
     if lease is None:
-        logger.info(
-            "An ISB %s event names no lease the bot knows; acked, the convergence pass handles it (message_id=%s)",
-            _printable(detail_type),
-            message_id,
-        )
+        logger.info("ISB event names no lease the bot knows, deferring to convergence")
         return
     payload = {"lease_id": lease["lease_id"]}
     event_id = _text(body.get("id"))
@@ -198,28 +189,23 @@ def _alert_account(detail: dict, *, detail_type: str, client) -> None:
 
 
 def _handle_record(record: dict, *, hub: _HubAccount, client) -> None:
-    message_id = record.get("messageId")
     body = _body(record)
     sender = _text(body.get("account"))
     if sender is None:
         raise _Malformed("the envelope names no sender account")
     if sender != hub.get():
-        logger.warning(
-            "Ignoring an ISB event from an unexpected account (message_id=%s, account=%s)",
-            message_id,
-            _printable(sender),
-        )
+        logger.warning("Ignoring an ISB event from an unexpected account")
         return
     detail_type, detail = body.get("detail-type"), body.get("detail")
     if _text(detail_type) is None or not isinstance(detail, dict):
         raise _Malformed("the envelope has no detail-type and detail object")
     detail_type = detail_type.strip()
     if detail_type in LEASE_EVENT_TYPES:
-        _trigger_convergence(body, detail, detail_type=detail_type, message_id=message_id)
+        _trigger_convergence(body, detail)
     elif detail_type in ACCOUNT_ALERT_EVENT_TYPES:
         _alert_account(detail, detail_type=detail_type, client=client)
     else:
-        logger.info("An ISB %s event triggers nothing here; acked (message_id=%s)", _printable(detail_type), message_id)
+        logger.info("ISB event type has no handler, acknowledged")
 
 
 def handle_event_batch(records: list[dict], *, client) -> list[dict]:

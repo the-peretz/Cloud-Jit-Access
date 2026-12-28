@@ -1,4 +1,5 @@
-import { PlatformPage } from "./pages/Platform";
+import { lazy, type ComponentType } from "react";
+import { Button } from "./components/ui/button";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router";
 import type { AppConfig } from "./config/runtime";
 import { AuthProvider } from "./auth/AuthProvider";
@@ -8,17 +9,42 @@ import { ApiProvider } from "./api/ApiProvider";
 import { AppShell } from "./components/layout/AppShell";
 import { ThemeProvider } from "./theme/ThemeProvider";
 import { HomePage } from "./pages/HomePage";
-import { RequestsPage } from "./pages/RequestsPage";
-import { RequestDetailPage } from "./pages/RequestDetailPage";
-import { ExplorerPage } from "./pages/ExplorerPage";
-import { AuditPage } from "./pages/AuditPage";
-import { IdentityPage } from "./pages/Identity";
-import { SettingsPage } from "./pages/Settings";
-import { WorkflowsPage } from "./pages/WorkflowsPage";
-import { McpPage } from "./pages/McpPage";
-import { MySandboxPage } from "./features/sandbox/pages/MySandboxPage";
-import { RequestSandboxPage } from "./features/sandbox/pages/RequestSandboxPage";
-import { AdminSandboxesPage } from "./features/sandbox/pages/AdminSandboxesPage";
+
+function LoadFailure() {
+  return (
+    <div role="alert">
+      <h1 className="text-lg font-semibold text-ink">This page could not be loaded</h1>
+      <p className="my-3 text-ink-muted">Check your connection and reload, or choose another page.</p>
+      <Button onClick={() => window.location.reload()}>Reload page</Button>
+    </div>
+  );
+}
+
+// React caches a failed lazy import. Reloading also fetches the current
+// entry point if a deployment has replaced the old hashed chunk.
+function lazyPage(load: () => Promise<ComponentType>) {
+  return lazy(async () => {
+    try {
+      return { default: await load() };
+    } catch (error) {
+      console.error("Could not load route", error);
+      return { default: LoadFailure };
+    }
+  });
+}
+
+const PlatformPage = lazyPage(() => import("./pages/Platform").then(m => m.PlatformPage));
+const RequestsPage = lazyPage(() => import("./pages/RequestsPage").then(m => m.RequestsPage));
+const RequestDetailPage = lazyPage(() => import("./pages/RequestDetailPage").then(m => m.RequestDetailPage));
+const ExplorerPage = lazyPage(() => import("./pages/ExplorerPage").then(m => m.ExplorerPage));
+const AuditPage = lazyPage(() => import("./pages/AuditPage").then(m => m.AuditPage));
+const IdentityPage = lazyPage(() => import("./pages/Identity").then(m => m.IdentityPage));
+const SettingsPage = lazyPage(() => import("./pages/Settings").then(m => m.SettingsPage));
+const WorkflowsPage = lazyPage(() => import("./pages/WorkflowsPage").then(m => m.WorkflowsPage));
+const McpPage = lazyPage(() => import("./pages/McpPage").then(m => m.McpPage));
+const MySandboxPage = lazyPage(() => import("./features/sandbox/pages/MySandboxPage").then(m => m.MySandboxPage));
+const RequestSandboxPage = lazyPage(() => import("./features/sandbox/pages/RequestSandboxPage").then(m => m.RequestSandboxPage));
+const AdminSandboxesPage = lazyPage(() => import("./features/sandbox/pages/AdminSandboxesPage").then(m => m.AdminSandboxesPage));
 
 export default function App({ config }: { config: AppConfig }) {
   return (

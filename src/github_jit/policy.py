@@ -249,9 +249,11 @@ def resolve_approval_mode(
     rule_action: str,
     workflow_decision: WorkflowDecision | None,
     auto_approve_enabled: bool,
+    manual_review: bool = False,
 ) -> ApprovalMode:
     """The AWS approval ladder's precedence, unchanged.
 
+        deployment risk guardrail           -> manual
         the RULE FLOOR (action != "allow")  -> manual, whatever else says
         a matching workflow                 -> workflow:<id>
         the global auto_approve toggle      -> global / manual
@@ -266,7 +268,7 @@ def resolve_approval_mode(
     than read: the caller (the authority) reads it once, from the store it
     trusts, and stamps the value it used onto the immutable snapshot.
     """
-    if rule_action != "allow":
+    if manual_review or rule_action != "allow":
         return ApprovalMode(approval_mode="manual", requires_human=True)
     if workflow_decision is not None:
         return ApprovalMode(

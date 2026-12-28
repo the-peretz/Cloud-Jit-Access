@@ -70,6 +70,11 @@ run "reject_empty_administrators" {
 run "all_vendors" {
   command = plan
   variables {
+    risk_approvals = {
+      permissions = ["Admin*", "write"]
+      accounts    = ["123456789012", "R_example"]
+      max_hours   = 4
+    }
     route53_zone_id                   = null
     jit_providers                     = ["aws", "tencent", "alicloud"]
     flag_provider_grant_via_worker    = true
@@ -95,6 +100,17 @@ run "all_vendors" {
       token_endpoint         = "https://id.example.com/token"
       jwks_uri               = "https://id.example.com/keys"
     }
+  }
+  assert {
+    condition = alltrue([
+      for env in [
+        aws_lambda_function.main.environment[0].variables,
+        aws_lambda_function.api.environment[0].variables,
+        aws_lambda_function.slack_boundary.environment[0].variables,
+        aws_lambda_function.github_authority[0].environment[0].variables,
+      ] : env.RISK_APPROVALS == jsonencode(var.risk_approvals)
+    ])
+    error_message = "Every approval entry point must receive the same risk policy."
   }
   assert {
     condition     = length(aws_route53_record.platform) == 0 && length(aws_lambda_function.gcp_lane) == 1 && length(aws_lambda_function.oci_lane) == 1 && length(aws_lambda_function.github_authority) == 1
@@ -123,4 +139,49 @@ run "reject_untrusted_issuer_format" {
     console_oidc_issuers = { "http://id.example.com" = [] }
   }
   expect_failures = [var.console_oidc_issuers]
+}
+
+
+run "risk_unknown" {
+  command = plan
+  variables {
+    risk_approvals = { permission = ["Admin*"] }
+  }
+  expect_failures = [var.risk_approvals]
+}
+
+
+run "risk_fraction" {
+  command = plan
+  variables {
+    risk_approvals = { max_hours = 2.5 }
+  }
+  expect_failures = [var.risk_approvals]
+}
+
+
+run "risk_numeric_id" {
+  command = plan
+  variables {
+    risk_approvals = { accounts = [123456789012] }
+  }
+  expect_failures = [var.risk_approvals]
+}
+
+
+run "risk_empty" {
+  command = plan
+  variables {
+    risk_approvals = { permissions = [] }
+  }
+  expect_failures = [var.risk_approvals]
+}
+
+
+run "risk_oversized" {
+  command = plan
+  variables {
+    risk_approvals = { accounts = [join("", [for i in range(400) : "a"])] }
+  }
+  expect_failures = [var.risk_approvals]
 }

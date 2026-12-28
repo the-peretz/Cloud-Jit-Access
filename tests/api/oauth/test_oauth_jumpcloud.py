@@ -289,7 +289,7 @@ class TestPostFormRefusesNonHttps:
         error_records = [r for r in caplog.records if r.levelname == "ERROR"]
         assert error_records, "a permanent misconfiguration must log at ERROR, not WARNING"
         assert "scheme='http'" in error_records[0].getMessage()
-        assert "idp.example.com" in error_records[0].getMessage()
+        assert "endpoint_host='idp.example.com'" in error_records[0].getMessage()
         for leaked in ("QUERYSECRET", "jc-code", BROKER["client_secret"]):
             assert leaked not in caplog.text
 
@@ -320,6 +320,6 @@ class TestPostFormRefusesNonHttps:
         assert result is None
         text = " ".join(r.getMessage() for r in caplog.records if r.levelname == "ERROR")
         assert "redirect" in text
-        assert "evil.example.com" in text
+        assert "host='evil.example.com'" in text
         assert "jc-code" not in caplog.text
         assert BROKER["client_secret"] not in caplog.text

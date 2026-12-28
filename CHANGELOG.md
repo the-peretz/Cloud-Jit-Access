@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added an [offline installation preflight](docs/wiki/First-install.md), deferred console page loading, aggregate request exports and approval timing from paired audit events.
+- Added optional Terraform settings for [independent access reviews](docs/access-reviews.md), [sensitive role approvals](docs/risk-approvals.md) and [SIEM delivery](docs/siem.md).
+- Reduced sensitive operational logging, added [solo-maintainer protection](infrastructure/github/README.md) and required pilot evidence for stable publication. See the [implementation notes](docs/superpowers/specs/2026-12-28-roadmap.md) for scope and limits.
+
 - Updated the Lambda image to Python 3.15 on Amazon Linux 2023. CI retains the Python 3.11 suite for development and adds adapter checks on 3.15.
 - Updated React, React Router and the web test tools. Use Node.js 22.22+ and run `npm ci` and `npx playwright install chromium` in `web`.
 - Updated the AWS, Google, Alibaba and Random Terraform providers. Read the [upgrade notes](docs/runbooks/upgrades.md#dependency-upgrade-checks) before changing existing infrastructure.

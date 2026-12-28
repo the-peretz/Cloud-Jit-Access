@@ -18,7 +18,7 @@ resource "aws_lambda_function" "main" {
   }
 
   environment {
-    variables = {
+    variables = merge({
       # AWS sandbox lease table (src/services/sandbox_lease_store.py). Declared here
       # and in this entrypoint's MANIFEST; its IAM is a standalone policy resource
       # (see the sandbox_leases policy for this role), never a widened statement.
@@ -178,7 +178,9 @@ resource "aws_lambda_function" "main" {
       # names resolved real tables this role holds no grant on, so they
       # promised an access that would have failed with AccessDenied. Do not
       # re-add them; add the capability to the boundary instead.
-    }
+      }, var.risk_approvals == null ? {} : {
+      RISK_APPROVALS = jsonencode(var.risk_approvals)
+    })
   }
 
   publish = true

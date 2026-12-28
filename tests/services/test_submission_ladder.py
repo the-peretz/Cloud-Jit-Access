@@ -621,3 +621,13 @@ class TestAReRequestClickIsNotFlooredByItsAncestorsOrigin:
 
         assert snapshot["approval_mode"] == "manual"
         assert snapshot["message_kind"] == "approval"
+
+
+@pytest.mark.parametrize("decision", [DSPM, None])
+@pytest.mark.parametrize("config", ['{"permissions":["READ*"]}', '{"max_hours":4}', "invalid"])
+def test_guardrails_preempt_both_automatic_routes(monkeypatch, decision, config):
+    monkeypatch.setenv("RISK_APPROVALS", config)
+    snapshot = _snapshot(_request(requested=8), decision=decision, toggle=True)
+    assert snapshot["approval_mode"] == "manual"
+    assert snapshot["message_kind"] == "approval"
+    assert "approved_duration_hours" not in snapshot

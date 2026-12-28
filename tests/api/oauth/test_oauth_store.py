@@ -190,6 +190,14 @@ class TestTokens:
         kwargs.update(overrides)
         return store.issue_token(**kwargs)
 
+    def test_token_logs_do_not_identify_sessions(self, oauth_tables, caplog):
+        with caplog.at_level("INFO", logger=store.__name__):
+            record, wire = self._issue()
+            assert store.revoke_session("sess-1") == 1
+        assert "oauth session revoked" in caplog.text
+        for value in (wire, record["token_id"], "sess-1", "alice@acme.example"):
+            assert value not in caplog.text
+
     def test_issue_returns_the_wire_value_once(self, oauth_tables):
         record, wire = self._issue()
         assert wire.startswith("mat_")

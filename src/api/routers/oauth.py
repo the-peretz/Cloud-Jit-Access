@@ -15,7 +15,7 @@ exactly as it is everywhere else.
 
 **Nothing here logs a secret.** Not the client's PKCE verifier, not our
 authorization code, not the JumpCloud client secret, not an issued token.
-flow_id / client_id / token_id / domain events only.
+Log operation names and outcomes without credential identifiers.
 """
 
 from __future__ import annotations
@@ -155,8 +155,8 @@ async def register_client(request: Request):
 
     try:
         redirect_uris = validate_redirect_uris(payload.get("redirect_uris"))
-    except ValueError as error:
-        return _oauth_error("invalid_redirect_uri", str(error), 400)
+    except ValueError:
+        return _oauth_error("invalid_redirect_uri", "Invalid redirect URI list", 400)
 
     client_name = payload.get("client_name")
     if not isinstance(client_name, str) or not client_name.strip():
@@ -236,14 +236,14 @@ async def authorize(request: Request):
         return _oauth_error("invalid_client", "client_id is required", 400)
     client = get_client(client_id)
     if client is None:
-        logger.warning("oauth authorize for unknown client_id=%s", client_id)
+        logger.warning("oauth authorize for unknown client")
         return _oauth_error("invalid_client", "Unknown client_id", 400)
 
     redirect_uri = params.get("redirect_uri")
     if not redirect_uri or not any(
         redirect_uri_matches(registered, redirect_uri) for registered in client.get("redirect_uris") or []
     ):
-        logger.warning("oauth authorize redirect_uri mismatch client_id=%s", client_id)
+        logger.warning("oauth authorize redirect_uri mismatch")
         return _oauth_error("invalid_request", "redirect_uri does not match a registered value", 400)
 
     # PKCE S256, mandatory (spec section 6). `plain` and absent are both
@@ -266,7 +266,7 @@ async def authorize(request: Request):
     # a rejected request leaves no state behind.
     presented_resource = params.get("resource")
     if not resource_indicator_is_acceptable(presented_resource):
-        logger.warning("oauth authorize with a foreign resource indicator client_id=%s", client_id)
+        logger.warning("oauth authorize with a foreign resource indicator")
         return _oauth_error("invalid_target", "resource is not a resource served by this server", 400)
     accepted_resource = presented_resource or canonical_resource_uri()
 
@@ -278,7 +278,7 @@ async def authorize(request: Request):
         jumpcloud_state += "." + broker["console_revision"]
     jumpcloud_nonce = secrets.token_urlsafe(_STATE_BYTES)
 
-    flow = create_flow(
+    create_flow(
         # The flow id IS the JumpCloud-leg state, so /oauth/callback -- which
         # receives only `state` -- resolves the flow with one keyed GetItem.
         flow_id=jumpcloud_state,
@@ -305,13 +305,8 @@ async def authorize(request: Request):
     if not client.get("first_party"):
         touch_client(client_id)
 
-    # flow_id IS the JumpCloud-leg `state` (see create_flow above) -- logging it
-    # in full while the flow is still live and unconsumed would hand a reader
-    # of this log line exactly the anti-CSRF value an attacker needs to pair
-    # with their own JumpCloud `code` at /oauth/callback. Truncated to 8 chars,
-    # which is enough to correlate this line with the row in DynamoDB but not
-    # enough to reconstruct the other 32+ bytes of entropy.
-    logger.info("oauth authorize -> jumpcloud flow_id_prefix=%s client_id=%s", flow["flow_id"][:8], client_id)
+    # The flow ID is live anti-CSRF state. Keep even its prefix private.
+    logger.info("oauth authorize -> jumpcloud")
     query = urlencode(
         {
             "response_type": "code",
@@ -359,7 +354,7 @@ async def callback(request: Request):
     # to forward onward: at this point we may not even have a validated flow.
     error = params.get("error")
     if error:
-        logger.info("jumpcloud returned an error on callback (error=%s)", error)
+        logger.info("jumpcloud returned an error on callback")
         return _oauth_error(error[:64], params.get("error_description", "Login failed")[:256], 400)
 
     state = params.get("state")
@@ -380,9 +375,11 @@ async def callback(request: Request):
         except Exception:
             verified = False
         return PlainTextResponse(
-            "Sign-in verified. Return to Identity and refresh to review activation." if verified else
-            "Verification failed. Return to Identity and test again with the same administrator account.",
-            status_code=200 if verified else 400, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+            "Sign-in verified. Return to Identity and refresh to review activation."
+            if verified
+            else "Verification failed. Return to Identity and test again with the same administrator account.",
+            status_code=200 if verified else 400,
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
         )
 
     flow = get_flow(state)
@@ -393,7 +390,7 @@ async def callback(request: Request):
     # A flow that already carries a code has already completed. Re-running the
     # callback would mint a SECOND authorization code for one login.
     if flow.get("code_hash"):
-        logger.warning("oauth callback replay flow_id=%s", flow["flow_id"])
+        logger.warning("oauth callback replay")
         return _oauth_error("invalid_request", "This login has already completed", 400)
 
     broker = get_broker_config()
@@ -415,10 +412,10 @@ async def callback(request: Request):
 
     our_code = attach_identity_to_flow(flow["flow_id"], email=email)
     if not our_code:
-        logger.warning("oauth flow vanished before code issue flow_id=%s", flow["flow_id"])
+        logger.warning("oauth flow vanished before code issue")
         return _oauth_error("invalid_request", "Login expired, please retry", 400)
 
-    logger.info("oauth login verified flow_id=%s", flow["flow_id"])
+    logger.info("oauth login verified")
     query = {"code": our_code}
     # RFC 6749: echo the client's state only if it sent one.
     if flow.get("client_state"):
@@ -470,7 +467,7 @@ async def token(request: Request):
     # a client we actually issued gets a bucket touched at all.
     client = get_client(client_id)
     if client is None:
-        logger.warning("oauth token for unknown client_id=%s", client_id)
+        logger.warning("oauth token for unknown client")
         return _oauth_error("invalid_client", "Unknown client_id", 400)
 
     try:
@@ -494,7 +491,7 @@ async def token(request: Request):
     # code or rotates away their live refresh token. OPTIONAL on the wire:
     # absent passes, for clients predating the parameter.
     if not resource_indicator_is_acceptable(form.get("resource")):
-        logger.warning("oauth token with a foreign resource indicator client_id=%s", client_id)
+        logger.warning("oauth token with a foreign resource indicator")
         return _oauth_error("invalid_target", "resource is not a resource served by this server", 400)
 
     if grant_type == "authorization_code":
@@ -547,24 +544,21 @@ def _authorization_code_grant(form, client_id: str, client: dict | None):
     # A second redemption of the same code returns None here.
     flow = consume_flow_code(flow_id, code)
     if flow is None:
-        logger.warning("oauth token: code redemption failed flow_id=%s", flow_id)
+        logger.warning("oauth token: code redemption failed")
         return _oauth_error("invalid_grant", "Invalid or expired authorization code", 400)
 
-    # The flow's state is spent from here on, so the full flow_id -- a
-    # correlation id, not a secret -- is safe to log without truncation
-    # (unlike the pre-consumption logging in create_flow/attach_identity_to_flow).
-    logger.info("oauth code redeemed flow_id=%s", flow_id)
+    logger.info("oauth code redeemed")
 
     # Binding checks. The code was issued FOR this client, FOR this redirect_uri
     # -- a code stolen from one client must not be redeemable by another.
     if flow.get("client_id") != client_id:
-        logger.warning("oauth token: client mismatch flow_id=%s", flow_id)
+        logger.warning("oauth token: client mismatch")
         return _oauth_error("invalid_grant", "Invalid or expired authorization code", 400)
     if flow.get("redirect_uri") != redirect_uri:
-        logger.warning("oauth token: redirect_uri mismatch flow_id=%s", flow_id)
+        logger.warning("oauth token: redirect_uri mismatch")
         return _oauth_error("invalid_grant", "Invalid or expired authorization code", 400)
     if not verify_pkce_s256(verifier, flow.get("code_challenge")):
-        logger.warning("oauth token: pkce verification failed flow_id=%s", flow_id)
+        logger.warning("oauth token: pkce verification failed")
         return _oauth_error("invalid_grant", "Invalid or expired authorization code", 400)
 
     # The two legs of one flow must name the SAME resource. The blanket check
@@ -573,7 +567,7 @@ def _authorization_code_grant(form, client_id: str, client: dict | None):
     # a different question -- and the only reason the value is on the row.
     presented_resource = form.get("resource")
     if presented_resource and presented_resource.rstrip("/") != (flow.get("resource") or "").rstrip("/"):
-        logger.warning("oauth token: resource disagrees with the flow flow_id=%s", flow_id)
+        logger.warning("oauth token: resource disagrees with the flow")
         return _oauth_error("invalid_target", "resource does not match the authorization request", 400)
 
     email = flow.get("email")
@@ -581,7 +575,7 @@ def _authorization_code_grant(form, client_id: str, client: dict | None):
         # A code redeemed before /oauth/callback verified anyone. Should be
         # unreachable (the code only exists after verification), but a token
         # with no identity behind it is the one outcome that must never happen.
-        logger.error("oauth token: flow has no verified email flow_id=%s", flow_id)
+        logger.error("oauth token: flow has no verified email")
         return _oauth_error("invalid_grant", "Invalid or expired authorization code", 400)
 
     session_id = new_session_id()
@@ -602,7 +596,7 @@ def _authorization_code_grant(form, client_id: str, client: dict | None):
         family_expires_at=family_ceiling(),
         first_party=bool((client or {}).get("first_party")),
     )
-    logger.info("oauth tokens issued session_id=%s client_id=%s", session_id, client_id)
+    logger.info("oauth tokens issued")
     return _token_response(pair)
 
 
@@ -624,14 +618,13 @@ def _refresh_token_grant(form, client_id: str):
         if stolen_session:
             revoked = revoke_session(stolen_session)
             logger.warning(
-                "oauth refresh token reuse -- session family revoked session_id=%s count=%d",
-                stolen_session,
+                "oauth refresh token reuse -- session family revoked count=%d",
                 revoked,
             )
         return _oauth_error("invalid_grant", "Invalid or expired refresh token", 400)
 
     if record.get("client_id") != client_id:
-        logger.warning("oauth refresh: client mismatch token_id=%s", record["token_id"])
+        logger.warning("oauth refresh: client mismatch")
         return _oauth_error("invalid_grant", "Invalid or expired refresh token", 400)
 
     # Rotation: revoke BEFORE issuing, so a crash between the two leaves the
@@ -661,7 +654,7 @@ def _refresh_token_grant(form, client_id: str):
         first_party=bool(record.get("first_party")),
         agent_context=bool(record.get("agent_context")),
     )
-    logger.info("oauth tokens rotated session_id=%s", record["session_id"])
+    logger.info("oauth tokens rotated")
     return _token_response(pair)
 
 
@@ -715,7 +708,7 @@ async def revoke(request: Request):
     # upserts into the SAME table that holds real registered clients, so only
     # a client we actually issued gets a bucket touched.
     if get_client(client_id) is None:
-        logger.warning("oauth revoke for unknown client_id=%s", client_id)
+        logger.warning("oauth revoke for unknown client")
         return _oauth_error("invalid_client", "Unknown client_id", 400)
 
     try:
@@ -750,10 +743,10 @@ async def revoke(request: Request):
         # exactly the situation where we must not ALSO hand the holder a
         # session-kill primitive against a different client's session.
         if record.get("client_id") != client_id:
-            logger.warning("oauth revoke: client mismatch token_id=%s", record["token_id"])
+            logger.warning("oauth revoke: client mismatch")
             return ok
         revoked = revoke_session(record.get("session_id"))
-        logger.info("oauth revoke client_id=%s revoked=%d", client_id, revoked)
+        logger.info("oauth revoke revoked=%d", revoked)
         return ok
 
     # Not a live token. It may still be a REVOKED refresh token being replayed
@@ -769,5 +762,5 @@ async def revoke(request: Request):
     stolen = find_revoked_refresh_record(presented)
     if stolen is not None and stolen.get("client_id") == client_id:
         revoked = revoke_session(stolen.get("session_id"))
-        logger.info("oauth revoke (replayed) client_id=%s revoked=%d", client_id, revoked)
+        logger.info("oauth revoke (replayed) revoked=%d", revoked)
     return ok

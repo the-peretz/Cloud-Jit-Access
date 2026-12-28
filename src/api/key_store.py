@@ -70,7 +70,7 @@ def create_api_key(owner_email: str, scopes: list[str], created_by: str) -> tupl
     }
     _api_keys_core.create_api_key_record(item)
     # Never log or audit the secret -- key_id only.
-    logger.info("api key created key_id=%s owner=%s", generated.key_id, owner_email)
+    logger.info("api key created")
     emit(  # reconciled Task 1: was record_event
         actor=created_by,
         actor_type="user",
@@ -96,7 +96,7 @@ def revoke_api_key(key_id: str, revoked_by: str) -> bool:
     revoked = _api_keys_core.revoke_api_key_record(key_id)
     if not revoked:
         return False
-    logger.info("api key revoked key_id=%s by=%s", key_id, revoked_by)
+    logger.info("api key revoked")
     emit(  # reconciled Task 1: was record_event
         actor=revoked_by,
         actor_type="user",
@@ -132,6 +132,6 @@ def authenticate(full_key: str) -> dict | None:
     if record.get("revoked"):
         return None
     if not verify_secret(secret, record.get("salt", ""), record.get("hashed_secret", "")):
-        logger.warning("api key secret mismatch key_id=%s", key_id)
+        logger.warning("api key secret mismatch")
         return None
     return _public(record)

@@ -23,7 +23,7 @@ resource "aws_lambda_function" "api" {
   }
 
   environment {
-    variables = {
+    variables = merge({
       # AWS sandbox lease table (src/services/sandbox_lease_store.py). Declared here
       # and in this entrypoint's MANIFEST; its IAM is a standalone policy resource
       # (see the sandbox_leases policy for this role), never a widened statement.
@@ -167,7 +167,9 @@ resource "aws_lambda_function" "api" {
       SPA_ORIGIN = "https://${var.site_domain}"
 
       AGENT_OAUTH_CLIENT_IDS = var.agent_oauth_client_ids
-    }
+      }, var.risk_approvals == null ? {} : {
+      RISK_APPROVALS = jsonencode(var.risk_approvals)
+    })
   }
 
   publish = true

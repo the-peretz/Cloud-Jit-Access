@@ -12,6 +12,14 @@ tests use no GitHub credentials and all test data is mocked. To refresh the
 provider hashes after reviewing a dependency update, run
 `terraform -chdir=infrastructure/github providers lock -platform=linux_amd64 -platform=darwin_arm64`.
 
+By default a second maintainer must approve every pull request. A sole
+maintainer can explicitly set `solo_maintainer = true` to require zero branch
+approvals. This allows authors to merge their own PRs after the strict
+`verify` check passes. PRs remain mandatory even for admins. Force pushes
+and deletion remain blocked. Distribution still requires separate reviewers
+and prevents self-review. Keep publishing disabled without independent
+reviewers. Restore the default when a second maintainer joins.
+
 ## Prepare before enabling protection
 
 1. Confirm the exact owner, repository, default branch and access plan. Check
@@ -21,12 +29,12 @@ provider hashes after reviewing a dependency update, run
    with default setup. Use advanced setup for this workflow.
 2. Run Offline checks on a normal pull request and main first. Confirm GitHub
    Actions reports a unique successful job named `verify`. Check that PRs can
-   be updated from main and a second maintainer with write access can approve.
+   be updated from main and, by default, a second maintainer can approve.
    These rules apply to administrators too. Keep a second administrator able
    to restore settings and record the current rules for recovery.
 3. Pick one to six numeric GitHub user IDs with at least read access to review
    deployments. A reviewer other than the person initiating the deployment must
-   approve. Sole maintainers should defer adoption until they have independent
+   approve. Sole maintainers should defer publishing until they have independent
    review. Forks should leave publishing disabled and evaluate their own plan,
    reviewer access and workflow permissions. Never pass secrets to fork PRs.
 4. Ensure the release variable is absent or false before adoption. Inspect
@@ -70,6 +78,7 @@ before authorizing changes. Keep `distribution_enabled` false during adoption.
 After approved adoption, inspect GitHub's effective rules for main. Confirm
 force pushes and deletion are blocked and a test PR requires an up-to-date
 `verify` check plus one independent approval that expires on new commits.
+In solo mode confirm the PR is still required with zero approvals.
 Check that the distribution environment allows only the exact main branch,
 no tags, no self-review and no administrator bypass. Confirm the reviewer
 accounts and the repository variable in Settings. Review a fresh plan for

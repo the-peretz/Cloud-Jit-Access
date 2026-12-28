@@ -875,19 +875,13 @@ describe("Phase 4 writes funnel through one narrow, audited surface", () => {
         "greps a missing file reports no violations and proves nothing",
     ).toBeDefined();
 
-    // HTML COMMENTS ARE STRIPPED FIRST. This scan is a regex, not a parser, so
-    // prose that merely NAMES a script tag — including the comment in
-    // index.html explaining this very rule — otherwise reads as a real one and
-    // fails the build for a tag that does not exist. Found the hard way: the
-    // first version of this rule false-positived on its own documentation.
-    const markup = html!.text.replace(/<!--[\s\S]*?-->/g, "");
-
-    // Matches a script element whose body holds anything other than whitespace.
-    // A src-referencing tag is fine and is the whole point of the fix; both the
-    // emitted theme bootstrap and Vite's module entry are that shape.
-    const inline = /<script(?![^>]*\bsrc=)[^>]*>[\s\S]*?\S[\s\S]*?<\/script>/i;
+    // Parse inertly so comments and script-like prose never become elements.
+    const markup = new DOMParser().parseFromString(html!.text, "text/html");
+    const inline = Array.from(markup.querySelectorAll("script:not([src])")).some(
+      (script) => Boolean(script.textContent?.trim()),
+    );
     expect(
-      inline.test(markup),
+      inline,
       "index.html contains an inline <script>. The edge CSP is `script-src " +
         "'self'` with no 'unsafe-inline' and no hash, so the browser will refuse " +
         "to run it in production while every local gate stays green. Emit it as a " +

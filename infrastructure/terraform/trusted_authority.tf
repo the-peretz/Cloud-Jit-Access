@@ -537,7 +537,7 @@ resource "aws_lambda_function" "slack_boundary" {
   }
 
   environment {
-    variables = {
+    variables = merge({
       # AWS sandbox lease table (src/services/sandbox_lease_store.py). Declared here
       # and in this entrypoint's MANIFEST; its IAM is a standalone policy resource
       # (see the sandbox_leases policy for this role), never a widened statement.
@@ -729,7 +729,9 @@ resource "aws_lambda_function" "slack_boundary" {
       # runtime src/services/slack_client.py returns the gateway adapter, so
       # if this process ever reached that factory it would call itself
       # forever. Its absence makes that mistake a loud KeyError instead.
-    }
+      }, var.risk_approvals == null ? {} : {
+      RISK_APPROVALS = jsonencode(var.risk_approvals)
+    })
   }
 
   publish = true

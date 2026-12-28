@@ -225,6 +225,7 @@ describe("AuditPage", () => {
     it("refuses a non-admin with an explicit message instead of a table", async () => {
       renderApp(<AuditPage />, { route: ROUTE });
       const refusal = await screen.findByTestId("audit-not-admin");
+      expect(screen.queryByRole("region", { name: "Approval latency" })).toBeNull();
       expect(refusal).toHaveTextContent(/administrator/i);
       expect(screen.queryByRole("table", { name: /audit log/i })).not.toBeInTheDocument();
     });
@@ -1116,6 +1117,7 @@ describe("AuditPage", () => {
    * to Audit's own vocabulary — this page links only to request detail pages.
    */
   const ALLOWED_CONTROLS = [
+    /^Download aggregate CSV$/,
     /^clear filters$/i,
     /^load more$/i,
     /^loading…$/i,
@@ -1234,4 +1236,16 @@ describe("AuditPage", () => {
       expect(() => expectOnlyReadOnlyControls(container)).not.toThrow();
     });
   });
+});
+
+it("reports approval time only for the events inside the current audit filters", async () => {
+  asAdmin();
+  renderApp(<AuditPage />, { route: ROUTE });
+  const summary = await screen.findByRole("region", { name: "Approval latency" });
+  expect(summary).toHaveTextContent("Median time to approval300 s");
+  expect(summary).toHaveTextContent("Valid pairs1");
+  await userEvent.selectOptions(screen.getByLabelText("Action"), "request.approved");
+  const filtered = await screen.findByRole("region", { name: "Approval latency" });
+  expect(filtered).toHaveTextContent("Median time to approvalUnavailable");
+  expect(filtered).toHaveTextContent("Valid pairs0");
 });

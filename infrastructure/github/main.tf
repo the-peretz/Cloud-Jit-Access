@@ -42,7 +42,7 @@ resource "github_branch_protection" "main" {
 
   required_pull_request_reviews {
     dismiss_stale_reviews           = true
-    required_approving_review_count = 1
+    required_approving_review_count = var.solo_maintainer ? 0 : 1
   }
 }
 

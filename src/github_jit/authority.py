@@ -66,6 +66,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
+from src.core.risk import requires_manual_review
 from src.github_jit.authority_store import AuthorityStore
 from src.github_jit.cancellation_reasons import CANCELLATION_REASONS
 from src.github_jit.models import GrantIntent, VerifiedGitHubIdentity
@@ -286,7 +287,8 @@ def _evaluate(inputs, *, email, repository_id: str, role: str, requested_duratio
     )
 
     workflow_decision = None
-    if rule_decision.action == "allow":
+    manual_review = requires_manual_review(role, repository_id, validated)
+    if rule_decision.action == "allow" and not manual_review:
         # Only consulted for an ALLOW, matching the AWS ladder: the rule floor
         # short-circuits above the workflow rung, so evaluating a workflow for
         # a denied request would be work whose answer can never be used.
@@ -301,6 +303,7 @@ def _evaluate(inputs, *, email, repository_id: str, role: str, requested_duratio
 
     mode = resolve_approval_mode(
         rule_action=rule_decision.action,
+        manual_review=manual_review,
         workflow_decision=workflow_decision,
         auto_approve_enabled=bool(inputs.auto_approve_enabled),
     )

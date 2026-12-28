@@ -93,13 +93,68 @@ def test_change_requires_matching_confirmation(action, monkeypatch, capsys):
     assert "NOT ANNOUNCED" in output.err
 
 
-def test_terraform_backup_coverage():
+def test_terraform_backup_coverage(monkeypatch):
+    monkeypatch.setenv(
+        "TF_VAR_access_reviews", '{"reviewers":{"Reviewer":{"email":"r@example.org","slack_id":"UABC"}}}'
+    )
+    monkeypatch.delenv("ACCESS_REVIEWS_TABLE", raising=False)
     tables = set()
     for file in Path("infrastructure/terraform").glob("*.tf"):
         for name, block in re.findall(r'resource "aws_dynamodb_table" "(\w+)" \{(.*?)\n\}', file.read_text(), re.S):
             tables.add(name)
             assert re.search(r"point_in_time_recovery\s*\{\s*enabled\s*=\s*true", block), name
     assert tables == set(ops.tables())
+
+
+@pytest.mark.parametrize("setting", [None, "", " null "])
+def test_reviews_disabled_excludes_backup_and_restore(setting, monkeypatch):
+    monkeypatch.delenv("ACCESS_REVIEWS_TABLE", raising=False)
+    monkeypatch.delenv("TF_VAR_access_reviews", raising=False)
+    if setting is not None:
+        monkeypatch.setenv("TF_VAR_access_reviews", setting)
+    assert "access_reviews" not in ops.tables()
+    with pytest.raises(SystemExit) as error:
+        ops.main(
+            [
+                "restore-plan",
+                "access_reviews",
+                "recovery-test",
+                NOW.isoformat(),
+                "--account",
+                "1" * 12,
+                "--region",
+                "us-east-1",
+            ]
+        )
+    assert error.value.code == 2
+
+
+def test_review_backup_and_restore_use_terraform_name(monkeypatch, capsys):
+    monkeypatch.delenv("ACCESS_REVIEWS_TABLE", raising=False)
+    monkeypatch.setenv("TF_VAR_project_name", "fixture")
+    monkeypatch.delenv("JIT_RELEASE_PROJECT", raising=False)
+    monkeypatch.setenv(
+        "TF_VAR_access_reviews", '{"reviewers":{"Reviewer":{"email":"r@example.org","slack_id":"UABC"}}}'
+    )
+    assert ops.tables()["access_reviews"] == "fixture-access-reviews"
+    report = {"access_reviews": {"status": "ENABLED", "earliest": NOW.isoformat(), "latest": NOW.isoformat()}}
+    assert "--source-table-name fixture-access-reviews" in ops.restore_plan(
+        "access_reviews", "recovery-test", NOW, report
+    )
+    client = Mock()
+    monkeypatch.setattr(ops, "_client", lambda service: client)
+    assert ops.main(["backups"]) == 0
+    assert "access_reviews" in json.loads(capsys.readouterr().out)
+    client.describe_continuous_backups.assert_any_call(TableName="fixture-access-reviews")
+    monkeypatch.delenv("TF_VAR_access_reviews")
+    monkeypatch.setenv("ACCESS_REVIEWS_TABLE", "custom-access-reviews")
+    assert ops.tables()["access_reviews"] == "custom-access-reviews"
+    monkeypatch.setenv("ACCESS_REVIEWS_TABLE", "arn:aws:dynamodb:us-east-1:" + "1" * 12 + ":table/private")
+    client.reset_mock()
+    assert ops.main(["backups"]) == 1
+    client.describe_continuous_backups.assert_not_called()
+    with pytest.raises(ValueError):
+        ops.restore_plan("access_reviews", "recovery-test", NOW, report)
 
 
 def test_inventory_and_restore_only_to_new_isolated_table():

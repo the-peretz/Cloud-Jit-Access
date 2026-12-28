@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { Outlet, useLocation } from "react-router";
 import { Sidebar } from "./Sidebar";
 import { SkipLink } from "./SkipLink";
@@ -63,7 +63,9 @@ export function AppShell() {
           clicked a different nav item.
         */}
         <ErrorBoundary resetKey={`${pathname}${search}`}>
-          <Outlet />
+          <Suspense fallback={<p role="status" className="text-ink-muted">Loading page…</p>}>
+            <Outlet />
+          </Suspense>
         </ErrorBoundary>
       </main>
     </div>

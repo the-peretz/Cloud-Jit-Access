@@ -12,6 +12,7 @@ from src.core import audit
 from src.core import config as core_config
 from src.core.errors import PolicyViolation
 from src.core.policies import check_eligibility, evaluate_request, user_group_ids
+from src.core.risk import requires_manual_review
 from src.core.workflows import EvaluationContext, evaluate, get_workflow, list_workflows
 from src.models.request import AccessRequest
 from src.services import notifications
@@ -655,6 +656,7 @@ def _resolve_submission_snapshot(client, request: AccessRequest) -> dict:
     #   floor 1. request.source in MANUAL_APPROVAL_SOURCES ("mcp", "api")
     #                                             -> "manual"
     #   floor 2. a matched rule != "allow"       -> "manual"
+    #   floor 3. deployment risk guardrail        -> "manual"
     #   1.       a matching workflow             -> "workflow:<id>"
     #   2.       the global toggle               -> "global" / "manual"
     #   3.       nothing                         -> "manual"
@@ -689,7 +691,11 @@ def _resolve_submission_snapshot(client, request: AccessRequest) -> dict:
     # edit to the duration branch below cannot raise UnboundLocalError.
     decision = None
     rule_decision = evaluate_request(resolved_email, request.cloud_provider, request.account_id, request.permission)
-    if request.source in MANUAL_APPROVAL_SOURCES or rule_decision.action != "allow":
+    if (
+        request.source in MANUAL_APPROVAL_SOURCES
+        or rule_decision.action != "allow"
+        or requires_manual_review(request.permission, request.account_id, request.requested_duration_hours)
+    ):
         approval_mode = "manual"
     else:
         decision = _workflow_decision(request, resolved_email)

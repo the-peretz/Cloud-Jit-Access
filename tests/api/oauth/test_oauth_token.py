@@ -53,7 +53,7 @@ def allow_rate_limit():
 
 @pytest.fixture(autouse=True)
 def registered_client():
-    'Registered client.'
+    "Registered client."
     with patch("src.api.routers.oauth.get_client", return_value=dict(REGISTERED_CLIENT)) as mock:
         yield mock
 
@@ -186,8 +186,8 @@ class TestAuthorizationCodeGrant:
             client.post("/oauth/token", data=_code_form())
         assert VERIFIER not in caplog.text
         assert "our-auth-code" not in caplog.text
-        # flow_id alone is fine to log -- it is a correlation id, not a secret.
-        assert "flow-1" in caplog.text
+        assert "flow-1" not in caplog.text
+        assert "oauth code redeemed" in caplog.text
 
 
 REFRESH_RECORD = {
@@ -432,7 +432,7 @@ class TestTokenEndpointGeneral:
 
 
 class TestUnknownClientNeverConsumesTheBucket:
-    'Testunknownclientneverconsumesthebucket.'
+    "Testunknownclientneverconsumesthebucket."
 
     def test_unknown_client_is_rejected_before_the_bucket_is_touched(self, client, issued, allow_rate_limit):
         with patch("src.api.routers.oauth.get_client", return_value=None):

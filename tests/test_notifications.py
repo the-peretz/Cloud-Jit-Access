@@ -184,7 +184,7 @@ def test_build_approval_blocks_disables_automatic_parsing_in_dynamic_mrkdwn():
     assert "<@U12345678>" in text
     assert "@here" in text
     assert "#alerts" in text
-    assert "https://account.example" in text
+    assert any(word.strip("*") == "https://account.example" for word in text.split())
     assert _mrkdwn_objects(blocks)
     assert all(obj["verbatim"] is True for obj in _mrkdwn_objects(blocks))
 
@@ -437,7 +437,7 @@ def test_build_request_result_blocks_disables_automatic_parsing_in_dynamic_mrkdw
     text = _mrkdwn_text(blocks)
     assert "@here" in text
     assert "#alerts" in text
-    assert "https://account.example" in text
+    assert any(word.strip("*") == "https://account.example" for word in text.split())
     assert _mrkdwn_objects(blocks)
     assert all(obj["verbatim"] is True for obj in _mrkdwn_objects(blocks))
 

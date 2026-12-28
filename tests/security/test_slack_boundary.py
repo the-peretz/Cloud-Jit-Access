@@ -1358,7 +1358,7 @@ class TestTheSubmissionReachesTheAuthorityThroughTheBoundary:
 
 
 class TestEverySubmissionRefusalIsAValidModalResponse:
-    """    Each parametrized case drives the REAL boundary (signature verification,
+    """Each parametrized case drives the REAL boundary (signature verification,
     the intake gate, classification, routing, parse) with only the point that
     raises the refusal swapped out, so a passing test proves the real path.
     """
@@ -3562,7 +3562,7 @@ def test_resolve_approval_post_routes_to_resolve_unresolved_by_ts_and_logs_at_wa
     """Positive routing: a well-formed direct invoke reaches
     ``resolve_unresolved_by_ts`` with exactly the deps the boundary builds
     from its own cached getters, and the operator's action is logged at
-    WARNING with the intent_id -- never the ts, never any text."""
+    WARNING without the intent ID, timestamp or message text."""
     import logging
 
     import src.app_identity_boundary as boundary
@@ -3594,11 +3594,10 @@ def test_resolve_approval_post_routes_to_resolve_unresolved_by_ts_and_logs_at_wa
     assert isinstance(captured["deps"], FollowupDeps)
     assert response == {"statusCode": 200, "outcome": "resolved"}
     assert any(
-        r.levelno == logging.WARNING
-        and "github_jit.operator.github_jit_resolve_approval_post" in r.message
-        and "intent_id=intent-op-1" in r.message
+        r.levelno == logging.WARNING and "github_jit.operator.github_jit_resolve_approval_post" in r.message
         for r in caplog.records
     )
+    assert "intent-op-1" not in caplog.text
     # never the ts, never any message text, in any log record this call produced
     assert not any("1758700000.000100" in r.message for r in caplog.records)
 
@@ -3633,11 +3632,10 @@ def test_authorize_repost_routes_to_authorize_repost_and_logs_at_warning(monkeyp
         "outcome": {"intent_id": "intent-op-2", "status": "awaiting_approval", "reason": None},
     }
     assert any(
-        r.levelno == logging.WARNING
-        and "github_jit.operator.github_jit_authorize_repost" in r.message
-        and "intent_id=intent-op-2" in r.message
+        r.levelno == logging.WARNING and "github_jit.operator.github_jit_authorize_repost" in r.message
         for r in caplog.records
     )
+    assert "intent-op-2" not in caplog.text
 
 
 # ---------------------------------------------------------------------------

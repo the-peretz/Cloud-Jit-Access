@@ -94,7 +94,7 @@ def test_lane_variable_defaults():
     assert re.search(r'default\s*=\s*""', variable_block(variables, "gcp_organization_id"))
     assert re.search(r'default\s*=\s*""', variable_block(variables, "gcp_wif_audience"))
     assert re.search(r'default\s*=\s*""', variable_block(variables, "gcp_service_account_email"))
-    assert re.search(r'default\s*=\s*\[\]', variable_block(variables, "gcp_allowed_member_domains"))
+    assert re.search(r"default\s*=\s*\[\]", variable_block(variables, "gcp_allowed_member_domains"))
     assert re.search(r"default\s*=\s*24\b", variable_block(variables, "gcp_expiry_ceiling_hours"))
     assert re.search(r"default\s*=\s*false\b", variable_block(variables, "flag_provider_gcp"))
 
@@ -156,7 +156,7 @@ def test_lane_role_has_exactly_logs_and_the_kill_switch_read():
 
 def test_lane_role_is_assumed_by_lambda_only_and_has_no_attached_managed_policy():
     body = block(_clean()[FILE], "aws_iam_role", ROLE)
-    assert "lambda.amazonaws.com" in body
+    assert re.search(r'\bService\s*=\s*"lambda\.amazonaws\.com"', body)
     for text in _clean().values():
         assert not re.search(rf"aws_iam_role_policy_attachment[^}}]*aws_iam_role\.{ROLE}\b", text)
 

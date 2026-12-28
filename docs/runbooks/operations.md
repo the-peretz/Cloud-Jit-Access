@@ -65,6 +65,8 @@ For a real incident select the approved registered flag and match the confirmati
 
 ## Backup and isolated recovery
 
+For [access reviews](../access-reviews.md), set `ACCESS_REVIEWS_TABLE` to the deployed table name (`<project_name>-access-reviews`) before running backups, restore planning or upgrade restore verification. A non-null `TF_VAR_access_reviews` already selects this table using the project name above. The explicit table name takes precedence. Local tfvars files are not read. Confirm that `access_reviews` appears in the backup report whenever enabled. For disabled deployments leave both variables unset. Supply local names only. The SIEM exporter shares the audit log table and adds no separate table.
+
 Terraform enables point-in-time recovery (PITR) on all application DynamoDB tables. The additional 11 tables include requests, accounts, configuration, identity caches, deprovision markers and baselines. Review the plan for in-place changes and check regional continuous backup storage charges before applying. Stop on unexpected replacement. Protection begins after enablement. It cannot recover earlier data. Restores incur restoration and ongoing table storage costs. Check the backup inventory after apply and before recovery. Investigate disabled or unknown coverage. The bootstrap lock table is outside this inventory.
 
 Select a known good UTC time inside every required window. Set `RESTORE_AT` to an ISO timestamp with timezone and `TARGET` to a unique unused `recovery-` name with a lowercase incident suffix. Limit access to recovery operators and exclude the prefix from all application roles, automation, streams and event consumers before creation.

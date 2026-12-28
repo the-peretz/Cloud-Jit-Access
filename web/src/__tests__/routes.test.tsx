@@ -138,7 +138,7 @@ describe("composed route tree", () => {
     visit("/requests");
 
     expect(await screen.findByRole("navigation", { name: "Primary" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 1, name: "Requests" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { level: 1, name: "Requests" })).toBeInTheDocument();
     expect(screen.getByRole("main")).toHaveAttribute("id", "main-content");
     expectNoRouterComplaints();
   });

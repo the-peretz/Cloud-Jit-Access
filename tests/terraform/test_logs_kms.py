@@ -24,6 +24,8 @@ LAMBDA_WRITERS = {
     "slack_boundary": "slack_boundary_exec",
     "api": "api_role",
     "deploy_hook": "deploy_hook_exec",
+    "access_reviews": "access_reviews",
+    "siem": "siem",
     "github_authority": "github_authority_exec",
     "github_revoke_worker": "github_revoke_worker_exec",
     "github_reconcile": "github_reconciliation_exec",
@@ -129,7 +131,7 @@ def test_writer_statement_names_exactly_the_roles_that_write_encrypted_groups():
     group carry KMS permissions through kms:ViaService. Grant it to the exact
     writer roles (never "*"), through the key policy: roles do not depend on
     the key, so there is no cycle."""
-    writer = _writer_statement()
+    writer = _writer_statement().replace("values(aws_iam_role.siem)[*].arn", "aws_iam_role.siem[*].arn")
     roles = set(re.findall(r"aws_iam_role\.(\w+)(?:\[\*\])?\.arn", writer))
     assert roles == set(LAMBDA_WRITERS.values()) | {APIGW_WRITER_ROLE}
     # Every principal is a named role ARN reference: nothing else under Principal.
@@ -157,7 +159,9 @@ def test_each_lambda_writer_role_really_is_that_functions_execution_role():
             for text in clean.values()
             if re.search(rf'resource\s+"aws_lambda_function"\s+"{group}"', text)
         )
-        assert re.search(rf"\brole\s*=\s*aws_iam_role\.{role}(?:\[0\])?\.arn", function), f"{group} runs as {role}"
+        assert re.search(rf"\brole\s*=\s*aws_iam_role\.{role}(?:\[0\]|\[each\.key\])?\.arn", function), (
+            f"{group} runs as {role}"
+        )
 
 
 def test_slack_access_is_written_with_the_account_apigateway_cloudwatch_role():

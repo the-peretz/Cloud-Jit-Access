@@ -77,6 +77,10 @@ jobs:
           echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  cosign" | sha256sum -c -
           chmod +x cosign
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Validate private production evidence
+        env:
+          PRODUCTION_EVIDENCE: ${{ secrets.PRODUCTION_EVIDENCE }}
+        run: python3 -m scripts.stable_gate
       - name: Verify, sign, stage and publish
         env:
           GH_TOKEN: ${{ github.token }}

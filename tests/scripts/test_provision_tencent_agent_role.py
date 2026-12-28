@@ -60,6 +60,7 @@ def test_dry_run_is_the_default_and_makes_no_cam_call(capsys):
     fake_get_client.assert_not_called()
     out = capsys.readouterr().out
     assert "DRY RUN" in out
+    assert "100000000001" not in out
 
 
 def test_build_trust_policy_scopes_to_trusted_uin_only():

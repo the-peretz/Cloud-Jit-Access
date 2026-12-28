@@ -146,7 +146,7 @@ def test_release_functions_has_exactly_the_functions_cut_over_so_far():
         '"cloud-access-bot-revoke"',
         '"cloud-access-bot-api"',
         '"cloud-access-bot-slack-boundary"',
-        '(var.main_lambda_function_name)',
+        "(var.main_lambda_function_name)",
     ], (
         "local.release_functions must contain exactly the six functions cut "
         "over through Plan 3: cloud-access-bot-agent-vend, "
@@ -222,7 +222,7 @@ def test_every_release_function_entrys_log_group_is_terraform_managed(key):
     declared_names = set()
     for resource_key in declared_resource_keys:
         resource_body = block(all_text, "aws_cloudwatch_log_group", resource_key)
-        name_match = re.search(r'name\s*=\s*"([^"]*(?:\$\{[^}]*\}[^"]*)*)"', resource_body)
+        name_match = re.search(r'name\s*=\s*"([^"]*)"', resource_body)
         if name_match:
             # Resolve the one interpolation form this file actually uses
             # (${var.project_name}-<suffix>) so a literal log_group string
@@ -319,7 +319,7 @@ def test_hook_invoke_policy_attaches_to_the_actual_hook_role():
 
 def test_codedeploy_service_role_exists_with_the_managed_policy():
     role = block(GROUPS, "aws_iam_role", "codedeploy_service")
-    assert "codedeploy.amazonaws.com" in role
+    assert re.search(r'\bService\s*=\s*"codedeploy\.amazonaws\.com"', role)
 
     attachment = block(GROUPS, "aws_iam_role_policy_attachment", "codedeploy_service_lambda")
     assert "AWSCodeDeployRoleForLambda" in attachment

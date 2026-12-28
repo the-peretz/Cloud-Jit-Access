@@ -26,6 +26,17 @@ Use [the upgrade runbook](runbooks/upgrades.md) to prepare release notes from re
 - Enable private vulnerability reporting. Protect main and require the `verify` check before merging changes.
 - Before production use, rehearse installation, administrator recovery, provider-specific revocation, rollback and teardown in a dedicated pilot.
 
+## Stable publication pilot
+
+Stable publication remains blocked pending an authorized live pilot. Keep preview evaluation and private deployment separate from **Public distribution**. For each proposed stable version, identify the exact protected main commit and arrange an independent review. Keep the report in restricted storage outside the checkout. Record the repository, version, SHA, pilot scope, dates, operators, reviewers, observed outcomes and private references to supporting audit events.
+
+1. Confirm main protection and successful Offline checks for the exact push. Complete the security review above, including workflow permissions and findings. Stop on unresolved findings, failures or skipped pilot cases.
+2. Follow [setup](setup.md) in a fresh isolated account with dedicated test identities and a separate Slack workspace. Confirm OIDC login and rejection of unauthorized identities. Exercise SCIM provisioning and deprovisioning, then verify access disappears. Test Slack request delivery, independent approval, denial and audit history.
+3. For each of AWS, AWS GovCloud, Tencent, Alibaba Cloud, GCP, OCI and GitHub, grant minimal test access and observe natural expiry. Grant again and revoke early. Verify effective access and subsequent removal directly at each provider, including partition and account boundaries. Reconcile the audit trail and check for residual access.
+4. Rehearse administrator recovery and rollback to the retained version. Verify readiness, alarms and outstanding lease cleanup. Tear down the isolated installation and confirm grants, credentials and test resources are gone. Retain the private report and have a second operator verify it.
+
+Use the [distribution runbook](runbooks/distribution.md#private-production-evidence) to supply the reviewed attestation. Offline tests and synthetic records alone cannot establish pilot success.
+
 ## Bootstrap manual releases
 
 These workflows are opt-in and untested against a live deployment. Use an isolated pilot first.

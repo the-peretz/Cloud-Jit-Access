@@ -253,6 +253,9 @@ resource "aws_dynamodb_table" "slack_users" {
 # same millisecond, and a bare timestamp SK would silently overwrite one with the
 # other. No TTL — audit rows are compliance evidence and must not expire.
 resource "aws_dynamodb_table" "audit_log" {
+  stream_enabled   = length(var.siem_destinations) > 0
+  stream_view_type = length(var.siem_destinations) > 0 ? "NEW_IMAGE" : null
+
   name         = "CloudAccess-AuditLog"
   billing_mode = "PAY_PER_REQUEST"
   hash_key     = "date"
