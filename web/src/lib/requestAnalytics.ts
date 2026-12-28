@@ -21,8 +21,11 @@ export function requestSummary(rows: readonly RequestRecord[]) {
     const provider = /^[a-z][a-z0-9_-]{0,63}$/i.test(row.provider) ? row.provider : "unknown";
     providers.set(provider, (providers.get(provider) ?? 0) + 1);
 
-    if (!["granted", "expired", "revoked"].includes(row.status)) continue;
+    // Successful grants pass through finalizing to approved. Only include
+    // those states when the grant timestamp confirms provisioning.
+    if (!["granted", "finalizing", "approved", "expired", "revoked"].includes(row.status)) continue;
     const start = timestamp(row.granted_at);
+    if ((row.status === "finalizing" || row.status === "approved") && !Number.isFinite(start)) continue;
     const hours = row.expires_at == null
       ? row.approved_duration_hours
       : (timestamp(row.expires_at) - start) / 3_600_000;

@@ -21,6 +21,22 @@ it("counts unique filtered requests and only hours on actual grants", () => {
   expect(requestSummary([grant]).requests).toBe(1);
 });
 
+it.each(["finalizing", "approved"] as const)("counts confirmed grants in %s in the summary and CSV", (status) => {
+  const summary = requestSummary([{ ...grant, status }]);
+  expect(summary.grantedHours).toBe(2.5);
+  expect(summaryCsv(summary, false)).toContain("granted_hours,2.5\r\n");
+});
+
+it("excludes provisional timestamps and approvals without evidence of a grant", () => {
+  const summary = requestSummary([
+    { ...grant, request_id: "one", status: "processing" },
+    { ...grant, request_id: "two", status: "grant_pending" },
+    { ...grant, request_id: "three", status: "approved", granted_at: null, expires_at: null },
+    { ...grant, request_id: "four", status: "finalizing", granted_at: "invalid" },
+  ]);
+  expect(summary).toMatchObject({ grantedHours: 0, missingDuration: 0 });
+});
+
 it("reports empty results without inventing a latency or grant", () => {
   expect(requestSummary([])).toEqual({ requests: 0, providers: [], grantedHours: 0, missingDuration: 0 });
   expect(approvalSummary([])).toEqual({ medianSeconds: null, samples: 0, unmatched: 0 });
