@@ -37,3 +37,10 @@ variable "distribution_enabled" {
   default     = false
   nullable    = false
 }
+
+variable "solo_maintainer" {
+  type        = bool
+  description = "Allow merging a checked pull request without independent branch approval."
+  default     = false
+  nullable    = false
+}

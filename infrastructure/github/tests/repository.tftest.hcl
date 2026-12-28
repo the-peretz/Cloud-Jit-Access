@@ -90,3 +90,48 @@ run "reject_transferred_repository" {
   }
   expect_failures = [data.github_repository.target]
 }
+
+run "solo_preserves_other_controls" {
+  command = plan
+  variables {
+    solo_maintainer = true
+  }
+
+  assert {
+    condition = (
+      github_branch_protection.main.repository_id == "example" &&
+      github_branch_protection.main.pattern == "main" &&
+      github_branch_protection.main.enforce_admins &&
+      !github_branch_protection.main.allows_deletions &&
+      !github_branch_protection.main.allows_force_pushes &&
+      one(github_branch_protection.main.required_status_checks).strict &&
+      one(one(github_branch_protection.main.required_status_checks).contexts) == "verify" &&
+      one(github_branch_protection.main.required_pull_request_reviews).required_approving_review_count == 0 &&
+      one(github_branch_protection.main.required_pull_request_reviews).dismiss_stale_reviews
+    )
+    error_message = "Main must require current offline checks and a PR, including for admins."
+  }
+
+  assert {
+    condition = (
+      github_repository_environment.distribution.repository == "sample" &&
+      github_repository_environment.distribution.environment == "distribution" &&
+      github_repository_environment.distribution.prevent_self_review &&
+      !github_repository_environment.distribution.can_admins_bypass &&
+      tonumber(one(one(github_repository_environment.distribution.reviewers).users)) == 123 &&
+      one(github_repository_environment.distribution.deployment_branch_policy).custom_branch_policies &&
+      !one(github_repository_environment.distribution.deployment_branch_policy).protected_branches &&
+      github_repository_environment_deployment_policy.main.branch_pattern == "main" &&
+      github_repository_environment_deployment_policy.main.environment == "distribution"
+    )
+    error_message = "Only main and independent reviewers may authorize distribution."
+  }
+
+  assert {
+    condition = (
+      github_actions_variable.distribution.variable_name == "DISTRIBUTION_ENABLED" &&
+      github_actions_variable.distribution.value == "false"
+    )
+    error_message = "Publication must be opt-in."
+  }
+}
