@@ -139,34 +139,41 @@ test("sensitive grant requires a human and an independent review preserves durat
   await expect(dialog.getByText("Certify")).toHaveCount(0);
 });
 
-test("mobile flag needs manual revocation and audit previews only SIEM fields", async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 360, height: 780 });
-  await page.getByText(/Request access/).click();
-  await page.getByText(/Submit request/).click();
-  const dialog = page.getByRole("dialog");
-  await dialog.getByText("Approve", { exact: true }).click();
-  await expect(dialog.getByText("Flag for revocation")).toBeVisible();
-  await dialog.getByText("Flag for revocation").click();
-  await expect(dialog).toContainText("Active grant");
-  await expect(dialog).toContainText("Administrator follow-up required");
-  await dialog.getByText("Revoke", { exact: true }).click();
-  await expect(dialog).not.toContainText("Administrator follow-up required");
-  await dialog.getByText(/View audit log/).click();
-  await page.locator("button.row").first().click();
-  await dialog.getByText("SIEM preview").click();
-  const payload = JSON.parse(await dialog.locator("pre").innerText());
-  expect(payload).toEqual({
-    event_id: expect.stringMatching(/^[\da-f-]{36}$/),
-    event_time: expect.stringMatching(/Z$/),
-    action: "grant.revoked",
-    provider: "aws",
+for (const [millis, fraction] of [
+  ["000", ""],
+  ["012", ".012000"],
+]) {
+  test(`mobile flag needs manual revocation and audit previews only SIEM fields (${millis} ms)`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 360, height: 780 });
+    await page.clock.setFixedTime(new Date(`2026-01-01T12:00:00.${millis}Z`));
+    await page.reload();
+    await page.getByText(/Request access/).click();
+    await page.getByText(/Submit request/).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByText("Approve", { exact: true }).click();
+    await expect(dialog.getByText("Flag for revocation")).toBeVisible();
+    await dialog.getByText("Flag for revocation").click();
+    await expect(dialog).toContainText("Active grant");
+    await expect(dialog).toContainText("Administrator follow-up required");
+    await dialog.getByText("Revoke", { exact: true }).click();
+    await expect(dialog).not.toContainText("Administrator follow-up required");
+    await dialog.getByText(/View audit log/).click();
+    await page.locator("button.row").first().click();
+    await dialog.getByText("SIEM preview").click();
+    const payload = JSON.parse(await dialog.locator("pre").innerText());
+    expect(payload).toEqual({
+      event_id: expect.stringMatching(/^[\da-f-]{36}$/),
+      event_time: `2026-01-01T12:03:00${fraction}+00:00`,
+      action: "grant.revoked",
+      provider: "aws",
+    });
+    expect(
+      await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
   });
-  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
-    true,
-  );
-});
+}
 
 test("mobile install guide keeps stable publication blocked after rehearsal", async ({
   page,

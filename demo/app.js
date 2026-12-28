@@ -481,6 +481,13 @@ function review(r, tour) {
   box.className = "notice";
   return box;
 }
+function siemTime(time) {
+  // Match Python datetime.isoformat() for UTC, including optional microseconds.
+  const iso = new Date(time).toISOString();
+  return iso.endsWith(".000Z")
+    ? iso.slice(0, -5) + "+00:00"
+    : iso.slice(0, -1) + "000+00:00";
+}
 function preview(r, event) {
   const actions = {
     Pending: "request.created",
@@ -491,7 +498,7 @@ function preview(r, event) {
   };
   const payload = {
     event_id: event.id,
-    event_time: new Date(event.time).toISOString(),
+    event_time: siemTime(event.time),
     action: actions[event.status],
     provider: ["aws", "gcp", "aws-gov", "oci", "tencent", "alicloud", "github"][
       r.cloud
