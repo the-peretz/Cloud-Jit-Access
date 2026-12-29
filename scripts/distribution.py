@@ -91,6 +91,7 @@ def build(path, sha, *, export_only=False):
         ".",
     )
     if not export_only:
+        run(sys.executable, "-m", "scripts.image_smoke", "run", tag, stream=True)
         run("docker", "save", "-o", path / "image.tar", tag)
     (path / "config").write_text(image_config(path / "image.tar", sha))
     scan = (

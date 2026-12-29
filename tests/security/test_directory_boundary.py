@@ -555,7 +555,7 @@ def test_scim_gateway_hides_mangum_access_and_exception_logs(directory, status, 
     token = directory["token"] if status != 401 else ""
     event = _scim_event("GET", f"/scim/v2/Users/{identifier}", token=token)
     caplog.clear()
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.INFO), caplog.at_level(logging.INFO, logger="mangum.http"):
         response = boundary.lambda_handler(event, None)
         logging.getLogger("mangum.http").info("unrelated request")
 

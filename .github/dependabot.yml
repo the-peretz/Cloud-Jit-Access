@@ -42,6 +42,7 @@ updates:
       - /infrastructure/github
       - /infrastructure/terraform
       - /infrastructure/vendors/alicloud
+      - /infrastructure/vendors/azure
       - /infrastructure/vendors/gcp
       - /infrastructure/vendors/oci
       - /infrastructure/vendors/tencent

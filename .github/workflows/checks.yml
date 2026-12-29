@@ -3,7 +3,69 @@ on: [pull_request, push]
 permissions:
   contents: read
 jobs:
-  verify:
+  pytest:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      AWS_EC2_METADATA_DISABLED: "true"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m pip check
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+      - run: python -m pytest -q -p scripts.ci_shards --shard="$SHARD"
+        env:
+          SHARD: ${{ matrix.shard }}
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - run: npm audit --package-lock-only --ignore-scripts --audit-level=high
+        working-directory: web
+      - run: npm ci --strict-peer-deps
+        working-directory: web
+      - run: npm run lint
+        working-directory: web
+      - run: npm run test:run -- --maxWorkers=1
+        working-directory: web
+      - run: npm run build
+        working-directory: web
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+      - name: Test the platform against the compiled console
+        env:
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+          terraform test
+        working-directory: infrastructure/terraform
+      - run: npx playwright install --with-deps chromium
+        working-directory: web
+      - run: npx playwright test --workers=1
+        working-directory: web
+  infrastructure:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -18,44 +80,15 @@ jobs:
           docker run --rm --network=none -v "$PWD:/repo:ro" -w /repo \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
             zricethezav/gitleaks:v8.30.1 git /repo --log-opts="--all --full-history" --ignore-gitleaks-allow --max-decode-depth 3 --redact
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.11"
-      - run: python -m pip install -r requirements.txt -r requirements-dev.txt
-      - run: python -m pip check
       - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: "1.9.8"
           terraform_wrapper: false
-      - run: python -m pytest -q
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-      - run: npm audit --package-lock-only --ignore-scripts --audit-level=high
-        working-directory: web
-      - run: npm ci --strict-peer-deps
-        working-directory: web
-      - run: npm run lint
-        working-directory: web
-      - run: npm run test:run -- --maxWorkers=1
-        working-directory: web
-      - run: npm run build
-        working-directory: web
-      - run: npx playwright install --with-deps chromium
-        working-directory: web
-      - run: npx playwright test --workers=1
-        working-directory: web
       - run: |
           terraform fmt -check -recursive
           terraform init -backend=false -input=false
           terraform validate
         working-directory: infrastructure/bootstrap
-      - run: |
-          terraform fmt -check -recursive
-          terraform init -backend=false -input=false
-          terraform validate
-          terraform test
-        working-directory: infrastructure/terraform
       - name: Validate GitHub controls with a mock provider
         run: make github-check
       - name: Validate optional vendor roots
@@ -65,6 +98,7 @@ jobs:
             terraform -chdir="$root" init -backend=false -input=false -lockfile=readonly
             terraform -chdir="$root" validate
           done
+          terraform -chdir=infrastructure/vendors/azure test
   lambda-python:
     name: Lambda Python 3.15 compatibility
     runs-on: ubuntu-latest
@@ -85,3 +119,13 @@ jobs:
           python -m pytest -q tests/terraform/test_toolchain_pinned.py tests/test_app.py tests/test_alicloud.py tests/test_tencent.py \
             tests/security/test_slack_boundary.py tests/security/test_directory_boundary.py \
             tests/services/providers/test_{alicloud,tencent}*.py tests/support/test_fake_signatures.py
+  verify:
+    needs: [pytest, web, infrastructure, lambda-python]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every check to succeed
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'length == 4 and all(. == "success")' <<< "$RESULTS"

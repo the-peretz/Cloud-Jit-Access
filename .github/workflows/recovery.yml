@@ -8,7 +8,7 @@ on:
         required: true
       function:
         type: choice
-        options: [main, api, slack-boundary, grant-worker, agent-vend, revoke, gcp-lane, oci-lane]
+        options: [main, api, slack-boundary, grant-worker, agent-vend, revoke, gcp-lane, oci-lane, azure-lane]
         required: true
       version:
         description: Published version (break-glass must match the Terraform output)
@@ -51,7 +51,7 @@ jobs:
           [[ "$REASON" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,100}$ ]]
           case "$FUNCTION" in
             main) target="${JIT_RELEASE_MAIN:?}" ;;
-            api|slack-boundary|grant-worker|agent-vend|revoke|gcp-lane|oci-lane) target="${JIT_RELEASE_PROJECT:?}-$FUNCTION" ;;
+            api|slack-boundary|grant-worker|agent-vend|revoke|gcp-lane|oci-lane|azure-lane) target="${JIT_RELEASE_PROJECT:?}-$FUNCTION" ;;
             *) exit 1 ;;
           esac
           [[ "$target" =~ ^[a-zA-Z0-9_-]{1,64}$ && -n "$JIT_RELEASE_PROJECT" ]]
