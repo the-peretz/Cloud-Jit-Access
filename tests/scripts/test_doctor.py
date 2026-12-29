@@ -38,7 +38,7 @@ def report(config, tmp_path, capsys, code=1):
 
 def test_all_providers_offline(config, tmp_path, capsys):
     checks = report(config, tmp_path, capsys, 0)
-    for provider in ("aws", "aws-gov", "tencent", "alicloud", "gcp", "oci", "github", "sandbox"):
+    for provider in ("aws", "aws-gov", "tencent", "alicloud", "gcp", "oci", "github", "sandbox", "azure-primary"):
         assert checks[provider]["state"] == "pass"
         assert checks[provider + ".live"]["state"] == "skipped"
     assert checks["scim"]["state"] == "skipped"
@@ -64,7 +64,15 @@ def test_all_providers_offline(config, tmp_path, capsys):
         ("provider_settings.gcp_role_limits", '{"Viewer":{"max_hours":false}}', "gcp"),
         ("provider_settings.oci_group_ids", '{"ReadOnly":{"DEFAULT":[]}}', "oci"),
         ("flag_github_jit_workers_enabled", False, "github"),
-        ("github_app_private_key_secret_arn", SECRET, "github"),
+        ("github_organizations", [SECRET], "github"),
+        ("github_team_organization_id", "100001", "github"),
+        ("github_blocked_team_ids", ["0"], "github"),
+        ("github_blocked_team_names", {"42": SECRET}, "github"),
+        ("azure_tenants", {}, "azure-primary"),
+        ("azure_source_domains", ["bad"], "azure-primary"),
+        ("provision_azure_lane", False, "azure-primary"),
+        ("provider_settings.azure_primary_role_ids", '{"Reader":"wrong"}', "azure-primary"),
+        ("provider_settings.azure_primary_role_limits", '{"Reader":{"max_hours":true}}', "azure-primary"),
         ("jit_providers", [], "sandbox"),
         ("provider_settings.isb_api_url", '"http://example.com"', "sandbox"),
     ],
@@ -129,3 +137,64 @@ def test_bad_arguments_do_not_print_values(capsys):
 def test_sync_with_malformed_settings(config, tmp_path, capsys):
     config.update(provider_settings=None, flag_sync_provider_role_catalogs=True)
     assert report(config, tmp_path, capsys)["settings"]["state"] == "fail"
+
+
+def test_team_requests_require_blocklist(config, tmp_path, capsys):
+    config.update(flag_github_jit_team_requests=True, github_blocked_team_ids=[], github_blocked_team_names={})
+    assert report(config, tmp_path, capsys)["github"]["state"] == "fail"
+
+
+def test_multiple_organizations(config, tmp_path, capsys):
+    first = config["github_organizations"][0]
+    other = dict(first, login="other", organization_id="123", installation_id="124")
+    config["github_organizations"].append(other)
+    assert report(config, tmp_path, capsys, 0)["github"]["state"] == "pass"
+    other["login"] = first["login"].upper()
+    assert report(config, tmp_path, capsys)["github"]["state"] == "fail"
+
+
+@pytest.mark.parametrize("lane", ["dev", "research"])
+def test_azure_scoped_bindings(config, tmp_path, capsys, lane):
+    config[f"flag_provider_azure_{lane}"] = True
+    tenant = dict(config["azure_tenants"]["azure-primary"])
+    config["azure_tenants"][f"azure-{lane}"] = tenant
+    for setting in ("role_ids", "role_limits"):
+        config["provider_settings"][f"azure_{lane}_{setting}"] = config["provider_settings"][f"azure_primary_{setting}"]
+    assert report(config, tmp_path, capsys)[f"azure-{lane}"]["state"] == "fail"
+    tenant["tenant_id"] = "33333333-3333-3333-3333-333333333333"
+    assert report(config, tmp_path, capsys, 0)[f"azure-{lane}"]["state"] == "pass"
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("app_id", "1" * 20),
+        ("organization_id", "0"),
+        ("login", "bad--name"),
+        ("installation_id", 42),
+        ("private_key_secret_arn", SECRET),
+        ("private_key", SECRET),
+    ],
+)
+def test_invalid_organization_binding(config, tmp_path, capsys, key, value):
+    config["github_organizations"][0][key] = value
+    assert report(config, tmp_path, capsys)["github"]["state"] == "fail"
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("tenant_id", "00000000-0000-0000-0000-000000000000"),
+        ("client_id", "ABCDEF01-2222-2222-2222-222222222222"),
+        ("user_domain", "tenant..example.com"),
+        ("client_secret", SECRET),
+    ],
+)
+def test_invalid_tenant_binding(config, tmp_path, capsys, key, value):
+    config["azure_tenants"]["azure-primary"][key] = value
+    assert report(config, tmp_path, capsys)["azure-primary"]["state"] == "fail"
+
+
+def test_azure_before_intake(config, tmp_path, capsys):
+    config["flag_provider_azure_primary"] = False
+    assert report(config, tmp_path, capsys, 0)["azure-primary"]["state"] == "pass"

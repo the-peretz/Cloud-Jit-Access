@@ -43,6 +43,20 @@ const ME = {
 /** Same identity, admin — the ONLY difference. See `signedInAdmin` below. */
 const ME_ADMIN = { ...ME, is_admin: true };
 
+/** Not an admin: a console role granting Edit on Workflows and on Requests and grants. */
+const ME_EDITOR = {
+  ...ME,
+  sandbox: { visible: false, accepting: false },
+  permissions: { workflows: "edit", requests: "edit" },
+};
+
+/** Not an admin: a console role granting Audit log and Workflows at Read. */
+const ME_VIEWER = {
+  ...ME,
+  sandbox: { visible: false, accepting: false },
+  permissions: { audit: "read", workflows: "read" },
+};
+
 /**
  * RequestRecord[] — `schemas.py RequestSummary`.
  *
@@ -687,6 +701,10 @@ async function installApiMocks(page: Page, me: typeof ME, state: WriteState): Pr
     if (pathname === "/v1/workflows") {
       return json(route, { items: state.workflows, next_token: null });
     }
+    // The rule editor's team list. Empty: no spec writes a team rule.
+    if (pathname === "/v1/github/team-catalog") {
+      return json(route, { teams: [], published_at: "2026-08-20T00:00:00+00:00" });
+    }
 
     // Anything else is a call this harness did not anticipate. Failing loudly
     // beats fulfilling a guess the assertions would then be written around.
@@ -722,7 +740,8 @@ async function installMocks(page: Page, me: typeof ME, state: WriteState): Promi
 }
 
 /**
- * Two signed-in fixtures, differing ONLY in `is_admin`.
+ * Signed-in fixtures. `signedInViewer` and `signedInEditor` are console role
+ * holders at Read and Edit; the first two differ ONLY in `is_admin`.
  *
  * `signedInAdmin` exists because `/v1/audit` is admin-only and the Sidebar
  * filters its "Audit log" item on `me.data?.is_admin === true` — a non-admin
@@ -741,6 +760,8 @@ async function installMocks(page: Page, me: typeof ME, state: WriteState): Promi
 export const test = base.extend<{
   signedIn: Page;
   signedInAdmin: Page;
+  signedInViewer: Page;
+  signedInEditor: Page;
   writeState: WriteState;
   adminWriteState: WriteState;
 }>({
@@ -764,6 +785,14 @@ export const test = base.extend<{
   },
   signedInAdmin: async ({ page, adminWriteState }, provide) => {
     await installMocks(page, ME_ADMIN, adminWriteState);
+    await provide(page);
+  },
+  signedInViewer: async ({ page, writeState }, provide) => {
+    await installMocks(page, ME_VIEWER, writeState);
+    await provide(page);
+  },
+  signedInEditor: async ({ page, writeState }, provide) => {
+    await installMocks(page, ME_EDITOR, writeState);
     await provide(page);
   },
 });

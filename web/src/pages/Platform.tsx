@@ -58,7 +58,7 @@ function PlatformEditor({ accepting }: { accepting?: boolean }) {
   const [sync, setSync] = useState(false);
   const [selected, setSelected] = useState<Vendor[]>([]);
   const [inputs, setInputs] = useState<Record<string, string>>({});
-  const { values, errors } = buildDraft(profile, selected, inputs, sync, overrides);
+  const { values, errors, azureTargets } = buildDraft(profile, selected, inputs, sync, overrides);
   const json = JSON.stringify(values, null, 2);
 
   return <>
@@ -98,7 +98,7 @@ function PlatformEditor({ accepting }: { accepting?: boolean }) {
       </section>
       <section id="draft-providers" className={panel}>
         <h2 className="font-bold">2 · Draft providers</h2>
-        <p className="text-ink-muted">Select providers to enable. Test live reads separately from a configured operator shell.</p>
+        <p className="text-ink-muted">Select providers to configure. Test live reads separately from a configured operator shell.</p>
         <div className="grid gap-3 lg:grid-cols-2">
           {vendors.map(id => {
             const provider = providers[id];
@@ -111,13 +111,19 @@ function PlatformEditor({ accepting }: { accepting?: boolean }) {
                 <p className="text-ink-muted">{provider.guide}</p>
                 {provider.fields.map(([key, label, , destination]) =>
                   <label key={key} className="block">{label}
+                    {key === "github_organizations" || key === "azure_tenants" ?
+                      <textarea rows={6} autoComplete="off" spellCheck={false}
+                        className="mt-1 block w-full rounded border border-border-subtle bg-surface-raised p-2 font-mono text-xs"
+                        value={inputs[key] ?? ""} aria-invalid={errors.includes(label)}
+                        onChange={e => setInputs({ ...inputs, [key]: e.target.value })} /> :
                     <input disabled={sync && destination === "mapping"} autoComplete="off" className="mt-1 block w-full rounded border border-border-subtle bg-surface-raised p-2"
                       value={inputs[key] ?? ""} aria-invalid={errors.includes(label)}
-                      onChange={e => setInputs({ ...inputs, [key]: e.target.value })} />
+                      onChange={e => setInputs({ ...inputs, [key]: e.target.value })} />}
                   </label>)}
-                {id !== "sandbox" && <code className="block break-all text-xs">
-                  python -m scripts.platform_admin check --target {id === "github" ? "github:ORG_ID" : id + ":DEPLOYMENT_ACCOUNT"}
-                </code>}
+                {id !== "sandbox" && (id === "azure" ? azureTargets : [id]).map(target =>
+                  <code className="block break-all text-xs" key={target}>
+                    python -m scripts.platform_admin check --target {target === "github" ? "github:ORG_ID" : target + ":DEPLOYMENT_ACCOUNT"}
+                  </code>)}
               </>}
             </div>;
           })}

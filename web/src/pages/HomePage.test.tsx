@@ -11,7 +11,15 @@ import { HomePage } from "./HomePage";
 // MSW is not started globally (src/test/setup.ts is jest-dom + cleanup only),
 // so every page test stands up its own server — see task-6-report concern 1.
 beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
+beforeEach(() => {
+  // Home asks for the last 45 UTC days, and the mock honours from_date/to_date
+  // against fixtures created in Aug 2026, so pin "now" inside that window.
+  // Only Date is faked: timers must stay real for MSW and react-query.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-08-20T10:00:00Z"));
+});
 afterEach(() => {
+  vi.useRealTimers();
   server.resetHandlers();
   // `identity` in handlers.ts is module-level mutable state. A test that
   // switches to an admin and does not reset would silently change what
@@ -353,7 +361,36 @@ describe("HomePage", () => {
     renderApp(<HomePage />);
     expect(await screen.findByTestId("ended-empty-terminal")).toBeInTheDocument();
     expect(screen.queryByTestId("ended-empty-more-pages")).not.toBeInTheDocument();
-    expect(screen.getByText(/nothing has ended recently/i)).toBeInTheDocument();
+    expect(screen.getByText("Nothing has ended in the last 45 days")).toBeInTheDocument();
+  });
+
+  it("renders the 45-day empty copy when nothing has ended in the window", async () => {
+    serveRequests([]);
+    renderApp(<HomePage />);
+    await screen.findByTestId("ended-empty-terminal");
+    expect(screen.getByText("Nothing has ended in the last 45 days")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Requests from the last 45 days that expired, were revoked, failed or were denied appear here.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("asks for ended requests from the last 45 UTC days", async () => {
+    vi.setSystemTime(new Date("2026-12-08T10:00:00Z"));
+    const seen: URLSearchParams[] = [];
+    server.use(
+      http.get(`${API_BASE}/v1/requests`, ({ request }) => {
+        seen.push(new URL(request.url).searchParams);
+        return HttpResponse.json({ items: [], next_token: null });
+      }),
+    );
+    renderApp(<HomePage />);
+    await screen.findByTestId("ended-empty-terminal");
+    expect(seen).toHaveLength(1);
+    expect(seen[0].get("from_date")).toBe("2026-10-25");
+    expect(seen[0].get("to_date")).toBe("2026-12-08");
+    expect(seen[0].get("limit")).toBe("100");
   });
 
   /**
@@ -759,8 +796,8 @@ describe("HomePage", () => {
   });
 
   /**
-   * `requester` is honored for ADMINS ONLY and silently discarded for everyone
-   * else (client.ts) — sending it would look like scoping while doing nothing,
+   * `requester` is honored for admins and `requests` viewers and silently
+   * discarded for everyone else (client.ts) — sending it would look like scoping while doing nothing,
    * and would change the query key and the token binding. The scoping is
    * deliberately client-side.
    */

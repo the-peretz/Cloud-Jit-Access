@@ -5,13 +5,14 @@ import { renderApp } from "../test/render";
 import { CONTROL_SELECTOR, controlName, expectOnlyReadOnlyControls } from "../test/readOnly";
 import { server } from "../mocks/server";
 import { API_BASE, setMockIdentity } from "../mocks/handlers";
-import { ME_ADMIN, ME_USER, REQUESTS } from "../mocks/data";
+import { ME_ADMIN, ME_USER, REQUESTS, meWithPermissions } from "../mocks/data";
 import { RequestsPage } from "./RequestsPage";
 
 // MSW is not started globally (src/test/setup.ts is jest-dom + cleanup only),
 // so every page test stands up its own server — see task-6-report concern 1.
 beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
+  server.events.removeAllListeners();
   server.resetHandlers();
   // `identity` is MODULE state in handlers.ts, not a handler override, so
   // resetHandlers() does NOT restore it. Leaving it admin would silently give
@@ -47,6 +48,31 @@ function captureUrls(
 }
 
 describe("RequestsPage", () => {
+  it("mounts the My GitHub requests list when the web lane is on", async () => {
+    server.use(
+      http.get(`${API_BASE}/v1/github/identity`, () =>
+        HttpResponse.json({ web_requests_enabled: true, organizations: [] }),
+      ),
+      http.get(`${API_BASE}/v1/github/requests`, () =>
+        HttpResponse.json({
+          requests: [
+            {
+              request_id: "req-1", organization_id: "o1", organization_login: "example-org",
+              repository_id: "r1", repository_name: "repo-a", role: "write", status: "granted",
+              status_reason: null, source: "web", requested_at: "2026-12-20T10:00:00Z",
+              requested_duration_hours: 4, approved_duration_hours: 4, expires_at: null,
+            },
+          ],
+          count: 1,
+          truncated: false,
+        }),
+      ),
+    );
+    renderApp(<RequestsPage />, { route: "/requests" });
+    expect(await screen.findByRole("heading", { name: "My GitHub requests" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "example-org/repo-a" })).toBeInTheDocument();
+  });
+
   it("keeps the legacy provider filter order before and after the enabled catalog resolves", async () => {
     let release!: () => void;
     const delayed = new Promise<void>((resolve) => { release = resolve; });
@@ -218,9 +244,9 @@ describe("RequestsPage", () => {
   });
 
   it("debounces the free-text requester filter into a single request", async () => {
-    // The Requester/User filter is ADMIN-ONLY: `requester=` is honored by the
-    // API for admins and discarded for everyone else, so the field is not
-    // rendered for a non-admin (pages/__tests__/requesterFilter.test.tsx).
+    // The Requester/User filter is for admins and `requests` viewers:
+    // `requester=` is discarded for everyone else, so the field is not
+    // rendered for them (pages/__tests__/requesterFilter.test.tsx).
     // This test is about the filter's BEHAVIOUR, so it runs as an admin.
     setMockIdentity(ME_ADMIN);
     const urls = captureUrls();
@@ -274,6 +300,20 @@ describe("RequestsPage", () => {
     await screen.findByRole("link", { name: /r-1005/ });
     await userEvent.click(screen.getAllByRole("button", { name: /show details/i })[0]);
     expect(screen.queryByText(/Principal/i)).not.toBeInTheDocument();
+  });
+
+  it("labels a failed request’s reason 'Why it failed'", async () => {
+    const record = {
+      ...REQUESTS[0],
+      status: "failed",
+      denial_reason: "You have no account in Dev.",
+    };
+    captureUrls({ items: [record], next_token: null });
+    renderApp(<RequestsPage />, { route: "/requests" });
+    await userEvent.click(await screen.findByRole("button", { name: /show details/i }));
+    expect(await screen.findByText(record.denial_reason)).toBeInTheDocument();
+    expect(screen.getByText("Why it failed")).toBeInTheDocument();
+    expect(screen.queryByText("Denial reason")).not.toBeInTheDocument();
   });
 
   it("shows a denial reason only on a row that has one", async () => {
@@ -734,4 +774,35 @@ it("updates the access summary as pages load and filters change", async () => {
   const filtered = await screen.findByRole("region", { name: "Access summary" });
   expect(filtered).toHaveTextContent("All pages loaded");
   expect(filtered).toHaveTextContent("Unique requests1");
+});
+
+describe("RequestsPage as a view-only role holder", () => {
+  it("offers and applies the Requester filter, with no action buttons", async () => {
+    setMockIdentity(meWithPermissions({ requests: "read" }));
+    const queries: string[] = [];
+    server.events.on("request:start", ({ request }) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/requests") queries.push(url.searchParams.get("requester") ?? "");
+    });
+    renderApp(<RequestsPage />, { route: "/?requester=alex" });
+
+    expect(await screen.findByLabelText("Requester")).toHaveValue("alex");
+    await screen.findByRole("table");
+    expect(queries).toContain("alex");
+    expect(screen.queryByRole("button", { name: /approve|deny|revoke/i })).not.toBeInTheDocument();
+  });
+
+  it("drops the Requester filter for a viewer of some other area", async () => {
+    setMockIdentity(meWithPermissions({ audit: "read" }));
+    const queries: string[] = [];
+    server.events.on("request:start", ({ request }) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/requests") queries.push(url.searchParams.get("requester") ?? "");
+    });
+    renderApp(<RequestsPage />, { route: "/?requester=alex" });
+
+    await screen.findByRole("table");
+    expect(screen.queryByLabelText("Requester")).not.toBeInTheDocument();
+    expect(queries.every((q) => q === "")).toBe(true);
+  });
 });

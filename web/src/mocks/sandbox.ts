@@ -312,7 +312,8 @@ export function makeSandboxHandlers({
     }),
 
     http.get(`${apiBase}/v1/admin/sandbox/leases`, ({ request }) => {
-      if (!getIdentity().is_admin) {
+      const me = getIdentity();
+      if (!me.is_admin && (me.permissions?.sandboxes ?? "none") === "none") {
         return errorBody("not_authorized", "Administrator privileges are required", 403);
       }
       const start = Number(new URL(request.url).searchParams.get("next_token") ?? "0");

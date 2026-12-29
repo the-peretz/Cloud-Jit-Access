@@ -17,11 +17,14 @@
 //   - 503 transient: retryable. Say so; invalidate NOTHING, because nothing
 //     about server state is known to have changed, and the control must stay
 //     enabled so the user can just click again.
-//   - 403 not_authorized: a non-admin should never see these controls at all
-//     (UI-side gating), so a 403 arriving anyway means a stale `is_admin` on
-//     THIS client. Surface it honestly and invalidate `["me"]` so the next
-//     render re-derives the real admin flag, rather than silently swallowing
-//     the failure and leaving a control the server just refused to honor.
+//   - 403 not_authorized: the controls render only for admins and `requests`
+//     editors, so a 403 arriving anyway means THIS client's `/v1/me` is stale.
+//     Surface it honestly and invalidate `["me"]` so the next render re-derives
+//     the real rights, rather than silently swallowing the failure and leaving
+//     a control the server just refused to honor.
+//   - 403 self_approval: a role holder tried to approve their own request. The
+//     identity and the row are both current, so show the server's message as it
+//     is: no hint, nothing invalidated.
 //
 // Deliberately NOT a client-side status allowlist for what actions are
 // "valid" to attempt — that would be a second source of truth for the
@@ -77,6 +80,10 @@ export function isUncertainOutcome(code: string | undefined, status: number | un
   return code === REQUEST_TIMEOUT_CODE || code === "gateway_timeout" || status === 504;
 }
 
+export function isSelfApproval(code: string | undefined): boolean {
+  return code === "self_approval";
+}
+
 function isNotAuthorized(code: string | undefined, status: number | undefined): boolean {
   return code === "not_authorized" || status === 403;
 }
@@ -111,6 +118,8 @@ export function reconcileOnActionError(queryClient: QueryClient, error: unknown)
     return;
   }
 
+  if (isSelfApproval(code)) return;
+
   if (isNotAuthorized(code, status)) {
     queryClient.invalidateQueries({ queryKey: ["me"] });
     return;
@@ -132,8 +141,9 @@ export function actionErrorHint(error: unknown): string | null {
   if (meansStateChanged(code, status)) {
     return "Someone else already changed this. The list has been refreshed.";
   }
+  if (isSelfApproval(code)) return null;
   if (isNotAuthorized(code, status)) {
-    return "You are no longer recognized as an administrator.";
+    return "You no longer have permission to do this.";
   }
   if (isTransient(code, status)) {
     return "Temporarily unavailable — you can retry.";

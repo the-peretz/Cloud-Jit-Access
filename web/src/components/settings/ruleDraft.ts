@@ -6,7 +6,7 @@
 // imported by `RuleDialog.tsx`: `RulesSection` imports `RuleDialog`, so a
 // `RuleDialog -> RulesSection` import for the type alone would be a circular
 // module dependency.
-import type { Rule } from "../../api/types";
+import type { GitHubCatalogTeam, Rule } from "../../api/types";
 
 /**
  * `Rule` widened for the DRAFT only: `rule_id` may be `null` for a row added
@@ -37,4 +37,15 @@ export function nextDraftKey(): string {
 /** Lift a server-loaded `Rule` into a `DraftRule`, seeding `draftKey` from its (always non-null) `rule_id`. */
 export function toDraftRule(rule: Rule): DraftRule {
   return { ...rule, draftKey: rule.rule_id };
+}
+
+/**
+ * How a team id on a saved rule reads: the team's name, or the id with a note when the team cannot
+ * be requested or is not in the list. Without a list (read-only, loading, failed) only the id.
+ */
+export function teamIdLabel(teamId: string, teams: GitHubCatalogTeam[] | undefined): string {
+  if (!teams) return teamId;
+  const team = teams.find((t) => t.team_id === teamId);
+  if (!team) return `${teamId} (not in the team list)`;
+  return team.blocked ? `${teamId} (cannot be requested)` : team.name;
 }

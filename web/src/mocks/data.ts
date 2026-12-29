@@ -20,6 +20,8 @@ import type {
   ScimGroup,
   ScimHealth,
   ScimToken,
+  Workflow,
+  GitHubTeamCatalog,
 } from "../api/types";
 
 // `sandbox` is off by default: the Sandbox section is hidden unless /v1/me says
@@ -42,9 +44,37 @@ export const ME_ADMIN: Me = {
 export function meWithPermissions(p: Partial<Record<ConsoleArea, ConsoleLevel>>): Me {
   return {
     ...ME_USER,
-    permissions: { api_keys: "none", rules: "none", scim_tokens: "none", account_sync: "none", ...p },
+    permissions: {
+      api_keys: "none",
+      rules: "none",
+      scim_tokens: "none",
+      account_sync: "none",
+      audit: "none",
+      workflows: "none",
+      requests: "none",
+      sandboxes: "none",
+      ...p,
+    },
   };
 }
+
+/** `GET /v1/workflows` fixture. */
+export const WORKFLOWS: Workflow[] = [
+  {
+    workflow_id: "wf-mock-1",
+    name: "Auto-approve read-only",
+    description: null,
+    enabled: true,
+    priority: 10,
+    trigger: "request.created",
+    conditions: { permissions_in: ["ReadOnlyAccess"] },
+    action: { auto_approve: true, duration_hours: 4 },
+    created_by: "admin@example.com",
+    created_at: "2026-08-01T00:00:00+00:00",
+    updated_by: null,
+    updated_at: null,
+  },
+];
 
 /** `GET /v1/console-roles` fixture. `version: 4` so a test cannot pass on a hardcoded 0 or 1. */
 export const CONSOLE_ROLES_DOC: ConsoleRolesDocument = {
@@ -63,6 +93,10 @@ export const CONSOLE_ROLES_DOC: ConsoleRolesDocument = {
     { key: "rules", levels: ["none", "read", "edit"], admin_equivalent_level: "edit" },
     { key: "scim_tokens", levels: ["none", "read", "edit"], admin_equivalent_level: "edit" },
     { key: "account_sync", levels: ["none", "read", "edit"], admin_equivalent_level: null },
+    { key: "audit", levels: ["none", "read", "edit"], admin_equivalent_level: null },
+    { key: "workflows", levels: ["none", "read", "edit"], admin_equivalent_level: "edit" },
+    { key: "requests", levels: ["none", "read", "edit"], admin_equivalent_level: "edit" },
+    { key: "sandboxes", levels: ["none", "read", "edit"], admin_equivalent_level: null },
   ],
   full_admins: ["admin@example.com"],
 };
@@ -298,10 +332,15 @@ export const ACCOUNTS: Account[] = [
 /**
  * `routers/api_keys.py` ApiKeyRecord fixtures. `key-2` is `last_used: null`
  * (the "Never" case) and `key-3` is `revoked: true` — deliberately one of
- * each, mirroring how `account_name: null` gets exactly one row above rather
+ * each. `expires_at` is computed from load time (+30 days) so no test rots on
+ * a calendar date, mirroring how `account_name: null` gets exactly one row above rather
  * than none, since a table cell that mishandles either shape only shows up
  * against a fixture that actually carries it.
  */
+const DAY_MS = 24 * 60 * 60 * 1000;
+const LOADED_AT = Date.now();
+const IN_30_DAYS = new Date(LOADED_AT + 30 * DAY_MS).toISOString();
+
 export const API_KEYS: ApiKey[] = [
   {
     key_id: "key-1",
@@ -310,6 +349,7 @@ export const API_KEYS: ApiKey[] = [
     created_at: "2026-08-01T09:00:00+00:00",
     last_used: "2026-08-10T14:00:00+00:00",
     revoked: false,
+    expires_at: IN_30_DAYS,
     created_by: "creator@example.com",
   },
   {
@@ -319,6 +359,7 @@ export const API_KEYS: ApiKey[] = [
     created_at: "2026-08-05T12:00:00+00:00",
     last_used: null,
     revoked: false,
+    expires_at: IN_30_DAYS,
   },
   {
     key_id: "key-3",
@@ -327,6 +368,7 @@ export const API_KEYS: ApiKey[] = [
     created_at: "2026-07-01T08:00:00+00:00",
     last_used: "2026-07-15T10:00:00+00:00",
     revoked: true,
+    expires_at: IN_30_DAYS,
   },
 ];
 
@@ -405,6 +447,15 @@ export const ADMIN_PERMISSIONS: AdminPermission[] = [
   // asserting only those would pass just as well against the old code.
   { provider: "tencent", name: "SecurityAudit" },
 ];
+
+/** `GET /v1/github/team-catalog`: one open team and one blocked one. */
+export const GITHUB_TEAM_CATALOG: GitHubTeamCatalog = {
+  teams: [
+    { team_id: "101", name: "platform", slug: "platform", blocked: false },
+    { team_id: "103", name: "gh-admins", slug: "gh-admins", blocked: true },
+  ],
+  published_at: "2026-08-20T00:00:00+00:00",
+};
 
 /**
  * `routers/rules.py` RulesetRead fixture (Task 10) — the ordered access-rules
@@ -513,8 +564,9 @@ export const RULESET: Ruleset = {
 /**
  * `routers/scim_admin.py` ScimTokenRecord fixtures. Note what is ABSENT: no
  * secret field of any kind — the model is an allowlist server-side, and the
- * plaintext exists only on the create response. `last_used` is null on both
- * (Task 5 skipped `touch_last_used` for SCIM tokens on purpose).
+ * plaintext exists only on the create response. `tok-1` was last used an hour
+ * before load (the boundary records it at most hourly); `tok-0` is revoked and
+ * never used.
  */
 export const SCIM_TOKENS: ScimToken[] = [
   {
@@ -522,7 +574,7 @@ export const SCIM_TOKENS: ScimToken[] = [
     created_at: "2026-08-01T09:00:00+00:00",
     created_by: "admin@example.org",
     revoked: false,
-    last_used: null,
+    last_used: new Date(LOADED_AT - 60 * 60 * 1000).toISOString(),
     revoked_at: null,
   },
   {

@@ -93,3 +93,25 @@ describe("reconcileOnActionError on gateway_timeout (boundary 504)", () => {
     expect(actionErrorHint(gatewayTimeoutError())).toMatch(/check the current status/i);
   });
 });
+
+describe("self_approval (403)", () => {
+  const selfApproval = () =>
+    Object.assign(new Error("You cannot approve your own request."), {
+      code: "self_approval",
+      status: 403,
+      requestId: "req-1",
+    });
+
+  it("adds no hint: it is not a lost-permission 403, and the server message says it all", () => {
+    expect(actionErrorHint(selfApproval())).toBeNull();
+  });
+
+  it("invalidates nothing, since neither the row nor the identity changed", () => {
+    const queryClient = new QueryClient();
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries").mockResolvedValue(undefined);
+
+    reconcileOnActionError(queryClient, selfApproval());
+
+    expect(invalidate).not.toHaveBeenCalled();
+  });
+});

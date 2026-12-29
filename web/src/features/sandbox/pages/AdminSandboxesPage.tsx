@@ -1,9 +1,10 @@
 // web/src/features/sandbox/pages/AdminSandboxesPage.tsx
 //
 // "All sandboxes": every lease, newest first, plus the pool counts and the CSV
-// export FinOps uses for per-lease attribution. Admin-only, with the same
-// identity gate as Settings: a failed `/v1/me` is an error rather than a verdict,
-// and "not an admin" and "still loading" both render nothing and fire no request.
+// export FinOps uses for per-lease attribution. For admins and console
+// `sandboxes` viewers, with the same identity gate as Settings: a failed
+// `/v1/me` is an error rather than a verdict, and "not allowed" and "still
+// loading" both render nothing and fire no request.
 // The API (403 for anyone else) stays the authorization boundary.
 //
 // The list is paged by `next_token`, which is the ONLY end-of-list signal: the
@@ -12,6 +13,7 @@
 // fails it reports the failure and writes no file, never a partial one.
 import { useState } from "react";
 import { useMe } from "../../../api/ApiProvider";
+import { canView } from "../../../lib/consolePermissions";
 import { EmptyState } from "../../../components/EmptyState";
 import { ErrorState } from "../../../components/ErrorState";
 import { LoadMoreButton } from "../../../components/LoadMoreButton";
@@ -134,17 +136,17 @@ function downloadCsv(csv: string): void {
 
 function AllSandboxes() {
   const me = useMe();
-  const isAdmin = me.data?.is_admin === true;
-  const query = useAdminSandboxes({ enabled: isAdmin });
+  const canRead = canView(me.data, "sandboxes");
+  const query = useAdminSandboxes({ enabled: canRead });
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<unknown>(null);
 
   if (me.isError) {
     return <ErrorState error={me.error} onRetry={() => void me.refetch()} />;
   }
-  // Covers a resolved non-admin and an identity still loading: neither is allowed
+  // Covers a resolved refusal and an identity still loading: neither is allowed
   // to render the page or reach the (guaranteed-403) list.
-  if (!isAdmin) return null;
+  if (!canRead) return null;
 
   const pages = query.data?.pages ?? [];
   const leases = pages.flatMap((p) => p.items);

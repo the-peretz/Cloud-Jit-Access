@@ -16,6 +16,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../ui/button";
 import { focusDialogEntry, handleModalKeyDown, restoreFocus } from "../../lib/modalFocus";
+import { SETTINGS_AREAS } from "../../lib/consolePermissions";
 import type { ConsoleArea, ConsoleLevel, ConsoleRole, ConsoleRolesDocument } from "../../api/types";
 
 export const NAME_MAX = 60;
@@ -31,7 +32,17 @@ export const AREA_LABELS: Record<ConsoleArea, string> = {
   rules: "Access rules",
   scim_tokens: "SCIM tokens",
   account_sync: "Account sync",
+  audit: "Audit log",
+  workflows: "Workflows",
+  requests: "Requests and grants",
+  sandboxes: "All sandboxes",
 };
+
+const isSettingsArea = (area: ConsoleArea) =>
+  (SETTINGS_AREAS as readonly ConsoleArea[]).includes(area);
+
+/** Areas whose page has no write action, so Edit grants nothing more than Read. */
+const NOTHING_TO_EDIT: ReadonlySet<ConsoleArea> = new Set(["audit", "sandboxes"]);
 
 const LEVEL_LABELS: Record<ConsoleLevel, string> = { none: "None", read: "Read only", edit: "Edit" };
 
@@ -86,6 +97,21 @@ export function RoleDialog({
     triggerRef.current = focusDialogEntry(dialogRef.current);
     return () => restoreFocus(triggerRef.current);
   }, []);
+
+  // The server sends one flat list; the split is ours. An older server sends no
+  // page areas, and then that group is not rendered.
+  const groups = [
+    {
+      id: "role-group-settings",
+      title: "Settings",
+      areas: areas.filter((a) => isSettingsArea(a.key)),
+    },
+    {
+      id: "role-group-pages",
+      title: "Admin pages",
+      areas: areas.filter((a) => !isSettingsArea(a.key)),
+    },
+  ].filter((group) => group.areas.length > 0);
 
   const trimmedName = name.trim();
   const nameTaken = otherRoles.some((r) => r.name.trim().toLowerCase() === trimmedName.toLowerCase());
@@ -184,38 +210,51 @@ export function RoleDialog({
             />
           </div>
 
-          <div className="space-y-2">
-            {areas.map((area) => {
-              const current = levels[area.key] ?? "none";
-              const warnId = `role-warn-${area.key}`;
-              const warn = area.admin_equivalent_level === "edit";
-              return (
-                <fieldset key={area.key} className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                  <legend className="sr-only">{AREA_LABELS[area.key]}</legend>
-                  <span aria-hidden="true" className="w-28 text-sm text-ink">
-                    {AREA_LABELS[area.key]}
-                  </span>
-                  {area.levels.map((level) => (
-                    <label key={level} className="flex items-center gap-1.5 text-sm text-ink">
-                      <input
-                        type="radio"
-                        name={`role-area-${area.key}`}
-                        checked={current === level}
-                        onChange={() => setLevels((prev) => ({ ...prev, [area.key]: level }))}
-                        aria-describedby={warn && level === "edit" ? warnId : undefined}
-                      />
-                      {LEVEL_LABELS[level]}
-                    </label>
-                  ))}
-                  {warn && (
-                    <span id={warnId} className="text-xs font-medium text-status-wait">
-                      <span aria-hidden="true">⚠ </span>Edit is equal to full admin
+          {groups.map((group) => (
+            <div key={group.id} role="group" aria-labelledby={group.id} className="space-y-2">
+              <p id={group.id} className="text-xs font-medium text-ink-muted">
+                {group.title}
+              </p>
+              {group.areas.map((area) => {
+                const current = levels[area.key] ?? "none";
+                const warnId = `role-warn-${area.key}`;
+                const warn = area.admin_equivalent_level === "edit";
+                const hintId = `role-hint-${area.key}`;
+                const hint = current === "edit" && NOTHING_TO_EDIT.has(area.key);
+                const noteId = warn ? warnId : hint ? hintId : undefined;
+                return (
+                  <fieldset key={area.key} className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                    <legend className="sr-only">{AREA_LABELS[area.key]}</legend>
+                    <span aria-hidden="true" className="w-36 text-sm text-ink">
+                      {AREA_LABELS[area.key]}
                     </span>
-                  )}
-                </fieldset>
-              );
-            })}
-          </div>
+                    {area.levels.map((level) => (
+                      <label key={level} className="flex items-center gap-1.5 text-sm text-ink">
+                        <input
+                          type="radio"
+                          name={`role-area-${area.key}`}
+                          checked={current === level}
+                          onChange={() => setLevels((prev) => ({ ...prev, [area.key]: level }))}
+                          aria-describedby={level === "edit" ? noteId : undefined}
+                        />
+                        {LEVEL_LABELS[level]}
+                      </label>
+                    ))}
+                    {warn && (
+                      <span id={warnId} className="text-xs font-medium text-status-wait">
+                        <span aria-hidden="true">⚠ </span>Edit is equal to full admin
+                      </span>
+                    )}
+                    {hint && (
+                      <span id={hintId} className="basis-full text-xs text-ink-muted">
+                        Nothing to edit on this page yet. Edit works the same as Read only.
+                      </span>
+                    )}
+                  </fieldset>
+                );
+              })}
+            </div>
+          ))}
 
           <div>
             <label htmlFor="role-add-email" className="mb-1 block text-xs font-medium text-ink-muted">

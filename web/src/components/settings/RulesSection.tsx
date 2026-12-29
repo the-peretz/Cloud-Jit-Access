@@ -65,14 +65,21 @@ import {
 } from "../ui/table";
 import { RuleDialog, type RuleAccountOption, type RuleGroupOption } from "./RuleDialog";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { toDraftRule, type DraftRule } from "./ruleDraft";
+import { teamIdLabel, toDraftRule, type DraftRule } from "./ruleDraft";
 import { useRuleset, useSaveRuleset } from "../../api/rules";
 import { useAdminPermissions, useScimGroups } from "../../api/directory";
 import { useAccounts } from "../../hooks/useAccounts";
 import { useProviders } from "../../hooks/useProviders";
 import { ApiError } from "../../api/ApiError";
-import type { Rule, RuleWrite, Ruleset } from "../../api/types";
-import { LEGACY_PROVIDER_IDS, SANDBOX_PROVIDER_ID, orderProviderIds, ruleProviderLabel } from "../../lib/searchParams";
+import type { GitHubCatalogTeam, Rule, RuleWrite, Ruleset } from "../../api/types";
+import {
+  GITHUB_TEAM_PROVIDER_ID,
+  LEGACY_PROVIDER_IDS,
+  SANDBOX_PROVIDER_ID,
+  orderProviderIds,
+  ruleProviderLabel,
+} from "../../lib/searchParams";
+import { useGitHubTeamCatalog } from "../../api/github";
 
 export type { DraftRule };
 
@@ -137,6 +144,7 @@ function ruleToWrite(rule: DraftRule): RuleWrite {
   if (rule.agent_initiated !== null && rule.agent_initiated !== undefined) {
     write.agent_initiated = rule.agent_initiated;
   }
+  if (rule.azure_max_hours != null) write.azure_max_hours = rule.azure_max_hours;
   return write;
 }
 
@@ -161,7 +169,9 @@ export function RulesSection({ readOnly = false }: { readOnly?: boolean } = {}) 
   const groups = useScimGroups({ enabled: !readOnly });
   const permissions = useAdminPermissions({ enabled: !readOnly });
   const providers = useProviders("all");
-  const ruleProviders = orderProviderIds([...(providers.data?.items.map((item) => item.id) ?? LEGACY_PROVIDER_IDS), "github", SANDBOX_PROVIDER_ID]);
+  const ruleProviders = orderProviderIds([...(providers.data?.items.map((item) => item.id) ?? LEGACY_PROVIDER_IDS), "github", GITHUB_TEAM_PROVIDER_ID, SANDBOX_PROVIDER_ID]);
+  // Not part of `catalogGateActive`: a slow or failed team list must not hold up other rules.
+  const teamCatalog = useGitHubTeamCatalog(!readOnly);
 
   // `null` = not yet seeded (or explicitly cleared for a reseed). See the
   // file header for exactly when this is allowed to move.
@@ -503,6 +513,7 @@ export function RulesSection({ readOnly = false }: { readOnly?: boolean } = {}) 
                   onDragStart={() => onDragStart(index)}
                   onDragOver={onDragOver}
                   onDrop={(e) => onDrop(e, index)}
+                  teams={teamCatalog.data?.teams}
                   editDisabled={catalogGateActive}
                   readOnly={readOnly}
                 />
@@ -530,6 +541,8 @@ export function RulesSection({ readOnly = false }: { readOnly?: boolean } = {}) 
           permissionsByProvider={permissionsByProvider}
           accounts={accountOptions}
           groups={groupOptions}
+          teams={teamCatalog.data?.teams}
+          teamsError={teamCatalog.isError}
           onSubmit={handleDialogSubmit}
           onClose={closeDialog}
         />
@@ -571,6 +584,7 @@ function RuleRow({
   onDragStart,
   onDragOver,
   onDrop,
+  teams,
   editDisabled,
   readOnly,
 }: {
@@ -586,6 +600,8 @@ function RuleRow({
   onDragStart: () => void;
   onDragOver: (e: React.DragEvent<HTMLTableRowElement>) => void;
   onDrop: (e: React.DragEvent<HTMLTableRowElement>) => void;
+  /** For the names on a team rule; without them the row shows ids. */
+  teams?: GitHubCatalogTeam[];
   /** Same catalog-pending/errored gate as New rule — see `RulesSection`'s `catalogGateActive`. */
   editDisabled: boolean;
   /** No drag handle, enable switch, reorder or edit/delete controls. */
@@ -594,9 +610,15 @@ function RuleRow({
   const providersLabel = rule.providers.length === 1 && rule.providers[0] === "*"
     ? "All providers"
     : rule.providers.map(ruleProviderLabel).join(", ");
-  const accountsLabel = rule.accounts.length === 1 && rule.accounts[0] === "*"
-    ? "All accounts"
-    : rule.accounts.join(", ");
+  const teamRule = rule.providers.includes(GITHUB_TEAM_PROVIDER_ID);
+  const allAccounts = rule.accounts.length === 1 && rule.accounts[0] === "*";
+  const accountsLabel = teamRule
+    ? allAccounts
+      ? "All teams that can be requested"
+      : rule.accounts.map((id) => teamIdLabel(id, teams)).join(", ")
+    : allAccounts
+      ? "All accounts"
+      : rule.accounts.join(", ");
   const permissionsLabel = rule.permissions.length === 1 && rule.permissions[0] === "*"
     ? "All permissions"
     : rule.permissions.join(", ");
@@ -614,7 +636,10 @@ function RuleRow({
       <TableCell>{actionBadge(rule.action)}</TableCell>
       <TableCell>{providersLabel}</TableCell>
       <TableCell>{accountsLabel}</TableCell>
-      <TableCell>{permissionsLabel}</TableCell>
+      <TableCell>
+        {permissionsLabel}
+        {rule.azure_max_hours != null && <div className="text-xs text-ink-muted">Azure max {rule.azure_max_hours}h</div>}
+      </TableCell>
       <TableCell>
         <div className="flex flex-wrap items-center gap-1">
           {rule.principal.everyone && <Badge tone="active">Everyone</Badge>}

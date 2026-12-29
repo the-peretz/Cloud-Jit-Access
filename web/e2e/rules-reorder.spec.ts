@@ -161,6 +161,9 @@ test("an admin reorders rules with Up, saves the new order, then sees the confli
   await page.goto("/settings");
   await expect(page.getByRole("heading", { level: 1, name: "Settings" })).toBeVisible();
 
+  // Settings has another "Save" (console roles), so this one is looked up in its own section.
+  const saveRules = page.getByRole("region", { name: "Access rules" }).getByRole("button", { name: /^save$/i });
+
   const table = page.getByRole("table", { name: /access rules/i });
   await expect(table).toBeVisible();
 
@@ -206,7 +209,6 @@ test("an admin reorders rules with Up, saves the new order, then sees the confli
   // --- Step 4: click Save; assert the captured PUT body's rule_id sequence
   // matches the new order and version === 3 (the version this test's GET
   // handed the page — see `RULES_VERSION` above).
-  const saveRules = page.getByLabel("Access rules", { exact: true }).getByRole("button", { name: "Save", exact: true });
   await saveRules.click();
   // Save disables itself once the draft is no longer dirty (`disabled={!dirty
   // || saveRuleset.isPending}`) — a successful save clears the draft back to

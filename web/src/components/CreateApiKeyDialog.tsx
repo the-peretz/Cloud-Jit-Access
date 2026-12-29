@@ -36,6 +36,7 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { CREATE_API_KEY_MUTATION_KEY, useCreateApiKey } from "../api/apiKeys";
 import { focusDialogEntry, handleModalKeyDown, restoreFocus } from "../lib/modalFocus";
+import { formatDateTime } from "../lib/time";
 
 const TITLE_ID = "create-api-key-title";
 
@@ -140,6 +141,7 @@ export function CreateApiKeyDialog({
               This is the only time this key will be shown. Copy it now — it cannot be
               retrieved again.
             </div>
+            <p className="text-sm text-ink-muted">Expires {formatDateTime(data.expires_at)}</p>
             <div className="space-y-1">
               <span className="block text-xs font-medium text-ink-muted">API key</span>
               <div className="flex items-center gap-2">
@@ -173,6 +175,8 @@ export function CreateApiKeyDialog({
                 disabled={isPending}
               />
             </div>
+
+            <p className="text-xs text-ink-muted">Keys expire 90 days after creation.</p>
 
             <fieldset>
               <legend className="mb-1 block text-xs font-medium text-ink-muted">Scopes</legend>

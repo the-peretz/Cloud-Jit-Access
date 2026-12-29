@@ -13,8 +13,9 @@ def execute(operation: str, target: str) -> bool:
     if target.startswith("github:"):
         from scripts.github_jit_probe import _get_credential, resolve_organization_login
 
-        token = _get_credential()
-        return bool(token and resolve_organization_login(token=token, organization_id=target.split(":")[1]))
+        organization_id = target.split(":")[1]
+        token = _get_credential(organization_id=organization_id)
+        return bool(token and resolve_organization_login(token=token, organization_id=organization_id))
 
     import boto3
 
@@ -53,7 +54,10 @@ def main(argv=None) -> int:
     if sync:
         if not args.confirm or not re.fullmatch(r"arn:aws:lambda:us-east-1:\d{12}:function:[\w-]+-revoke", args.target):
             parser.error("sync requires an explicit us-east-1 revoke ARN and --confirm")
-    elif not re.fullmatch(r"(aws|aws-gov|alicloud|tencent|gcp|oci):[0-9]{12}|github:[1-9][0-9]*", args.target):
+    elif not re.fullmatch(
+        r"(aws|aws-gov|alicloud|tencent|gcp|oci|azure-(?:primary|dev|research)):[0-9]{12}|github:[1-9][0-9]{0,18}",
+        args.target,
+    ):
         parser.error("choose PROVIDER:DEPLOYMENT_ACCOUNT or github:ORG_ID")
 
     try:

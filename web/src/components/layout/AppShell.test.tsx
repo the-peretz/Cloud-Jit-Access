@@ -2,9 +2,9 @@
 //
 // The shell's contract is mostly an accessibility contract: a skip link, a
 // focusable main landmark, a named nav, and focus that follows client-side
-// navigation. It also gates the admin-only Audit link — `GET /v1/audit`
-// requires an admin principal and 403s everyone else, so showing the link to a
-// non-admin advertises a dead end.
+// navigation. It also gates the Audit link — `GET /v1/audit`
+// admits admins and `audit` viewers and 403s everyone else, so showing the link
+// to anyone else advertises a dead end.
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Route, Routes, useSearchParams } from "react-router";
@@ -127,6 +127,41 @@ describe("AppShell", () => {
       expect(await within(nav).findByRole("link", { name: "Settings" })).toBeInTheDocument();
       expect(within(nav).queryByRole("link", { name: "Audit log" })).not.toBeInTheDocument();
       expect(within(nav).queryByRole("link", { name: "Workflows" })).not.toBeInTheDocument();
+    });
+
+    it("shows a viewer exactly the pages granted, without Settings or the ADMIN badge", async () => {
+      setMockIdentity(meWithPermissions({ audit: "read", workflows: "read" }));
+      shell("/");
+      const nav = await screen.findByRole("navigation", { name: "Primary" });
+      expect(await within(nav).findByRole("link", { name: "Audit log" })).toBeInTheDocument();
+      expect(within(nav).getByRole("link", { name: "Workflows" })).toBeInTheDocument();
+      expect(within(nav).queryByRole("link", { name: "Settings" })).not.toBeInTheDocument();
+      expect(screen.queryByText(/ADMIN · SSO/)).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ["audit", ["Audit log"]],
+      ["workflows", ["Workflows"]],
+      ["sandboxes", ["All sandboxes"]],
+      ["requests", []],
+    ] as const)("shows only the %s link for that view area", async (area, links) => {
+      setMockIdentity({ ...meWithPermissions({ [area]: "read" }), sandbox: ME_USER_SANDBOX.sandbox! });
+      shell("/");
+      await screen.findByText(ME_USER.email);
+      const nav = screen.getByRole("navigation", { name: "Primary" });
+      await within(nav).findByRole("link", { name: "My sandbox" });
+      for (const name of ["Audit log", "Workflows", "All sandboxes", "Settings"]) {
+        expect(within(nav).queryAllByRole("link", { name })).toHaveLength(
+          (links as readonly string[]).includes(name) ? 1 : 0,
+        );
+      }
+    });
+
+    it("hides All sandboxes from a sandboxes viewer while the section is not visible", async () => {
+      setMockIdentity(meWithPermissions({ sandboxes: "read" }));
+      shell("/");
+      await screen.findByText(ME_USER.email);
+      expect(screen.queryByRole("link", { name: "All sandboxes" })).not.toBeInTheDocument();
     });
 
     // The counts above would still pass if "AI access" were made adminOnly and

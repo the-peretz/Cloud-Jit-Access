@@ -5,7 +5,8 @@ import { useMe } from "../../api/ApiProvider";
 import { useTheme } from "../../theme/useTheme";
 import { useSandboxVisibility } from "../../features/sandbox/api";
 import { Logo } from "../brand/Logo";
-import { canSeeSettings } from "../../lib/consolePermissions";
+import { canSeeSettings, canView } from "../../lib/consolePermissions";
+import type { ConsoleArea } from "../../api/types";
 
 type NavGroup = "Access" | "Sandbox" | "Admin";
 
@@ -20,9 +21,11 @@ interface NavItem {
   label: string;
   /** Single-path 24x24 stroke glyph, matching the kit's lightweight line set. */
   icon: string;
-  /** Only rendered for an admin principal. */
+  /** Only rendered for an admin, unless `area` or `roleVisible` admits the caller. */
   adminOnly?: boolean;
-  /** An `adminOnly` item that also shows to a holder of any console role. */
+  /** An `adminOnly` item that also shows to a console viewer of this area. */
+  area?: ConsoleArea;
+  /** An `adminOnly` item that also shows to a holder of any Settings area. */
   roleVisible?: boolean;
   /** Only rendered once `/v1/me` says the Sandbox section is visible. */
   requiresSandbox?: boolean;
@@ -88,10 +91,11 @@ const NAV: NavItem[] = [
     label: "All sandboxes",
     icon: "M4 6h16M4 12h16M4 18h16",
     adminOnly: true,
+    area: "sandboxes",
     requiresSandbox: true,
   },
-  // `GET /v1/audit` requires an admin principal and 403s everyone else, so
-  // showing this to a non-admin advertises a dead end. The /audit ROUTE still
+  // `GET /v1/audit` admits an admin or a console `audit` viewer and 403s
+  // everyone else, so showing this to anyone else advertises a dead end. The /audit ROUTE still
   // exists and renders the API's own error if reached directly — hiding the
   // link is a courtesy, not an authorization boundary. The API is the boundary.
   {
@@ -100,6 +104,7 @@ const NAV: NavItem[] = [
     label: "Audit log",
     icon: "M12 8v4l3 2M12 21a9 9 0 1 1 0-18 9 9 0 0 1 0 18Z",
     adminOnly: true,
+    area: "audit",
   },
   {
     to: "/identity",
@@ -115,21 +120,21 @@ const NAV: NavItem[] = [
     icon: "M4 7h16M4 17h16M8 4v6m8 4v6",
     adminOnly: true,
   },
-  // Admins and console role holders (any area at read or above). Each
+  // Admins and holders of any Settings area at read or above. Each
   // Settings section still gates on its own level, and SettingsPage renders
-  // nothing for a user with no area who navigates here directly.
+  // nothing for a user with no Settings area who navigates here directly.
   {
     to: "/settings",
     group: "Admin",
     label: "Settings",
     icon: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6h.09A1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09A1.65 1.65 0 0 0 15 4.6a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z",
     adminOnly: true,
-    // Shown to an admin or any console role holder (see `canSeeSettings`).
+    // Shown to an admin or a Settings area holder (see `canSeeSettings`).
     roleVisible: true,
   },
-  // `GET /v1/workflows` is admin-only (`_require_workflow_admin_actor` plus
-  // the `AdminPrincipal` body parameter), same posture as Audit log and
-  // Settings above: showing this to a non-admin would advertise a dead end.
+  // `GET /v1/workflows` admits an admin or a console `workflows` viewer, same
+  // posture as Audit log above: showing this to anyone else would advertise a
+  // dead end.
   // The /workflows ROUTE still exists and renders the API's own 403 if
   // reached directly.
   {
@@ -138,6 +143,7 @@ const NAV: NavItem[] = [
     label: "Workflows",
     icon: "M4 6h16M4 12h10M4 18h7",
     adminOnly: true,
+    area: "workflows",
   },
 ];
 
@@ -162,7 +168,7 @@ export function Sidebar() {
   const me = useMe();
   const { theme, toggleTheme } = useTheme();
 
-  // While identity is loading, `me.data` is undefined and admin-only items are
+  // While identity is loading, `me.data` is undefined and gated items are
   // omitted. That is deliberate: showing the link and then retracting it is a
   // worse experience than it arriving a beat late.
   const isAdmin = me.data?.is_admin === true;
@@ -172,7 +178,10 @@ export function Sidebar() {
   const { visible: sandboxVisible } = useSandboxVisibility();
   const items = NAV.filter(
     (item) =>
-      (!item.adminOnly || isAdmin || (item.roleVisible && canSeeSettings(me.data))) &&
+      (!item.adminOnly ||
+        isAdmin ||
+        (item.area !== undefined && canView(me.data, item.area)) ||
+        (item.roleVisible && canSeeSettings(me.data))) &&
       (!item.requiresSandbox || sandboxVisible),
   );
   // A group with no visible items renders no heading either.

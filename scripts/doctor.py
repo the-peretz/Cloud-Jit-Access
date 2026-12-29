@@ -6,10 +6,12 @@ import math
 import re
 from pathlib import Path
 
+from src.core.azure import AZURE_PROVIDERS, is_guid, role_definition_matches
 from src.core.gcp import LEGACY_BASIC_ROLES
 
 BASE = ("aws", "tencent", "alicloud")
 SWITCHES = {
+    **{lane: "flag_provider_" + lane.replace("-", "_") for lane in AZURE_PROVIDERS},
     "aws-gov": "flag_provider_aws_gov",
     "gcp": "flag_provider_gcp",
     "oci": "flag_provider_oci",
@@ -18,6 +20,8 @@ SWITCHES = {
 }
 SETTINGS = set(
     """
+azure_primary_role_ids azure_primary_role_limits azure_dev_role_ids azure_dev_role_limits
+azure_research_role_ids azure_research_role_limits
 aws_identity_store_id aws_sso_instance_arn aws_region aws_gov_region aws_gov_identity_store_id
 aws_gov_sso_instance_arn aws_gov_org_role_arn gcp_role_ids gcp_role_limits oci_group_ids
 sandbox_pool_root_ou_id role_config_ids alicloud_access_config_ids aws_permission_set_ids
@@ -91,6 +95,73 @@ def oci_groups(value):
     return bool(groups)
 
 
+def github_bindings(config):
+    organizations = config.get("github_organizations")
+    if not isinstance(organizations, list) or not organizations:
+        return False
+    numeric = r"[1-9][0-9]{0,18}"
+    for org in organizations:
+        if not isinstance(org, dict) or set(org) != {
+            "app_id",
+            "organization_id",
+            "installation_id",
+            "login",
+            "private_key_secret_arn",
+        }:
+            return False
+        if not all(matches(org[k], numeric) for k in ("app_id", "organization_id", "installation_id")):
+            return False
+        if not matches(org["login"], r"(?=.{1,39}$)(?!\d+$)[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*"):
+            return False
+        if not matches(
+            org["private_key_secret_arn"], r"arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:[\w+=.@/-]+"
+        ):
+            return False
+    for key in ("organization_id", "installation_id", "login"):
+        if len({org[key].lower() for org in organizations}) != len(organizations):
+            return False
+    team_org = config.get("github_team_organization_id", "")
+    blocked = config.get("github_blocked_team_ids", [])
+    names = config.get("github_blocked_team_names", {})
+    return (
+        (team_org == "" or any(team_org == org["organization_id"] for org in organizations))
+        and isinstance(blocked, list)
+        and all(matches(item, numeric) for item in blocked)
+        and isinstance(names, dict)
+        and all(key in blocked and present(value) for key, value in names.items())
+        and (not config.get("flag_github_jit_team_requests") or bool(team_org and blocked))
+    )
+
+
+def azure_bindings(config, settings, lane):
+    tenants = mapping(config.get("azure_tenants"))
+    domains = config.get("azure_source_domains")
+    if lane not in tenants or not tenants.keys() <= AZURE_PROVIDERS or not isinstance(domains, list) or not domains:
+        return False
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    for tenant in tenants.values():
+        if not isinstance(tenant, dict) or set(tenant) != {"tenant_id", "client_id", "user_domain"}:
+            return False
+        if not all(
+            is_guid(tenant[k]) and tenant[k] != "00000000-0000-0000-0000-000000000000"
+            for k in ("tenant_id", "client_id")
+        ):
+            return False
+    if len({tenant["tenant_id"] for tenant in tenants.values()}) != len(tenants):
+        return False
+    for domain in domains + [tenant["user_domain"] for tenant in tenants.values()]:
+        if not matches(domain, rf"{label}(?:[.]{label})+") or len(domain) > 253:
+            return False
+    prefix = lane.replace("-", "_")
+    roles = mapping(settings.get(prefix + "_role_ids"))
+    limits = mapping(settings.get(prefix + "_role_limits"))
+    for name, role in roles.items():
+        hours = mapping(limits.get(name)).get("max_hours")
+        if not role_definition_matches(name, role) or type(hours) is not int or hours <= 0:
+            return False
+    return bool(roles)
+
+
 def diagnose(config):
     checks = []
     get = config.get
@@ -144,11 +215,11 @@ def diagnose(config):
     base = get("jit_providers", [])
     enabled = {k for k in BASE if isinstance(base, list) and k in base}
     enabled.update(k for k, flag in SWITCHES.items() if get(flag) is True)
-    if get("flag_github_jit_accept_requests") is True or get("flag_github_jit_grant_enabled") is True:
+    if any(get("flag_github_jit_" + flag) is True for flag in ("accept_requests", "grant_enabled", "team_requests")):
         enabled.add("github")
     check(
         "providers",
-        bool(enabled)
+        bool(enabled or get("provision_azure_lane") is True)
         and isinstance(base, list)
         and all(k in BASE for k in base)
         and all(isinstance(v, bool) for k, v in config.items() if k.startswith(("flag_", "provision_"))),
@@ -219,18 +290,31 @@ def diagnose(config):
             get("provision_oci_lane") is True and oci_groups(setting("oci_group_ids")),
             "Set provision_oci_lane and map roles in oci_group_ids to DEFAULT or TEST SCIM group IDs.",
         )
+    azure_lanes = enabled & AZURE_PROVIDERS
+    if get("provision_azure_lane") is True:
+        azure_lanes.update(mapping(get("azure_tenants")).keys() & AZURE_PROVIDERS)
+        if not azure_lanes:
+            check("azure", False, "Supply at least one registered Azure tenant in azure_tenants.")
+    for lane in sorted(azure_lanes):
+        check(
+            lane,
+            get("provision_azure_lane") is True and azure_bindings(config, settings, lane),
+            "Set provision_azure_lane, azure_tenants, azure_source_domains, and the tenant's "
+            "approved role_ids and positive whole-hour role_limits.",
+        )
+        check(
+            lane + ".live",
+            None,
+            f'Verify federation and membership. After deployment run python -m scripts.platform_admin check --target "{lane}:$DEPLOYMENT_ACCOUNT"',
+        )
     if "github" in enabled:
         check(
             "github",
             get("flag_github_jit_workers_enabled") is True
-            and all(matches(get(k), ID) for k in ("github_app_id", "github_organization_id", "github_installation_id"))
-            and matches(get("github_organization_login"), r"(?=.{1,39}$)(?!\d+$)[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*")
-            and matches(
-                get("github_app_private_key_secret_arn"),
-                r"arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:[\w+=.@/-]+",
-            )
+            and github_bindings(config)
             and (get("github_jit_image_digest") is None or matches(get("github_jit_image_digest"), DIGEST)),
-            "Experimental GitHub requires workers, app, installation and organization IDs, organization login, github_app_private_key_secret_arn and a valid digest if pinned.",
+            "Verify workers, unique github_organizations bindings and secret ARNs, and the image digest if pinned. "
+            "Team requests require github_team_organization_id and github_blocked_team_ids.",
         )
     if "sandbox" in enabled:
         check(

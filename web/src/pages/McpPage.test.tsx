@@ -149,6 +149,41 @@ describe("McpPage", () => {
     }
   });
 
+  it("lists the six GitHub tools with the person-only and Slack-approval notes", () => {
+    const { container } = renderApp(<McpPage />, { route: "/mcp" });
+    const table = within(container).getByRole("table", { name: /tools/i });
+
+    // The names in src/core/github_mcp_contract.py, which the boundary
+    // and the API's stubs both publish.
+    for (const tool of [
+      "list_github_repositories",
+      "request_github_access",
+      "list_my_github_requests",
+      "get_github_request_status",
+      "list_github_teams",
+      "request_github_team_access",
+    ]) {
+      const row = within(table).getByText(tool).closest("tr");
+      expect(row).not.toBeNull();
+      expect(row!.textContent).toMatch(/own signed-in connector/i);
+      expect(row!.textContent).toMatch(/not an API key or agent token/i);
+    }
+
+    const request = within(table).getByText("request_github_access").closest("tr");
+    expect(request!.textContent).toMatch(/waits for Slack approval/i);
+    expect(request!.textContent).toMatch(/unless you are an approver/i);
+    expect(request!.textContent).toMatch(/ruleset/i);
+  });
+
+  it("says that every team request waits for another person", () => {
+    const { container } = renderApp(<McpPage />, { route: "/mcp" });
+    const table = within(container).getByRole("table", { name: /tools/i });
+
+    const request = within(table).getByText("request_github_team_access").closest("tr");
+    expect(request!.textContent).toMatch(/every team request waits for another person/i);
+    expect(request!.textContent).toMatch(/approvers included/i);
+  });
+
   it("marks the admin-only tools as admin-only", () => {
     const { container } = renderApp(<McpPage />, { route: "/mcp" });
     const table = within(container).getByRole("table", { name: /tools/i });

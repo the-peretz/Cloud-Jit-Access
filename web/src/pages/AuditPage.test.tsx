@@ -6,7 +6,7 @@ import { expectOnlyReadOnlyControls as expectOnlyReadOnly } from "../test/readOn
 import { server } from "../mocks/server";
 import { API_BASE } from "../mocks/handlers";
 import { setMockIdentity } from "../mocks/handlers";
-import { ME_ADMIN, ME_USER } from "../mocks/data";
+import { ME_ADMIN, ME_USER, meWithPermissions } from "../mocks/data";
 import { AuditPage } from "./AuditPage";
 
 // MSW is not started globally (src/test/setup.ts is jest-dom + cleanup only),
@@ -16,13 +16,13 @@ afterEach(() => {
   server.resetHandlers();
   // `identity` is MODULE state in handlers.ts, not a handler override —
   // resetHandlers() does NOT restore it. Leaving it admin would silently grant
-  // every later test in this process an admin view of an admin-only page.
+  // every later test in this process an admin view of a gated page.
   setMockIdentity(ME_USER);
 });
 afterAll(() => server.close());
 
 /**
- * `/v1/audit` is ADMIN-ONLY (`AdminPrincipal`; a non-admin is 403
+ * `/v1/audit` is for admins and `audit` viewers (anyone else is 403
  * `not_authorized` before any query runs). The default mock identity is
  * `ME_USER` (`is_admin: false`), so every test that expects a TABLE must make
  * the caller an admin first. `asAdmin()` is that switch.
@@ -1248,4 +1248,62 @@ it("reports approval time only for the events inside the current audit filters",
   const filtered = await screen.findByRole("region", { name: "Approval latency" });
   expect(filtered).toHaveTextContent("Median time to approvalUnavailable");
   expect(filtered).toHaveTextContent("Valid pairs0");
+});
+
+describe("AuditPage as a view-only role holder", () => {
+  function recordUrls(): string[] {
+    const urls: string[] = [];
+    server.events.on("request:start", ({ request }) => {
+      const url = new URL(request.url);
+      urls.push(url.pathname + url.search);
+    });
+    return urls;
+  }
+  afterEach(() => server.events.removeAllListeners());
+
+  it("loads the log and the full provider list with the audit area", async () => {
+    setMockIdentity(meWithPermissions({ audit: "read" }));
+    const urls = recordUrls();
+    renderApp(<AuditPage />, { route: ROUTE });
+
+    const body = await findTableBody();
+    expect(body.getAllByRole("row")).toHaveLength(5);
+    expect(urls).toContain("/v1/providers?scope=all");
+    expect(screen.queryByTestId("audit-not-admin")).not.toBeInTheDocument();
+  });
+
+  it("refuses without the audit area and asks for nothing it cannot have", async () => {
+    setMockIdentity(meWithPermissions({ workflows: "read", requests: "read", rules: "edit" }));
+    const urls = recordUrls();
+    renderApp(<AuditPage />, { route: ROUTE });
+
+    const refusal = await screen.findByTestId("audit-not-admin");
+    expect(refusal).toHaveTextContent(/audit log view/i);
+    expect(refusal).toHaveTextContent(/an administrator can grant it/i);
+    expect(refusal).not.toHaveTextContent(/only available to administrators|administrator access is required/i);
+    expect(urls.filter((u) => u.startsWith("/v1/audit"))).toEqual([]);
+    expect(urls).not.toContain("/v1/providers?scope=all");
+  });
+});
+
+describe("AuditPage request ids", () => {
+  it("are plain text for a viewer who cannot see everyone's requests", async () => {
+    setMockIdentity(meWithPermissions({ audit: "read" }));
+    renderApp(<AuditPage />, { route: ROUTE });
+
+    const body = await findTableBody();
+    expect(body.getAllByText("r-1002")).toHaveLength(3);
+    expect(body.queryAllByRole("link")).toEqual([]);
+  });
+
+  it("stay links for a requests viewer", async () => {
+    setMockIdentity(meWithPermissions({ audit: "read", requests: "read" }));
+    renderApp(<AuditPage />, { route: ROUTE });
+
+    const body = await findTableBody();
+    expect(body.getAllByRole("link", { name: "r-1002" })[0]).toHaveAttribute(
+      "href",
+      "/requests/r-1002",
+    );
+  });
 });

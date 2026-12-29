@@ -62,6 +62,14 @@ vi.mock("../../hooks/useRoles", () => ({
 vi.mock("../../hooks/useProviders", () => ({
   useProviders: () => ({ data: { items: [{ id: "aws", display_name: "Amazon Web Services", family: "aws" }] } }),
 }));
+// Not under test here: the GitHub panel's hooks (the identity read fails, so the
+// dialog never leaves its non-GitHub presentation). See NewRequestDialog.github.test.tsx.
+vi.mock("../../api/github", () => ({
+  useGitHubIdentity: () => ({ data: undefined, isLoading: false, isError: true }),
+  useGitHubRepositories: () => ({ data: undefined, isLoading: false, isError: false }),
+  useGitHubTeams: () => ({ data: undefined, isError: false, errorUpdateCount: 0 }),
+  useCreateGitHubRequest: () => ({ mutate: vi.fn(), isPending: false, isError: false, error: null }),
+}));
 vi.mock("../../api/ApiProvider", () => ({
   useMe: () => ({ data: { is_admin: false }, isPending: false, isError: false }),
 }));

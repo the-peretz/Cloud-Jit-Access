@@ -22,7 +22,7 @@ _OPS_REASONS = {
 REQUESTER_REFUSAL_TEXT: dict[str, str] = {
     "lane_user_not_found": (
         "You have no account in the Azure tenant {tenant}, so {role} on subscription {subscription} was not "
-        "granted. Your account there must have the same name as your Acme email, on that tenant's own domain. "
+        "granted. Your account there must have the same name as your work email, on that tenant's own domain. "
         "Ask IT if you need one."
     ),
     "lane_user_not_member": (

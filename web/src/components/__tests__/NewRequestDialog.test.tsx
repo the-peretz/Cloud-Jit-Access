@@ -68,6 +68,14 @@ let meState: { data?: { is_admin: boolean }; isPending: boolean; isError: boolea
   isPending: false,
   isError: false,
 };
+// Not under test here: the GitHub panel's hooks (the identity read fails, so the
+// dialog never leaves its non-GitHub presentation). See NewRequestDialog.github.test.tsx.
+vi.mock("../../api/github", () => ({
+  useGitHubIdentity: () => ({ data: undefined, isLoading: false, isError: true }),
+  useGitHubRepositories: () => ({ data: undefined, isLoading: false, isError: false }),
+  useGitHubTeams: () => ({ data: undefined, isError: false, errorUpdateCount: 0 }),
+  useCreateGitHubRequest: () => ({ mutate: vi.fn(), isPending: false, isError: false, error: null }),
+}));
 vi.mock("../../api/ApiProvider", () => ({
   useMe: () => meState,
 }));

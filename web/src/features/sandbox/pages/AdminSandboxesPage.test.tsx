@@ -11,7 +11,12 @@ import { http, HttpResponse, delay } from "msw";
 import { Route, Routes } from "react-router";
 import { server } from "../../../mocks/server";
 import { API_BASE, setMockIdentity } from "../../../mocks/handlers";
-import { ME_ADMIN_SANDBOX, ME_USER, ME_USER_SANDBOX } from "../../../mocks/data";
+import {
+  ME_ADMIN_SANDBOX,
+  ME_USER,
+  ME_USER_SANDBOX,
+  meWithPermissions,
+} from "../../../mocks/data";
 import { SANDBOX_ADMIN_LEASES, SANDBOX_LEASES, resetSandbox } from "../../../mocks/sandbox";
 import { renderApp } from "../../../test/render";
 import { formatDate, lastNDays } from "../../../lib/time";
@@ -438,5 +443,28 @@ describe("export", () => {
     await userEvent.click(screen.getByRole("button", { name: "Export CSV" }));
     expect(await screen.findByRole("alert")).toBeInTheDocument();
     expect(dl.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("AdminSandboxesPage as a view-only role holder", () => {
+  it("loads the leases with the sandboxes area", async () => {
+    setMockIdentity({ ...meWithPermissions({ sandboxes: "read" }), sandbox: ME_USER_SANDBOX.sandbox! });
+    renderPage();
+    expect(await screen.findByRole("table", { name: /all sandbox leases/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /export csv/i })).toBeInTheDocument();
+  });
+
+  it("renders nothing and asks for nothing with only other areas", async () => {
+    setMockIdentity({
+      ...meWithPermissions({ audit: "read", requests: "read" }),
+      sandbox: ME_USER_SANDBOX.sandbox!,
+    });
+    const tokens = countListRequests();
+    const answered = meAnswered();
+    renderPage();
+    await answered;
+    await act(async () => {});
+    expect(screen.queryByRole("heading", { name: /all sandboxes/i })).not.toBeInTheDocument();
+    expect(tokens).toEqual([]);
   });
 });

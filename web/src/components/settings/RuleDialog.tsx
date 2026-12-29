@@ -23,6 +23,11 @@
 // bare scim_id string for the wire; keeping the full joined shape here keeps
 // this dialog symmetric with the `Rule` type it edits.
 //
+// GITHUB TEAMS STAND ALONE (the server refuses a mixed rule). Choosing them clears the other
+// providers, and choosing anything else clears them. Accounts are then team ids, so crossing that
+// line drops the chosen accounts and permissions, the "All" ticks included: a cloud account id must
+// never be sent as a team, and the admin fills the empty list, which is never widened to "all".
+//
 // PROVIDERS ARE A CHECKBOX GROUP, PERMISSIONS A SEARCHABLE MULTI-SELECT, NOT
 // SINGLE SELECTS — unlike the deleted per-permission policy dialog, a rule can
 // span multiple providers/permissions at once (`Rule.providers`/
@@ -72,14 +77,17 @@ import { Button } from "../ui/button";
 import { focusDialogEntry, handleModalKeyDown, restoreFocus } from "../../lib/modalFocus";
 import { visibleAccountOptions } from "../../lib/accountSearch";
 import { MultiSelectDropdown } from "./MultiSelectDropdown";
-import { nextDraftKey, type DraftRule } from "./ruleDraft";
-import type { RuleAction } from "../../api/types";
-import { SANDBOX_PROVIDER_ID, ruleProviderLabel } from "../../lib/searchParams";
+import { nextDraftKey, teamIdLabel, type DraftRule } from "./ruleDraft";
+import type { GitHubCatalogTeam, RuleAction } from "../../api/types";
+import { GITHUB_TEAM_PROVIDER_ID, SANDBOX_PROVIDER_ID, ruleProviderLabel } from "../../lib/searchParams";
 
 const TITLE_ID = "rule-dialog-title";
 
 /** The permission a sandbox lease is requested under. The backend does not validate it as a permission name. */
 const SANDBOX_PERMISSION = "lease";
+
+/** The only permission of a team rule. */
+const TEAM_PERMISSION = "member";
 
 /** Inline warning: the sandbox lane has no approval rung yet, so a require_approval rule refuses the requester. */
 const SANDBOX_APPROVAL_WARNING =
@@ -114,6 +122,8 @@ export function RuleDialog({
   permissionsByProvider,
   accounts,
   groups,
+  teams,
+  teamsError = false,
   onSubmit,
   onClose,
 }: {
@@ -124,6 +134,9 @@ export function RuleDialog({
   permissionsByProvider: Record<string, string[]>;
   accounts: RuleAccountOption[];
   groups: RuleGroupOption[];
+  /** The published GitHub teams; absent while they load or when the list failed (`teamsError`). */
+  teams?: GitHubCatalogTeam[];
+  teamsError?: boolean;
   onSubmit: (values: DraftRule) => Promise<unknown>;
   onClose: () => void;
 }) {
@@ -158,6 +171,13 @@ export function RuleDialog({
     () => rule?.principal.groups.map((g) => g.scim_id) ?? [],
   );
   const [usersInput, setUsersInput] = useState(() => (rule?.principal.users ?? []).join(", "));
+  const [azureHours, setAzureHours] = useState(String(rule?.azure_max_hours ?? ""));
+  const timedAzureRole =
+    action !== "deny" && !allProviders && !allPermissions &&
+    selectedProviders.some((id) => id.startsWith("azure-")) &&
+    selectedPermissions.some((name) =>
+      ["Owner", "User Access Administrator", "Storage Blob Data Reader", "Key Vault Secrets User"].includes(name),
+    );
   const [enabled, setEnabled] = useState(rule?.enabled ?? true);
 
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -184,34 +204,55 @@ export function RuleDialog({
     return Array.from(new Set(nextProviders.flatMap((p) => permissionsByProvider[p] ?? [])));
   }
 
+  /** Accounts and permissions mean something else on each side of the team line. */
+  function resetScope() {
+    setAllAccounts(false);
+    setSelectedAccounts([]);
+    setAccountSearch("");
+    setSelectedPermissions([]);
+    setAllPermissions(false);
+  }
+
   function toggleProvider(provider: string) {
-    setSelectedProviders((prev) => {
-      const next = prev.includes(provider) ? prev.filter((p) => p !== provider) : [...prev, provider];
-      // A permission selected for a provider that just got unchecked can no
-      // longer be offered — same "clear what the new scope no longer allows"
-      // discipline the deleted per-permission policy dialog's changeProvider
-      // used, generalized to a set. "All permissions" is untouched: it is a
-      // standalone wildcard, not a derived selection, so narrowing providers
-      // never demotes it.
-      const stillOffered = new Set(permissionsOfferedFor(next));
-      setSelectedPermissions((prevPermissions) =>
-        prevPermissions.filter((p) => stillOffered.has(p)),
-      );
-      return next;
-    });
+    const wasTeamRule = selectedProviders.includes(GITHUB_TEAM_PROVIDER_ID);
+    let next: string[];
+    if (selectedProviders.includes(provider)) {
+      next = selectedProviders.filter((p) => p !== provider);
+    } else if (provider === GITHUB_TEAM_PROVIDER_ID) {
+      next = [provider];
+    } else {
+      next = [...selectedProviders.filter((p) => p !== GITHUB_TEAM_PROVIDER_ID), provider];
+    }
+    setSelectedProviders(next);
+    if (wasTeamRule !== next.includes(GITHUB_TEAM_PROVIDER_ID)) {
+      resetScope();
+      return;
+    }
+    // A permission selected for a provider that just got unchecked can no
+    // longer be offered — same "clear what the new scope no longer allows"
+    // discipline the deleted per-permission policy dialog's changeProvider
+    // used, generalized to a set. "All permissions" is untouched: it is a
+    // standalone wildcard, not a derived selection, so narrowing providers
+    // never demotes it.
+    const stillOffered = new Set(permissionsOfferedFor(next));
+    setSelectedPermissions((prevPermissions) =>
+      prevPermissions.filter((p) => stillOffered.has(p)),
+    );
   }
 
   function toggleAllProviders() {
-    setAllProviders((prev) => {
-      const next = !prev;
-      if (!next) {
-        // Narrowing away from the wildcard starts from an empty individual
-        // selection (mirrors the initial "no providers checked" state), so
-        // clear whatever permissions were only reachable through it.
-        setSelectedPermissions([]);
-      }
-      return next;
-    });
+    const next = !allProviders;
+    setAllProviders(next);
+    if (!next) {
+      // Narrowing away from the wildcard starts from an empty individual
+      // selection (mirrors the initial "no providers checked" state), so
+      // clear whatever permissions were only reachable through it.
+      setSelectedPermissions([]);
+    } else if (selectedProviders.includes(GITHUB_TEAM_PROVIDER_ID)) {
+      // "All providers" does not include teams, so the team choice goes.
+      setSelectedProviders(selectedProviders.filter((p) => p !== GITHUB_TEAM_PROVIDER_ID));
+      resetScope();
+    }
   }
 
   /**
@@ -225,6 +266,17 @@ export function RuleDialog({
   // while it is the sole provider; mixed with another provider the two vocabularies no longer line up.
   const soleSandbox =
     !allProviders && selectedProviders.length === 1 && selectedProviders[0] === SANDBOX_PROVIDER_ID;
+  const teamRule = !allProviders && selectedProviders.includes(GITHUB_TEAM_PROVIDER_ID);
+  // `evaluate_ruleset` lets a wildcard-provider deny reach teams, subject to the usual account and
+  // permission match; a wildcard allow never does.
+  const denyReachesTeams =
+    allProviders && allAccounts && (allPermissions || selectedPermissions.includes(TEAM_PERMISSION));
+  const teamsNote =
+    action !== "deny"
+      ? "All providers does not include GitHub teams."
+      : denyReachesTeams
+        ? "A deny rule for All providers also applies to GitHub teams."
+        : null;
   const catalogPermissions = permissionsOfferedFor(allProviders ? providers : selectedProviders);
   const offeredPermissions =
     soleSandbox && !catalogPermissions.includes(SANDBOX_PERMISSION)
@@ -263,8 +315,13 @@ export function RuleDialog({
           (a) => selectedProviders.includes(a.provider) || selectedAccounts.includes(a.account_id),
         )
       : [...accounts, ...danglingAccount];
+  // Blocked teams are not offered. A chosen one, or one no longer listed, stays so a save keeps it.
+  const teamOptions: RuleAccountOption[] = [
+    ...(teams ?? []).filter((t) => !t.blocked || selectedAccounts.includes(t.team_id)).map((t) => t.team_id),
+    ...selectedAccounts.filter((id) => !teams?.some((t) => t.team_id === id)),
+  ].map((id) => ({ account_id: id, label: teamIdLabel(id, teams), provider: GITHUB_TEAM_PROVIDER_ID }));
   const visibleAccounts = visibleAccountOptions(
-    providerScoped,
+    teamRule ? teamOptions : providerScoped,
     accountSearch,
     selectedAccounts,
   );
@@ -274,16 +331,24 @@ export function RuleDialog({
     setValidationError(null);
     setSubmitError(null);
 
+    if (timedAzureRole && (!/^\d+$/.test(azureHours) || Number(azureHours) < 1 || Number(azureHours) > 720)) {
+      setValidationError("Set the Azure maximum to a whole number of hours from 1 to 720.");
+      return;
+    }
     if (!allProviders && selectedProviders.length === 0) {
       setValidationError("Choose at least one provider, or All providers.");
       return;
     }
-    if (!allPermissions && selectedPermissions.length === 0) {
+    if (!teamRule && !allPermissions && selectedPermissions.length === 0) {
       setValidationError("Choose at least one permission, or All permissions.");
       return;
     }
     if (!allAccounts && selectedAccounts.length === 0) {
-      setValidationError("Choose at least one account, or All accounts.");
+      setValidationError(
+        teamRule
+          ? "Choose at least one team, or All teams that can be requested."
+          : "Choose at least one account, or All accounts.",
+      );
       return;
     }
 
@@ -324,7 +389,7 @@ export function RuleDialog({
       description: description.trim() === "" ? null : description.trim(),
       providers: allProviders ? ["*"] : selectedProviders,
       accounts: allAccounts ? ["*"] : selectedAccounts,
-      permissions: allPermissions ? ["*"] : selectedPermissions,
+      permissions: teamRule ? [TEAM_PERMISSION] : allPermissions ? ["*"] : selectedPermissions,
       principal:
         principalMode === "everyone"
           ? { everyone: true, groups: [], users: [] }
@@ -344,6 +409,7 @@ export function RuleDialog({
       // matches-BOTH would turn a targeted agent-only deny into a
       // platform-wide human admin lockout.
       agent_initiated: rule?.agent_initiated,
+      ...(timedAzureRole ? { azure_max_hours: Number(azureHours) } : {}),
       // Preserved from the row being edited, or freshly minted for a
       // brand-new one — NEVER derived from `rule_id` (every unsaved new row
       // shares `rule_id: null`; see ruleDraft.ts).
@@ -454,6 +520,9 @@ export function RuleDialog({
                   </label>
                 ))}
             </div>
+            {providers.includes(GITHUB_TEAM_PROVIDER_ID) && teamsNote && (
+              <p className="mt-2 text-xs text-ink-muted">{teamsNote}</p>
+            )}
             {sandboxNeedsApproval && (
               <p role="status" className="mt-2 rounded-lg border border-status-wait-bd bg-status-wait-bg px-3 py-2 text-xs text-status-wait">
                 {SANDBOX_APPROVAL_WARNING}
@@ -462,7 +531,9 @@ export function RuleDialog({
           </fieldset>
 
           <fieldset>
-            <legend className="mb-1 block text-xs font-medium text-ink-muted">Accounts</legend>
+            <legend className="mb-1 block text-xs font-medium text-ink-muted">
+              {teamRule ? "Teams" : "Accounts"}
+            </legend>
             <label className="mb-2 flex items-center gap-2 text-sm text-ink">
               <input
                 type="checkbox"
@@ -470,7 +541,7 @@ export function RuleDialog({
                 onChange={(e) => setAllAccounts(e.target.checked)}
                 disabled={isSubmitting}
               />
-              <span>All accounts</span>
+              <span>{teamRule ? "All teams that can be requested" : "All accounts"}</span>
             </label>
             {soleSandbox && (
               <p data-testid="sandbox-accounts-suggestion" className="mb-2 text-xs text-ink-muted">
@@ -479,10 +550,17 @@ export function RuleDialog({
             )}
             {!allAccounts && (
               <div className="space-y-2">
+                {teamRule && !teams && (
+                  <p role="status" className="text-xs text-ink-muted">
+                    {teamsError
+                      ? "The team list could not be loaded. Chosen teams are shown by id."
+                      : "Loading teams…"}
+                  </p>
+                )}
                 <input
                   type="text"
-                  placeholder="Name or account ID"
-                  aria-label="Search accounts"
+                  placeholder={teamRule ? "Team name or id" : "Name or account ID"}
+                  aria-label={teamRule ? "Search teams" : "Search accounts"}
                   className="w-full rounded-md border border-border-subtle bg-canvas px-3 py-2 text-sm text-ink"
                   value={accountSearch}
                   onChange={(e) => setAccountSearch(e.target.value)}
@@ -522,31 +600,61 @@ export function RuleDialog({
                 permission.
               </p>
             )}
-            <label className="mb-2 flex items-center gap-2 text-sm text-ink">
-              <input
-                type="checkbox"
-                checked={allPermissions}
-                onChange={(e) => setAllPermissions(e.target.checked)}
-                disabled={isSubmitting}
-              />
-              <span>All permissions</span>
-            </label>
-            {!allPermissions && (
-              <MultiSelectDropdown
-                options={offeredPermissions.map((permission) => ({
-                  value: permission,
-                  label: permission,
-                }))}
-                selected={selectedPermissions}
-                onChange={setSelectedPermissions}
-                placeholder="Search permissions"
-                ariaLabel="Permissions"
-                disabled={isSubmitting}
-                emptyText="Choose a provider to see its permissions."
-              />
+            {teamRule ? (
+              <p className="text-xs text-ink-muted">
+                {`Team rules always use the ${TEAM_PERMISSION} permission.`}
+              </p>
+            ) : (
+              <>
+                <label className="mb-2 flex items-center gap-2 text-sm text-ink">
+                  <input
+                    type="checkbox"
+                    checked={allPermissions}
+                    onChange={(e) => setAllPermissions(e.target.checked)}
+                    disabled={isSubmitting}
+                  />
+                  <span>All permissions</span>
+                </label>
+                {!allPermissions && (
+                  <MultiSelectDropdown
+                    options={offeredPermissions.map((permission) => ({
+                      value: permission,
+                      label: permission,
+                    }))}
+                    selected={selectedPermissions}
+                    onChange={setSelectedPermissions}
+                    placeholder="Search permissions"
+                    ariaLabel="Permissions"
+                    disabled={isSubmitting}
+                    emptyText="Choose a provider to see its permissions."
+                  />
+                )}
+              </>
             )}
           </fieldset>
 
+          {timedAzureRole && (
+            <div>
+              <label htmlFor="azure-hours" className="block text-sm font-medium text-ink">
+                Maximum hours for Azure access
+              </label>
+              <input
+                id="azure-hours"
+                type="number"
+                min={1}
+                max={720}
+                step={1}
+                required
+                value={azureHours}
+                onChange={(event) => setAzureHours(event.target.value)}
+                className="mt-1 w-28 rounded-md border border-border-subtle bg-canvas px-3 py-2 text-sm"
+              />
+              <p className="mt-1 text-xs text-ink-muted">
+                Applies to Owner, User Access Administrator, Storage Blob Data Reader and Key Vault Secrets User.
+                A shorter request or workflow takes precedence. Expiry cannot undo access granted to others.
+              </p>
+            </div>
+          )}
           <fieldset>
             <legend className="mb-1 block text-xs font-medium text-ink-muted">Principal</legend>
             <div className="space-y-2">

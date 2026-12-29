@@ -128,6 +128,29 @@ describe("ScimProvisioningSection", () => {
       expect(within(table).getAllByText(SCIM_TOKENS[0].created_by).length).toBeGreaterThan(0);
     });
 
+    it("shows the SCIM token's last use, and Never for an unused token", async () => {
+      renderApp(<ScimProvisioningSection />);
+      const table = await findTokenTable();
+      expect(within(table).getByRole("columnheader", { name: "Last used" })).toBeInTheDocument();
+      const used = await within(table).findByText(SCIM_TOKENS[0].token_id);
+      // tok-1 was last used an hour before the fixture loaded.
+      expect(within(used.closest("tr")!).getByText(/hour/i)).toBeInTheDocument();
+      const unused = within(table).getByText(SCIM_TOKENS[1].token_id).closest("tr")!;
+      expect(within(unused).getByText("Never")).toBeInTheDocument();
+    });
+
+    it("renders Never when last_used is null on a live token", async () => {
+      server.use(
+        http.get(`${API_BASE}/v1/scim-tokens`, () =>
+          HttpResponse.json({ items: [{ ...SCIM_TOKENS[0], last_used: null }] }),
+        ),
+      );
+      renderApp(<ScimProvisioningSection />);
+      const table = await findTokenTable();
+      const row = (await within(table).findByText(SCIM_TOKENS[0].token_id)).closest("tr")!;
+      expect(within(row).getByText("Never")).toBeInTheDocument();
+    });
+
     // THE "shown once" GUARANTEE, at the list. Even right after a mint — when
     // the plaintext is still reachable from this component's own mutation
     // result — no row may render it.

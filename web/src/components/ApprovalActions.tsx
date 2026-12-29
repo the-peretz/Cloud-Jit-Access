@@ -4,8 +4,9 @@
 // once PER ROW (each instance owns its own useApproveRequest/useDenyRequest,
 // so one row's pending mutation never disables another row's buttons).
 //
-// ADMIN-GATING DECISION (see task-10-report.md for the full rationale): gated
-// on `useMe().data?.is_admin` ONLY. There is deliberately NO client-side
+// GATING: admins and console `requests` editors (`canEdit`). A non-admin is not
+// offered Approve on their own request (the server refuses it as
+// `self_approval`); Deny stays. There is deliberately NO client-side
 // status gate — the backend's permitted-transition set (approve from
 // pending/failed/processing/+in-flight-resume; deny from
 // {pending, failed}) is derived from a DynamoDB ConditionExpression, and
@@ -20,12 +21,21 @@ import { Button } from "./ui/button";
 import { DenyReasonDialog } from "./DenyReasonDialog";
 import { useApproveRequest } from "../hooks/useApproveRequest";
 import { useMe } from "../api/ApiProvider";
-import { actionErrorHint, reconcileOnActionError, errorCode, errorRequestId } from "../lib/adminActionError";
+import {
+  actionErrorHint,
+  reconcileOnActionError,
+  errorCode,
+  errorRequestId,
+  isSelfApproval,
+} from "../lib/adminActionError";
+import { canEdit } from "../lib/consolePermissions";
+import { sameEmail } from "../lib/email";
 import type { RequestRecord } from "../api/types";
 
 export function ApprovalActions({ request }: { request: RequestRecord }) {
   const me = useMe();
-  const isAdmin = me.data?.is_admin ?? false;
+  const mayAct = canEdit(me.data, "requests");
+  const ownByRole = !me.data?.is_admin && sameEmail(me.data?.email, request.requester);
 
   const { mutate: approve, isPending: approvePending, isError: approveIsError, error: approveError } =
     useApproveRequest();
@@ -33,11 +43,11 @@ export function ApprovalActions({ request }: { request: RequestRecord }) {
   const queryClient = useQueryClient();
   const [denyOpen, setDenyOpen] = useState(false);
 
-  // Nothing renders for a non-admin, or while identity is still resolving —
+  // Nothing renders for anyone else, or while identity is still resolving —
   // the API is the real authority (403 either way), but flashing the
   // controls on and immediately off while `/v1/me` loads is worse than a
   // brief absence.
-  if (!isAdmin) return null;
+  if (!mayAct) return null;
 
   const approveErrorId = `approve-error-${request.request_id}`;
 
@@ -51,17 +61,19 @@ export function ApprovalActions({ request }: { request: RequestRecord }) {
   return (
     <div className="flex flex-col items-start gap-1">
       <div className="flex gap-2">
-        <Button
-          size="sm"
-          variant="approve"
-          aria-label={`Approve request ${request.request_id}`}
-          aria-describedby={approveIsError ? approveErrorId : undefined}
-          onClick={handleApprove}
-          disabled={approvePending}
-          aria-busy={approvePending}
-        >
-          {approvePending ? "Approving…" : "Approve"}
-        </Button>
+        {!ownByRole && (
+          <Button
+            size="sm"
+            variant="approve"
+            aria-label={`Approve request ${request.request_id}`}
+            aria-describedby={approveIsError ? approveErrorId : undefined}
+            onClick={handleApprove}
+            disabled={approvePending}
+            aria-busy={approvePending}
+          >
+            {approvePending ? "Approving…" : "Approve"}
+          </Button>
+        )}
         <Button
           size="sm"
           variant="destructive"
@@ -77,10 +89,16 @@ export function ApprovalActions({ request }: { request: RequestRecord }) {
           {actionErrorHint(approveError) && (
             <span className="mr-1 font-medium">{actionErrorHint(approveError)}</span>
           )}
-          {errorCode(approveError) && <span className="font-mono">{errorCode(approveError)}</span>}
-          {errorCode(approveError) && ": "}
+          {!isSelfApproval(errorCode(approveError)) && errorCode(approveError) && (
+            <>
+              <span className="font-mono">{errorCode(approveError)}</span>
+              {": "}
+            </>
+          )}
           {approveError instanceof Error ? approveError.message : "Something went wrong."}
-          {errorRequestId(approveError) && ` (ref: ${errorRequestId(approveError)})`}
+          {!isSelfApproval(errorCode(approveError)) &&
+            errorRequestId(approveError) &&
+            ` (ref: ${errorRequestId(approveError)})`}
         </p>
       )}
 

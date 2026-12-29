@@ -19,7 +19,7 @@ import {
   setMockIdentity,
 } from "../mocks/handlers";
 import { API_KEYS, ME_ADMIN, ME_USER, meWithPermissions } from "../mocks/data";
-import type { ConsoleArea } from "../api/types";
+import type { SettingsArea } from "../api/types";
 import { SettingsPage } from "./Settings";
 
 beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
@@ -147,6 +147,71 @@ describe("SettingsPage", () => {
       // key-1 has a real last_used and must not also say Never.
       const usedRow = within(body.getByText("ci-bot@example.org").closest("tr")!);
       expect(usedRow.queryByText(/never/i)).not.toBeInTheDocument();
+    });
+
+    function keysOverride(keys: Record<string, unknown>[]) {
+      server.use(http.get(`${API_BASE}/v1/api-keys`, () => HttpResponse.json({ api_keys: keys })));
+    }
+    const BASE_KEY = {
+      key_id: "key-x",
+      owner_email: "x@example.com",
+      scopes: ["audit:read"],
+      created_at: "2026-08-01T09:00:00+00:00",
+      revoked: false,
+    };
+
+    it("shows an Expires column and Active for an unexpired key", async () => {
+      asAdmin();
+      renderApp(<SettingsPage />, { route: "/settings" });
+      const body = await findTableBody();
+      const table = screen.getByRole("table", { name: /api keys/i });
+      expect(within(table).getByRole("columnheader", { name: "Expires" })).toBeInTheDocument();
+      const row = within(body.getByText("ci-bot@example.org").closest("tr")!);
+      expect(row.getByText("Active")).toBeInTheDocument();
+      expect(row.queryByText("Expired")).not.toBeInTheDocument();
+    });
+
+    it("labels a key whose expires_at has passed as Expired", async () => {
+      asAdmin();
+      keysOverride([{ ...BASE_KEY, last_used: null, expires_at: "2026-08-02T09:00:00+00:00" }]);
+      renderApp(<SettingsPage />, { route: "/settings" });
+      const body = await findTableBody();
+      const row = within(body.getByText("x@example.com").closest("tr")!);
+      expect(row.getByText("Expired")).toBeInTheDocument();
+      expect(row.queryByText("Active")).not.toBeInTheDocument();
+    });
+
+    it("labels a key with no expires_at as Expired (fail closed)", async () => {
+      asAdmin();
+      keysOverride([{ ...BASE_KEY, last_used: null }]);
+      renderApp(<SettingsPage />, { route: "/settings" });
+      const body = await findTableBody();
+      const row = within(body.getByText("x@example.com").closest("tr")!);
+      expect(row.getByText("Expired")).toBeInTheDocument();
+      expect(row.queryByText("Active")).not.toBeInTheDocument();
+    });
+
+    it("renders Never when last_used is absent from the record", async () => {
+      asAdmin();
+      keysOverride([{ ...BASE_KEY, expires_at: "2999-01-01T00:00:00+00:00" }]);
+      renderApp(<SettingsPage />, { route: "/settings" });
+      const body = await findTableBody();
+      const row = within(body.getByText("x@example.com").closest("tr")!);
+      expect(row.getByText("Never")).toBeInTheDocument();
+      expect(row.queryByText("—")).not.toBeInTheDocument();
+    });
+
+    it("shows the expiry in the minted-key panel", async () => {
+      asAdmin();
+      renderApp(<SettingsPage />, { route: "/settings" });
+      await screen.findByRole("table", { name: /api keys/i });
+      await userEvent.click(screen.getByRole("button", { name: /new api key|create api key/i }));
+      const dialog = await screen.findByRole("dialog");
+      expect(within(dialog).getByText(/keys expire 90 days after creation/i)).toBeInTheDocument();
+      await userEvent.type(within(dialog).getByLabelText(/owner email/i), "new-owner@example.com");
+      await userEvent.click(within(dialog).getByLabelText("audit:read"));
+      await userEvent.click(within(dialog).getByRole("button", { name: /create key/i }));
+      expect(await within(dialog).findByText(/^Expires /)).toBeInTheDocument();
     });
 
     it("renders scopes as badges", async () => {
@@ -330,9 +395,9 @@ describe("SettingsPage", () => {
       ["rules", () => screen.findByRole("heading", { name: "Access rules" })],
       ["scim_tokens", () => screen.findByRole("heading", { name: "Identity provisioning" })],
       ["account_sync", () => screen.findByRole("heading", { name: "Cloud account sync" })],
-    ] as const satisfies readonly (readonly [ConsoleArea, () => Promise<HTMLElement>])[];
+    ] as const satisfies readonly (readonly [SettingsArea, () => Promise<HTMLElement>])[];
 
-    function sectionPresent(area: ConsoleArea): boolean {
+    function sectionPresent(area: SettingsArea): boolean {
       switch (area) {
         case "api_keys":
           return screen.queryByRole("table", { name: /api keys/i }) !== null;
@@ -345,7 +410,8 @@ describe("SettingsPage", () => {
       }
     }
 
-    const WRITE_CONTROLS: Record<ConsoleArea, () => HTMLElement[]> = {
+    // `SettingsArea`, not `ConsoleArea`: view areas have no Settings section.
+    const WRITE_CONTROLS: Record<SettingsArea, () => HTMLElement[]> = {
       api_keys: () => [
         ...screen.queryAllByRole("button", { name: "New API key" }),
         ...screen.queryAllByRole("button", { name: "Revoke" }),

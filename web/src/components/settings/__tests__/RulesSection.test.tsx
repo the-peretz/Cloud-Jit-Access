@@ -16,7 +16,7 @@ import { http, HttpResponse, delay } from "msw";
 import { renderApp } from "../../../test/render";
 import { server } from "../../../mocks/server";
 import { API_BASE, resetRuleset, setMockIdentity } from "../../../mocks/handlers";
-import { ADMIN_PERMISSIONS, ME_ADMIN, ME_USER, RULESET } from "../../../mocks/data";
+import { ADMIN_PERMISSIONS, GITHUB_TEAM_CATALOG, ME_ADMIN, ME_USER, RULESET } from "../../../mocks/data";
 import { RulesSection, moveRule } from "../RulesSection";
 
 beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
@@ -864,7 +864,107 @@ describe("RulesSection", () => {
     const dialog = await screen.findByRole("dialog");
     const providersFieldset = within(dialog).getByRole("group", { name: "Providers" });
     const labels = Array.from(providersFieldset.querySelectorAll("label span")).map((span) => span.textContent);
-    expect(labels).toEqual(["All providers", "aws", "tencent", "alicloud", "aws-gov", "github", "AWS sandbox (lease)"]);
+    expect(labels).toEqual(["All providers", "aws", "tencent", "alicloud", "aws-gov", "github", "GitHub teams", "AWS sandbox (lease)"]);
     expect(within(providersFieldset).getAllByRole("checkbox", { name: "github" })).toHaveLength(1);
+  });
+});
+
+// --- GitHub team rules -------------------------------------------------------
+describe("RulesSection: GitHub team rules", () => {
+  const CATALOG = `${API_BASE}/v1/github/team-catalog`;
+  // The first team is open, the second blocked; "999" is in no list.
+  const [open, blocked] = [GITHUB_TEAM_CATALOG.teams[0]!, GITHUB_TEAM_CATALOG.teams[1]!];
+  const teamRule = {
+    ...RULESET.rules[0]!,
+    rule_id: "rule-team",
+    description: "Teams for everyone",
+    providers: ["github-team"],
+    accounts: ["999", blocked.team_id, open.team_id],
+    permissions: ["member"],
+    principal: { everyone: true, groups: [], users: [] },
+  };
+  const names = `999 (not in the team list), ${blocked.team_id} (cannot be requested), ${open.name}`;
+  const ids = `999, ${blocked.team_id}, ${open.team_id}`;
+
+  function serveRules(rules = [teamRule, RULESET.rules[0]!]) {
+    server.use(http.get(`${API_BASE}/v1/rules`, () => HttpResponse.json({ ...RULESET, rules })));
+  }
+
+  const row = async (text: string) => (await screen.findByText(text)).closest("tr") as HTMLElement;
+
+  it("shows a team rule's teams by name, and a missing or blocked one by id with a note", async () => {
+    serveRules();
+    renderApp(<RulesSection />);
+
+    const teamRow = await row("Teams for everyone");
+    expect(await within(teamRow).findByText(names)).toBeInTheDocument();
+    expect(within(teamRow).getByText("GitHub teams")).toBeInTheDocument();
+  });
+
+  it("shows * on a team rule as all teams that can be requested", async () => {
+    serveRules([{ ...teamRule, accounts: ["*"] }]);
+    renderApp(<RulesSection />);
+
+    expect(await screen.findByText("All teams that can be requested")).toBeInTheDocument();
+  });
+
+  it("saving a team rule unchanged in the dialog leaves the draft clean", async () => {
+    serveRules();
+    const user = userEvent.setup();
+    renderApp(<RulesSection />);
+    const teamRow = await row("Teams for everyone");
+    await within(teamRow).findByText(names);
+    await waitFor(() => expect(within(teamRow).getByRole("button", { name: /edit/i })).toBeEnabled());
+
+    await user.click(within(teamRow).getByRole("button", { name: /edit/i }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: /save rule/i }));
+
+    expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
+  });
+
+  it("offers GitHub teams in a new rule", async () => {
+    const user = userEvent.setup();
+    renderApp(<RulesSection />);
+    const newRule = await screen.findByRole("button", { name: /new rule/i });
+    await waitFor(() => expect(newRule).toBeEnabled());
+
+    await user.click(newRule);
+    const dialog = screen.getByRole("dialog");
+    await user.click(await within(dialog).findByRole("checkbox", { name: "GitHub teams" }));
+
+    expect(await within(dialog).findByRole("checkbox", { name: open.name })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["is still loading", async () => { await delay("infinite"); return new HttpResponse(null); }],
+    ["fails", () => HttpResponse.json({ code: "github_catalog_unavailable" }, { status: 503 })],
+  ])("keeps every rule editable while the team list %s", async (_how, resolver) => {
+    serveRules();
+    server.use(http.get(CATALOG, resolver));
+    const user = userEvent.setup();
+    renderApp(<RulesSection />);
+
+    const teamRow = await row("Teams for everyone");
+    expect(within(teamRow).getByText(ids)).toBeInTheDocument();
+    const newRule = screen.getByRole("button", { name: /new rule/i });
+    await waitFor(() => expect(newRule).toBeEnabled());
+    await user.click(within(await row(RULESET.rules[0]!.description!)).getByRole("button", { name: /edit/i }));
+    const dialog = screen.getByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: /save rule/i }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument();
+  });
+
+  it("does not ask for the team list for a read-only viewer, who sees team ids", async () => {
+    serveRules();
+    const paths: string[] = [];
+    server.events.on("request:start", ({ request }) => paths.push(new URL(request.url).pathname));
+    renderApp(<RulesSection readOnly />);
+
+    const teamRow = await row("Teams for everyone");
+    expect(within(teamRow).getByText(ids)).toBeInTheDocument();
+    expect(paths.some((path) => path.endsWith("/v1/rules"))).toBe(true);
+    expect(paths.some((path) => path.endsWith("/v1/github/team-catalog"))).toBe(false);
+    server.events.removeAllListeners();
   });
 });

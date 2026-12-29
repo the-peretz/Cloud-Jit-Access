@@ -107,8 +107,21 @@ export function repositoryUrl(row: {
   if (!owner || !name) return null;
   // Encoded per segment: the slash separator is structural and must survive,
   // but nothing inside a segment may introduce further path structure.
-  return `${GITHUB_WEB_ORIGIN}/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+  return githubRepositoryUrl(owner, name);
 }
+
+/**
+ * The repository URL from catalog `organization_login` + `repository_name`.
+ * Null unless both are non-empty; each segment is encoded so nothing inside
+ * one can add path structure.
+ */
+export function githubRepositoryUrl(organization: string | null, name: string | null): string | null {
+  if (!organization || !name) return null;
+  return `${GITHUB_WEB_ORIGIN}/${encodeURIComponent(organization)}/${encodeURIComponent(name)}`;
+}
+
+/** Shared by the request dialog and the "My GitHub requests" list: only an operator can fix the SAML link. */
+export const GITHUB_IDENTITY_UNRESOLVED_HINT = "Ask an operator to check your GitHub SAML link.";
 
 /**
  * The three preflight states, surfaced DISTINCTLY.
@@ -180,4 +193,22 @@ export function targetCell(row: RequestRecord | Grant): {
     id: row.account_id,
     href: repositoryUrl(row),
   };
+}
+
+/** The human label for a GitHub request status (the my-requests list and the created notice). */
+const GITHUB_STATUS_LABELS: Record<string, string> = {
+  awaiting_approval: "Awaiting approval",
+  approved_dispatching: "Approved, applying",
+  granted: "Granted",
+  no_change: "Already had access",
+  not_granted: "Not granted",
+  unconfirmed: "Confirming",
+  denied: "Denied",
+  expired: "Expired",
+  access_ended: "Ended",
+  awaiting_submit: "Awaiting submit",
+};
+
+export function githubStatusLabel(status: string): string {
+  return GITHUB_STATUS_LABELS[status] ?? status.replace(/_/g, " ");
 }

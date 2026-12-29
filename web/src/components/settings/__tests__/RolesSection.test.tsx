@@ -276,3 +276,19 @@ describe("Roles section on the Settings page", () => {
     expect(screen.queryByRole("heading", { name: "Roles" })).toBeNull();
   });
 });
+
+describe("RolesSection view-only areas", () => {
+  it("names them in the access summary", async () => {
+    setMockIdentity(ME_ADMIN);
+    server.use(
+      http.get(`${API_BASE}/v1/console-roles`, () =>
+        HttpResponse.json({
+          ...CONSOLE_ROLES_DOC,
+          roles: [{ ...CONSOLE_ROLES_DOC.roles[0], permissions: { audit: "read", requests: "read" } }],
+        }),
+      ),
+    );
+    renderApp(<RolesSection />);
+    expect(await screen.findByText("Audit log: Read, Requests and grants: Read")).toBeInTheDocument();
+  });
+});
