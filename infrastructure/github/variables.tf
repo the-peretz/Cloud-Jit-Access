@@ -20,7 +20,7 @@ variable "repository" {
 
 variable "reviewer_ids" {
   type        = set(number)
-  description = "One to six independent distribution reviewers by numeric GitHub user ID."
+  description = "One to six independent deployment reviewers by numeric GitHub user ID."
   nullable    = false
   validation {
     condition = (
@@ -41,6 +41,13 @@ variable "distribution_enabled" {
 variable "solo_maintainer" {
   type        = bool
   description = "Allow merging a checked pull request without independent branch approval."
+  default     = false
+  nullable    = false
+}
+
+variable "manage_release_environments" {
+  type        = bool
+  description = "Manage release, recovery and image publication environments and their main branch policies."
   default     = false
   nullable    = false
 }

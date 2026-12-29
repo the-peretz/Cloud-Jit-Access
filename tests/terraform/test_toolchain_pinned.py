@@ -55,3 +55,30 @@ def test_dev_requirements_pin_httpx_and_pre_commit():
 
     for pin in ("httpx==0.29.0", "pre-commit==4.7.0"):
         assert pin in text, pin
+
+
+def test_cryptography_pin_satisfies_installed_alibaba_sdk():
+    from importlib.metadata import requires, version
+
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    installed = version("cryptography")
+    assert f"cryptography=={installed}" in (REPO_ROOT / "requirements.txt").read_text().splitlines()
+    rules = [Requirement(line) for line in requires("alibabacloud-tea-openapi") or ()]
+    active = [
+        rule
+        for rule in rules
+        if canonicalize_name(rule.name) == "cryptography" and (rule.marker is None or rule.marker.evaluate())
+    ]
+    assert active, "Review the cryptography pin if the Alibaba SDK removes its requirement"
+    for rule in active:
+        assert rule.specifier and installed in rule.specifier, f"cryptography {installed} must satisfy {rule}"
+
+
+def test_web_build_uses_typescript_7():
+    import json
+
+    package = json.loads((REPO_ROOT / "web/package.json").read_text())
+    assert package["devDependencies"]["typescript"].startswith("7.")
+    assert package["scripts"]["build"].startswith("tsc -b && ")

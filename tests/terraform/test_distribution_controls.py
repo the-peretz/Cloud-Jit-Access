@@ -57,6 +57,7 @@ def test_controls_only_adopt_existing_repository():
     assert 'full_name = "${var.owner}/${var.repository}"' in source
     assert "token" not in source
     assert set(re.findall(r'resource "([^"]+)"', source)) == {
+        "github_repository_vulnerability_alerts",
         "github_branch_protection", "github_repository_environment",
         "github_repository_environment_deployment_policy", "github_actions_variable",
     }
@@ -74,3 +75,33 @@ def test_validation_runs_locally_and_in_ci():
     assert "make github-check" in workflow
     for operation in ("fmt -check", "init -backend=false -input=false -lockfile=readonly", "validate", "test"):
         assert f"terraform -chdir=infrastructure/github {operation}" in commands
+
+
+def test_release_environment_inventory_matches_workflows():
+    names = set()
+    for path in (GH / "workflows").glob("*.y*ml"):
+        workflow = config(path)
+        for job in workflow["jobs"].values():
+            if "environment" not in job:
+                continue
+            assert set(workflow["on"]) == {"workflow_dispatch"}
+            environment = job["environment"]
+            if isinstance(environment, dict):
+                environment = environment["name"]
+            if environment.startswith("${{"):
+                choices = re.fullmatch(r"\$\{\{ .* && '([^']+)' \|\| '([^']+)' \}\}", environment)
+                assert choices, path
+                names.update(choices.groups())
+            else:
+                names.add(environment)
+
+    names.remove("distribution")
+    assert names == {
+        "production", "github-jit-production", "rollback-production",
+        "emergency-production", "image-publication",
+    }
+    source = (TF / "main.tf").read_text()
+    inventory = re.search(r"release_environments\s*=\s*toset\(\[([^]]+)\]", source)
+    assert inventory and set(re.findall(r'"([^"]+)"', inventory[1])) == names
+    image = config(GH / "workflows/image.yml")["jobs"]["publish"]
+    assert "vars.IMAGE_PUBLISH_ENABLED == 'true'" in image["if"]

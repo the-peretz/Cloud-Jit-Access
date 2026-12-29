@@ -2,6 +2,27 @@
 
 This workflow publishes a source ZIP and a signed Linux amd64 Lambda image. Private ECR promotion, deployment and AWS credentials stay separate.
 
+## Prepare an unsigned local candidate
+
+Use Python 3.11 or newer, Git, Docker with BuildKit and Trivy from the repository root. Verify the full reviewed HEAD commit independently. Choose a new directory under an existing parent outside the repository. Allow network access for build dependencies and scanner databases.
+
+```bash
+set -euo pipefail
+sha=FULL_REVIEWED_HEAD_SHA
+version=v0.1.0-rc.1
+out="$HOME/project-$version"
+python3 -m scripts.candidate --version "$version" --sha "$sha" --output "$out"
+(
+  cd "$out"
+  shasum -a 256 -c SHA256SUMS
+  cat provenance.json
+)
+```
+
+The build runs in a temporary extraction of the committed ZIP, excluding local edits and untracked files. Docker exports directly to `image.tar` without assigning a tag. Trivy rejects HIGH or CRITICAL findings and scanner errors. A successful run writes checksums for the ZIP, image configuration digest (`config`), saved image, SPDX inventory and provenance. Check the recorded commit and version against the review. Discard incomplete output after any failure and choose a fresh path for another attempt.
+
+These unsigned checksums detect local changes. The candidate command never creates a Git tag, pushes, signs, deploys or performs a pilot. Stable publication remains blocked pending protected main review, passing checks on that exact SHA, real private pilot evidence and independent environment approval. Follow the steps below using a stable version. Never upload the local bundle as a stable release.
+
 ## Enable after review
 
 1. Protect `main` with required reviews, a successful Offline checks workflow and restricted pushes. Review changes to the workflow, distribution scripts, Dockerfile and dependencies. Restrict creation and changes of `v*` tags to the release process. Allow the workflow to create release tags.

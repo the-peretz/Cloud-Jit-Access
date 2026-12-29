@@ -76,8 +76,9 @@ def image_config(path, sha):
     return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
-def build(path, sha):
+def build(path, sha, *, export_only=False):
     tag = f"lambda:sha-{sha}"
+    target = ("--output", f"type=docker,dest={path}/image.tar") if export_only else ("-t", tag)
     run(
         "docker",
         "build",
@@ -86,11 +87,11 @@ def build(path, sha):
         "--provenance=false",
         "--build-arg",
         f"GIT_SHA={sha}",
-        "-t",
-        tag,
+        *target,
         ".",
     )
-    run("docker", "save", "-o", path / "image.tar", tag)
+    if not export_only:
+        run("docker", "save", "-o", path / "image.tar", tag)
     (path / "config").write_text(image_config(path / "image.tar", sha))
     scan = (
         "trivy",

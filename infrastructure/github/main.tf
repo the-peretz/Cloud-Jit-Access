@@ -28,6 +28,11 @@ data "github_repository" "target" {
   }
 }
 
+resource "github_repository_vulnerability_alerts" "main" {
+  repository = data.github_repository.target.name
+  enabled    = true
+}
+
 resource "github_branch_protection" "main" {
   repository_id       = data.github_repository.target.node_id
   pattern             = "main"
@@ -73,4 +78,40 @@ resource "github_actions_variable" "distribution" {
   variable_name = "DISTRIBUTION_ENABLED"
   value         = tostring(var.distribution_enabled)
   depends_on    = [github_branch_protection.main, github_repository_environment_deployment_policy.main]
+}
+
+locals {
+  release_environments = toset([
+    "production",
+    "github-jit-production",
+    "rollback-production",
+    "emergency-production",
+    "image-publication",
+  ])
+}
+
+resource "github_repository_environment" "release" {
+  for_each = var.manage_release_environments ? local.release_environments : toset([])
+
+  repository          = data.github_repository.target.name
+  environment         = each.key
+  prevent_self_review = true
+  can_admins_bypass   = false
+
+  reviewers {
+    users = var.reviewer_ids
+  }
+
+  deployment_branch_policy {
+    protected_branches     = false
+    custom_branch_policies = true
+  }
+}
+
+resource "github_repository_environment_deployment_policy" "release" {
+  for_each = github_repository_environment.release
+
+  repository     = data.github_repository.target.name
+  environment    = each.value.environment
+  branch_pattern = "main"
 }

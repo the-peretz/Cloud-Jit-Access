@@ -1,8 +1,6 @@
-// web/eslint.config.js — ESLint 9 flat config.
 import js from "@eslint/js";
 import globals from "globals";
-import tseslint from "@typescript-eslint/eslint-plugin";
-import tsparser from "@typescript-eslint/parser";
+import { tseslint, tsparser } from "@cloud-access/lint";
 import reactHooks from "eslint-plugin-react-hooks";
 
 // Minimal vitest globals (test/expect API surface used in this repo).
