@@ -30,7 +30,7 @@ Imagine a developer needs to inspect a failed deployment in a staging account. T
 
 ## Identity and directory management
 
-Administrators can use **Identity & access** to test an approved OIDC provider before activating it, issue and revoke SCIM tokens, and search synchronized users and group memberships. Terraform provides the initial sign-in configuration and controls which issuers the console can use.
+Administrators can use **Identity & access** to test an approved OIDC provider before activating it, issue and revoke SCIM tokens, and search synchronized users and group memberships. Delegate [eight console areas](docs/wiki/Policy-and-identity.md#delegate-console-access) independently and [rotate API keys](docs/wiki/Agents-and-API.md#api-key-rotation) within 90 days. Terraform provides the initial sign-in configuration and controls which issuers the console can use.
 
 [Connect your identity provider](docs/wiki/Identity-setup.md) · [Review policy rules](docs/wiki/Policy-and-identity.md)
 
@@ -41,11 +41,12 @@ Administrators can use **Identity & access** to test an approved OIDC provider b
 | AWS and AWS GovCloud | Identity Center assignments with separate partition configuration |
 | Tencent Cloud and Alibaba Cloud | Workforce access through CAM and Cloud SSO, plus optional agent roles |
 | Google Cloud and Oracle Cloud | Dedicated provider workers using Google federation and Oracle identity groups |
-| GitHub, experimental | Temporary repository roles through a dedicated GitHub App |
+| Microsoft Azure | Subscription roles for Primary, Dev and Research through one federated executor |
+| GitHub, experimental | Multi-organization repository roles and temporary team membership through GitHub Apps |
 | AWS sandbox | Account leases with a separate cleanup lifecycle |
 | REST API and Model Context Protocol (MCP) | Account and role discovery, requests, status checks and scoped agent access |
 
-The platform starts with provider intake disabled and a deny-by-default access policy. Choose the integrations you need using the [provider guide](docs/wiki/Providers.md). GitHub has its own repository catalog and rollout controls.
+The platform starts with provider intake disabled and a deny-by-default access policy. Choose the integrations you need using the [provider guide](docs/wiki/Providers.md). See the [Azure federation guide](infrastructure/vendors/azure/README.md), [GitHub rollout](docs/wiki/Providers.md#github-repository-and-team-access) and [tenant and team walkthroughs](docs/wiki/Request-and-review.md#try-a-tenant-or-organization-request).
 
 ## Architecture
 

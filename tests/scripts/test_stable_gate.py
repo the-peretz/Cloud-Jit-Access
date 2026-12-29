@@ -21,7 +21,7 @@ CONTEXT = {
     "VERSION": "v1.2.3",
 }
 CHECKS = "protected_main passing_checks security_review isolated_install oidc scim slack recovery rollback teardown"
-PROVIDERS = "aws aws-gov tencent alicloud gcp oci github"
+PROVIDERS = "aws aws-gov tencent alicloud gcp oci azure-primary azure-dev azure-research github github-team"
 
 
 def timestamp(hours=0):
@@ -71,6 +71,9 @@ def test_dry_run(evidence):
     assert result.returncode == 0, result.stderr
     assert evidence["report_sha256"] not in result.stdout + result.stderr
     template = (ROOT / "examples/production-evidence.json").read_text()
+    assert json.loads(template)["providers"] == {
+        provider: dict(grant=False, expiry=False, revocation=False) for provider in PROVIDERS.split()
+    }
     assert run_gate(template).returncode == 1
     duplicate = '{"version":"private-value",' + json.dumps(evidence)[1:]
     for raw in ["", "private-value", duplicate, "[]", "null", "[" * 2000]:
@@ -100,8 +103,9 @@ def test_required_checks(evidence, key):
 def test_required_provider_results(evidence, key):
     results = evidence["providers"][key]
     for action in results:
-        evidence["providers"][key] = {**results, action: 1}
-        reject(evidence)
+        for invalid in (False, 1):
+            evidence["providers"][key] = {**results, action: invalid}
+            reject(evidence)
         evidence["providers"][key] = {k: True for k in results if k != action}
         reject(evidence)
     del evidence["providers"][key]

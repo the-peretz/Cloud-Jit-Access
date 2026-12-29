@@ -14,6 +14,7 @@ FLAG = "platform.kill_switch_selftest"
 
 
 def test_health_is_fresh_scoped_and_redacted(monkeypatch):
+    monkeypatch.setenv("GITHUB_ORGANIZATIONS", "1:example")
     rows = [
         dict(provider="aws", at=NOW.isoformat(), status="completed", details={"token": "private"}),
         dict(provider="oci", at=NOW.isoformat(), status="failed"),
@@ -22,7 +23,7 @@ def test_health_is_fresh_scoped_and_redacted(monkeypatch):
     ]
     monkeypatch.setattr(ops, "account_sync_status", lambda: {"providers": rows})
     client = Mock()
-    client.get_item.return_value = {"Item": {"published_at": {"S": NOW.isoformat()}}}
+    client.get_item.return_value = {"Item": {"organization_id": {"S": "1"}, "published_at": {"S": NOW.isoformat()}}}
     read = Mock(
         side_effect=[
             {"ok": True, "kill_switch_selftest": False, "extra": "private"},
@@ -43,6 +44,9 @@ def test_health_is_fresh_scoped_and_redacted(monkeypatch):
         "aws-gov": "unknown",
         "tencent": "unknown",
         "alicloud": "unknown",
+        "azure-primary": "unknown",
+        "azure-dev": "unknown",
+        "azure-research": "unknown",
     }
     assert result["github_catalog"]["status"] == "healthy"
     first, second, *others = result["readiness"].values()
@@ -222,7 +226,7 @@ def test_provider_sync_drill(provider, scenario, monkeypatch):
     stub("_sync_sandbox_pool", return_value=(frozenset(), []))
     stub("sync_aws_permission_sets", return_value={})
     stub("get_config_value", return_value={})
-    monkeypatch.setattr(sync, "LANE_ROLE_CATALOG_APPLIERS", {"gcp": Mock(), "oci": Mock()})
+    monkeypatch.setattr(sync, "LANE_ROLE_CATALOG_APPLIERS", {key: Mock() for key in sync.LANE_ROLE_CATALOG_APPLIERS})
     writes = stub("sync_accounts", side_effect=persist)
     published = stub("publish_picker_projection")
     skipped = stub("note_publication_skipped")
@@ -295,3 +299,26 @@ def test_restore_refuses_arn_source_and_active_alias(monkeypatch):
     for key in report:
         with pytest.raises(ValueError):
             ops.restore_plan(key, "recovery-test", NOW, report)
+
+
+def test_github_publications_check_each_org_and_team(monkeypatch):
+    monkeypatch.setenv("GITHUB_ORGANIZATIONS", "1:example,2:secondary")
+    monkeypatch.setenv("GITHUB_TEAM_ORGANIZATION_ID", "2")
+    seen = []
+
+    def read(**kwargs):
+        key = kwargs["Key"]["sk"]["S"]
+        seen.append(key)
+        kind, org = key.split("#")
+        at = NOW - timedelta(minutes=16 if key == "CATALOG#2" else 0)
+        return {
+            "Item": {"organization_id": {"S": "1" if kind == "TEAMS" else org}, "published_at": {"S": at.isoformat()}}
+        }
+
+    db = Mock()
+    db.get_item.side_effect = read
+    result = ops.integration_health(db, NOW, providers=[], github=True)
+    assert seen == ["CATALOG#1", "CATALOG#2", "IDENTITY#1", "IDENTITY#2", "TEAMS#2"]
+    assert result["github_catalog"]["status"] == "stale"
+    assert result["github_identity"]["status"] == "healthy"
+    assert result["github_teams"]["status"] == "unknown"

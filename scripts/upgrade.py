@@ -11,6 +11,9 @@ from pathlib import Path
 from scripts import operations as ops
 from scripts import release, validation
 from scripts.version import semver
+from src.core.provider_catalog import all_providers
+
+LANE_PROVIDERS = {entry.id: entry.lane for entry in all_providers() if entry.lane}
 
 
 def require(ok):
@@ -91,7 +94,8 @@ def review(record):
     require(isinstance(providers, list) and len(set(providers)) == len(providers))
     require(set(providers) <= set(ops.registered_ids()) | {"github"})
     require(isinstance(lanes, list) and len(set(lanes)) == len(lanes))
-    require(set(providers) & {"oci", "gcp"} <= set(lanes) <= {"oci", "gcp"})
+    required = {LANE_PROVIDERS[key] for key in providers if key in LANE_PROVIDERS}
+    require(required <= set(lanes) <= set(LANE_PROVIDERS.values()))
     functions = set(ops.observe.configured_functions())
     functions.update(f"{release.PROJECT}-{lane}-lane" for lane in lanes)
     require(len(functions) == 6 + len(lanes) and functions <= set(release.ALL_FUNCTIONS))
@@ -114,29 +118,37 @@ def deployed_providers(client, settings, args, versions):
         base = env["JIT_PROVIDERS"]
         providers = set(base.split(",")) if base else set()
         require(providers <= {"aws", "tencent", "alicloud"} and base == ",".join(sorted(providers)))
-        for key in ("aws-gov", "gcp", "oci"):
+        for key in ("aws-gov", *LANE_PROVIDERS):
             if enabled(env, "FLAG_PROVIDER_" + key.upper().replace("-", "_")):
                 providers.add(key)
         require(active is None or providers == active)
         active = providers
-    for lane in ("oci", "gcp"):
+    for lane in set(LANE_PROVIDERS.values()):
         function = f"{release.PROJECT}-{lane}-lane"
-        arn = (
-            f"arn:aws:lambda:{args.region}:{args.account}:function:{function}:live" if function in versions else ""
-        )
+        arn = f"arn:aws:lambda:{args.region}:{args.account}:function:{function}:live" if function in versions else ""
         for role in ("grant-worker", "revoke"):
             require(settings[f"{release.PROJECT}-{role}"][lane.upper() + "_LANE_FUNCTION_NAME"] == arn)
         if function in versions:
-            require(enabled(settings[function], "FLAG_PROVIDER_" + lane.upper()) == (lane in active))
+            for key, target in LANE_PROVIDERS.items():
+                if target == lane:
+                    flag = "FLAG_PROVIDER_" + key.upper().replace("-", "_")
+                    require(enabled(settings[function], flag) == (key in active))
 
     # Terraform creates this unqualified worker only when enabled, even with intake closed.
     accepting = enabled(settings[release.BOUNDARY], "FLAG_GITHUB_JIT_ACCEPT_REQUESTS")
+    boundary = settings[release.BOUNDARY]
+    teams = enabled(boundary, "FLAG_GITHUB_JIT_TEAM_REQUESTS")
     try:
         authority = client.get_function_configuration(FunctionName=f"{release.PROJECT}-github-authority")
     except client.exceptions.ResourceNotFoundException:
-        require(not accepting)
+        require(not accepting and not teams)
     else:
-        require(enabled(authority["Environment"]["Variables"], "FLAG_GITHUB_JIT_WORKERS_ENABLED"))
+        env = authority["Environment"]["Variables"]
+        require(enabled(env, "FLAG_GITHUB_JIT_WORKERS_ENABLED"))
+        require(enabled(env, "FLAG_GITHUB_JIT_TEAM_REQUESTS") == teams)
+        for key in ("GITHUB_ORGANIZATIONS", "GITHUB_TEAM_ORGANIZATION_ID"):
+            require(env[key] == boundary[key])
+        require(not teams or bool(env["GITHUB_TEAM_ORGANIZATION_ID"]))
         active.add("github")
     return sorted(active)
 
@@ -152,9 +164,7 @@ def observe(args, versions, integrations, expected_providers):
     for name in sorted(versions):
         alias = client.get_alias(FunctionName=name, Name=release.ALIAS)
         version = release.lambda_version(alias["FunctionVersion"])
-        require(
-            version == versions[name] and alias.get("RoutingConfig", {}).get("AdditionalVersionWeights", {}) == {}
-        )
+        require(version == versions[name] and alias.get("RoutingConfig", {}).get("AdditionalVersionWeights", {}) == {})
         function = client.get_function(FunctionName=name, Qualifier=version)
         variables = function["Configuration"]["Environment"]["Variables"]
         if name in (release.BOUNDARY, f"{release.PROJECT}-revoke"):
@@ -165,11 +175,12 @@ def observe(args, versions, integrations, expected_providers):
             for key in (
                 "JIT_PROVIDERS",
                 "FLAG_PROVIDER_AWS_GOV",
-                "FLAG_PROVIDER_GCP",
-                "FLAG_PROVIDER_OCI",
+                *("FLAG_PROVIDER_" + provider.upper().replace("-", "_") for provider in LANE_PROVIDERS),
                 "FLAG_GITHUB_JIT_ACCEPT_REQUESTS",
-                "GCP_LANE_FUNCTION_NAME",
-                "OCI_LANE_FUNCTION_NAME",
+                "FLAG_GITHUB_JIT_TEAM_REQUESTS",
+                "GITHUB_ORGANIZATIONS",
+                "GITHUB_TEAM_ORGANIZATION_ID",
+                *(lane.upper() + "_LANE_FUNCTION_NAME" for lane in set(LANE_PROVIDERS.values())),
             )
             if key in variables
         }
@@ -188,10 +199,11 @@ def observe(args, versions, integrations, expected_providers):
         datetime.now(UTC),
         providers=integrations.intersection(ops.registered_ids()),
         github="github_identity" in integrations,
+        github_settings=settings[release.BOUNDARY],
     )
-    statuses = {
-        key: (health if key.startswith("github_") else health["sync"])[key]["status"] for key in integrations
-    }
+    if "github_teams" in health:
+        require(health["github_teams"]["status"] == "healthy")
+    statuses = {key: (health if key.startswith("github_") else health["sync"])[key]["status"] for key in integrations}
     return dict(functions=evidence, integrations=statuses, providers=providers)
 
 

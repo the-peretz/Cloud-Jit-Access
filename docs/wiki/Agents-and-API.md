@@ -40,3 +40,11 @@ The [agent tools](../../src/api/mcp_agent_tools.py) require an agent OAuth conne
 4. Once approved, use `get_agent_session_credentials` only in the intended execution environment. Check expiration before starting a long task.
 
 Keep credential responses out of model transcripts, shell history, logs, screenshots and issue reports. If the client cannot keep credentials private, stop at request status. Test denial and expiry before allowing an agent to run unattended.
+
+## API key rotation
+
+API keys expire at most **90 days** after creation. An earlier stored expiry wins. Replace keys with missing or invalid dates. For delegated console issuance limit scopes to `requests:read` and `requests:create`. Provision the replacement privately, test the intended operation, then revoke the old key and confirm rejection. Review `flag_api_keys_revoke_on_offboarding` before enabling SCIM deactivation and deletion revocation. A group unbind can trigger removal and rebinding does not restore keys.
+
+## GitHub over MCP
+
+Use a person's own OAuth session. With [GitHub intake and MCP enabled](Providers.md), call `list_github_repositories` then `request_github_access`, or `list_github_teams` then `request_github_team_access`. Use exact IDs from discovery and flat tool arguments. API keys and agents cannot submit these requests. Team requests over MCP always need another person's approval. Follow status before retrying after a timeout and investigate repeated tool failures in boundary logs.

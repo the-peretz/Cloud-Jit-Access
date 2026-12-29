@@ -22,7 +22,8 @@ HELP_PAGES = [
 ]
 DOCS = HELP_PAGES + [
     str(page.relative_to(ROOT))
-    for page in sorted((ROOT / WIKI).glob("*.md"))
+    for folder in (WIKI, "docs/runbooks")
+    for page in sorted((ROOT / folder).glob("*.md"))
     if str(page.relative_to(ROOT)) not in HELP_PAGES
 ]
 
@@ -92,7 +93,10 @@ def test_distribution():
         "DISTRIBUTION_ENABLED",
         "reviewed_sha",
         "verify-blob",
-        "cosign verify ",
+        'grep -Fx "## $version" "$notes"',
+        "skopeo inspect",
+        'docker://$image:$version',
+        'cosign verify "${identity[@]}" "$image@$digest"',
         "refs/heads/main",
         "https://token.actions.githubusercontent.com",
         "SHA256SUMS.sigstore.json",
@@ -160,3 +164,24 @@ def test_links_and_shell_examples(path):
             assert (ROOT / path).parent.joinpath(dest).exists(), url
     for script in re.findall(r"```(?:sh|bash)\n(.*?)```", page, re.S):
         subprocess.run(["bash", "-n"], input=script, text=True, check=True, timeout=5)
+
+
+def test_provider_rollout_and_migration():
+    guide = read("docs/wiki/Providers.md")
+    variables = read("infrastructure/terraform/variables.tf")
+    for flag in re.findall(r'variable "(flag_(?:provider|github_jit)_\w+)"', variables):
+        if not flag.endswith("_via_worker"):
+            assert flag in guide
+    assert "github_organizations" in guide
+    for path in DOCS:
+        assert "github_installation_id" not in read(path)
+    migration = read("docs/runbooks/upgrades.md")
+    assert "prevent_destroy" in migration
+    for resource in ("initial_authority", "initial_provenance"):
+        assert f'aws_dynamodb_table_item.{resource}["github_installation"]' in migration
+
+
+def test_alarm_runbooks_exist():
+    for path in (ROOT / "infrastructure/terraform").glob("*.tf"):
+        for relative in re.findall(r"docs/runbooks/[\w-]+\.md", path.read_text()):
+            assert (ROOT / relative).is_file(), relative

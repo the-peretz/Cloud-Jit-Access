@@ -8,7 +8,7 @@ A workflow file or green test run alone gives no assurance of publication or liv
 
 ## Verify a release
 
-Use Bash, GitHub CLI, Cosign 3 and GNU coreutils on Linux. These commands contact
+Use Bash, GitHub CLI, Cosign 3, Skopeo and GNU coreutils on Linux. These commands contact
 GitHub, Sigstore and GHCR. Use a clean directory and a trusted repository name,
 including its original capitalization. Substitute the desired stable version and
 the full commit SHA from an independent review. The values below are examples.
@@ -16,7 +16,7 @@ For a fork, use its own trusted repository and lower-case GHCR path.
 
 ```bash
 (
-set -eu
+set -euo pipefail
 repo=the-peretz/Cloud-Jit-Access
 version=v1.2.3
 sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -28,21 +28,20 @@ gh release download "$version" --repo "$repo" \
 identity=(--certificate-identity "https://github.com/$repo/.github/workflows/distribution.yml@refs/heads/main"
           --certificate-oidc-issuer https://token.actions.githubusercontent.com)
 cosign verify-blob "${identity[@]}" --bundle SHA256SUMS.sigstore.json SHA256SUMS
-printf '%s\n' "notes-$version.md" sbom.spdx.json "project-$version.zip" > expected
-cut -c67- SHA256SUMS > listed
-diff -u expected listed
-sha256sum --check --strict SHA256SUMS
-grep -Fx "Commit \`$sha\`" "notes-$version.md"
-image=$(awk '$1 == "Image" {print $2}' "notes-$version.md" | tr -d '`')
-prefix="ghcr.io/${repo,,}@sha256:"
-[[ "$image" == "$prefix"* && "${image#"$prefix"}" =~ ^[a-f0-9]{64}$ ]] || exit 1
-cosign verify "${identity[@]}" "$image"
+notes="notes-$version.md"
+sha256sum "$notes" sbom.spdx.json "project-$version.zip" | cmp - SHA256SUMS
+grep -Fx "## $version" "$notes"
+grep -Fx "Commit \`$sha\`" "$notes"
+image="ghcr.io/${repo,,}"
+digest=$(skopeo inspect --format '{{.Digest}}' "docker://$image:$version")
+grep -Fx "Image \`$image@$digest\`" "$notes"
+cosign verify "${identity[@]}" "$image@$digest"
 )
 ```
 
 The printed directory contains the verified source archive, release notes and
 SPDX image inventory if all steps succeed. GitHub's automatic source downloads
-are outside the signed list. Stop on any failure. Check package visibility and
+are outside the signed list. The registry tag must resolve to the digest in the signed notes. Pull by verified digest. Stop on any failure. Check package visibility and
 read permissions, version, signer and commit. Never bypass verification.
 Report suspected substitution [privately](../../SECURITY.md).
 
@@ -92,7 +91,7 @@ flowchart TD
    and request an OIDC token. Complete the [isolated pilot](../release.md#stable-publication-pilot)
    and configure the protected environment secret `PRODUCTION_EVIDENCE` using
    the [distribution runbook](../runbooks/distribution.md#private-production-evidence).
-   Reviewers must verify the private results. Missing, stale or mismatched
+   Reviewers must verify private grant, expiry and revocation results for every target, including Azure (`azure-primary`, `azure-dev`, `azure-research`), GitHub repositories (`github`) and teams (`github-team`). Missing, stale or mismatched
    attestations block publication. Only then explicitly enable `DISTRIBUTION_ENABLED=true`
    through the default-off Terraform input `distribution_enabled`.
 3. Review migration notes with `python -m scripts.upgrade notes` on full history.

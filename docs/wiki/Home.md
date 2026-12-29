@@ -13,11 +13,14 @@ Cloud JIT Access manages time-limited access from the first request through remo
 | Install the Slack app and connect the Terraform endpoint | [Slack setup](Slack-setup.md) |
 | Set up OIDC sign-in and SCIM directory sync | [Identity setup](Identity-setup.md) |
 | Decide who can request a role and when approval is needed | [Policy and identity](Policy-and-identity.md) |
-| Connect AWS, GovCloud, Tencent, Alibaba, Google, Oracle or GitHub | [Providers](Providers.md) |
+| Connect AWS, GovCloud, Tencent, Alibaba, Google, Oracle, Azure or GitHub | [Providers](Providers.md) |
 | Connect an MCP client or evaluate temporary agent credentials | [Agents and API](Agents-and-API.md) |
 | Investigate a missing role, failed grant or overdue revocation | [Operations](Operations.md) |
 
 ## Operator guides
+
+- [Pilot Azure, GitHub repositories and team membership](Request-and-review.md#try-a-tenant-or-organization-request)
+- [Delegate console permissions](Policy-and-identity.md#delegate-console-access) and [respond to alarms](Operations.md#respond-to-alarms)
 
 - [Check filtered request metrics and approval times](Request-and-review.md#interpret-console-metrics)
 - [Require human approval for sensitive access](Policy-and-identity.md#require-human-approval)

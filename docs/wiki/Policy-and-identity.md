@@ -51,3 +51,24 @@ GitHub rechecks before execution authorization. If a previously automatic approv
 The [Terraform baseline](../../infrastructure/terraform/runtime.tf) seeds fresh tables with an explicit administrator inventory and a deny default. Use the protected application interface for later policy changes. If an edit conflicts with another administrator's update, reload and review the new order before saving again.
 
 Review [eligibility logic](../../src/core/policies.py), [workflow matching](../../src/core/workflows.py) and [approval handling](../../src/core/approvals.py) when designing a change.
+
+## Delegate console access
+
+Review existing administrators and preserve recovery access before enabling `flag_console_roles`. Choose `none`, `read` or `edit` independently for eight areas.
+
+| Area | Example permission |
+| --- | --- |
+| `api_keys` | View keys or issue and revoke scoped keys |
+| `rules` | Inspect eligibility or change rules and automatic approval |
+| `scim_tokens` | Review provisioning health or manage tokens |
+| `account_sync` | Inspect status or queue a sync |
+| `audit` | Inspect the audit log |
+| `workflows` | View or reorder approval workflows |
+| `requests` | Inspect all requests or decide and revoke access |
+| `sandboxes` | Inspect or manage sandbox leases |
+
+Treat edit on rules, SCIM tokens, workflows or requests as administrator-equivalent. Assign an auditor only audit read, verify the allowed API route and test denial of an unrelated write. Check existing analytics and access review permissions separately. See [route checks](../../src/security/console_permissions.py).
+
+## Team membership policy
+
+Use the rule-only provider `github-team`, the numeric team ID as account and `member` as permission. For example, allow one test group to request membership of team `100005` in the designated organization for one hour. Review effective repository access through parent teams. Require a different reviewer during the pilot. Verify blocked teams and descendants remain unavailable even with a matching rule. Approve only the exact team and requester presented. Verify existing members retain their membership after cleanup.

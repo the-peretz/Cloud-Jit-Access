@@ -37,7 +37,7 @@ Only the second command writes the local changelog. Check subjects for sensitive
 
 ## Check prerequisites
 
-Freeze changes. Verify locks are free, review the private plan for drift and confirm a recoverable encrypted state version for each affected root. Verify backup access independently. Check PITR via `python -m scripts.operations backups`. Complete [capacity checks](../release.md#required-capacity-checks). Save a private JSON file named by `REVIEW`. Replace every sample value. List every enabled sync provider and every provisioned lane, including idle lanes. Include github whenever workers are enabled, even when intake is paused. Use an empty lane list when none are provisioned. For a staged installation with no active providers or GitHub workers, explicitly set `"providers": []` and still list every provisioned idle lane. Live smoke rejects an empty list when any provider is deployed as enabled.
+Freeze changes. Verify locks are free, review the private plan for drift and confirm a recoverable encrypted state version for each affected root. Verify backup access independently. Check PITR via `python -m scripts.operations backups`. Complete [capacity checks](../release.md#required-capacity-checks). Save a private JSON file named by `REVIEW`. Replace every sample value. List every enabled sync provider and every provisioned lane, including idle lanes. Include each active Azure slot in providers and the shared `azure` lane once when provisioned. Include github whenever workers are enabled, even when intake is paused. Use an empty lane list when none are provisioned. For a staged installation with no active providers or GitHub workers, explicitly set `"providers": []` and still list every provisioned idle lane. Live smoke rejects an empty list when any provider is deployed as enabled.
 
 ```json
 {
@@ -47,8 +47,8 @@ Freeze changes. Verify locks are free, review the private plan for drift and con
   "reviewed": true,
   "capacity_ok": true,
   "capacity": {"main": [50, 2, 2], "api": [35, 5, 5], "unreserved_after": 150},
-  "providers": ["aws", "aws-gov", "tencent", "alicloud", "gcp", "oci", "github"],
-  "lanes": ["gcp", "oci"]
+  "providers": ["aws", "aws-gov", "tencent", "alicloud", "gcp", "oci", "azure-primary", "azure-dev", "azure-research", "github"],
+  "lanes": ["gcp", "oci", "azure"]
 }
 ```
 
@@ -73,7 +73,7 @@ python -m scripts.upgrade smoke "$REVIEW.deployed" --live \
   --account "$EXPECTED_ACCOUNT" --region "$EXPECTED_REGION"
 ```
 
-Smoke requires all six shared functions and selected lanes, unweighted live aliases at the expected versions, matching resolved image digests, successful readiness with the reviewed SHA, fresh successful provider sync and both GitHub publications when enabled. It checks JIT_PROVIDERS and the GovCloud, GCP and OCI flags on every published shared version, including lane routing from grant and revoke workers. It verifies lane flags and checks GitHub intake at the Slack boundary against the separately deployed GitHub authority. Only an explicit missing authority with intake off indicates disabled workers. A coverage mismatch, inconsistent settings or unreadable configuration stops verification. Before reading health evidence, smoke checks that AUDIT_LOG_TABLE and GITHUB_CATALOG_TABLE in the operator environment (or their defaults) match both the deployed revoke and Slack boundary versions. Resolve mismatches against Terraform before retrying. It also uses the operations integration health reads and readiness action. For offline rehearsal substitute `--fixture path.json` for all live options using the [synthetic evidence format](../../tests/test_upgrade.py). Fixture success is never deployment evidence.
+Smoke requires all six shared functions and selected lanes, unweighted live aliases at the expected versions, matching resolved image digests, successful readiness with the reviewed SHA, fresh successful provider sync and GitHub catalog and identity for every organization plus the team publication when configured. It checks JIT_PROVIDERS and the GovCloud, GCP, OCI and Azure tenant flags on every published shared version, including lane routing from grant and revoke workers. It verifies lane flags and checks GitHub intake at the Slack boundary against the separately deployed GitHub authority. Only an explicit missing authority with intake off indicates disabled workers. A coverage mismatch, inconsistent settings or unreadable configuration stops verification. Before reading health evidence, smoke checks that AUDIT_LOG_TABLE and GITHUB_CATALOG_TABLE in the operator environment (or their defaults) match both the deployed revoke and Slack boundary versions. Resolve mismatches against Terraform before retrying. It also uses the operations integration health reads and readiness action. For offline rehearsal substitute `--fixture path.json` for all live options using the [synthetic evidence format](../../tests/test_upgrade.py). Fixture success is never deployment evidence.
 
 * On success inspect alarms, queue age, failed cleanup, current switch status, Slack delivery, SCIM, directory refresh, agents and sandbox health per [operations](operations.md). Use [targeted validation](validation.md) as approved. Sync freshness alone cannot establish successful grant or removal. Record UTC times, workflow and deployment references, approvals, verification and rollback decision. Update protected release inputs and obtain approval before reopening intake.
 * On any failure hold intake, preserve revocations, stop dispatches and inspect locks and partial promotion. For compatible code regressions follow [protected alias rollback](../release.md#recover-one-alias) per affected function. Verify the retained fleet against the prior deployed record. Mixed versions need individual checks and remain on hold through reconciliation. For incompatible schema or infrastructure changes prepare a reviewed forward fix. Never rewind state or replay grants. Repeat smoke and capacity checks before resuming.
@@ -89,3 +89,27 @@ python -m scripts.upgrade restore access_requests "$TARGET" "$RESTORE_AT" "$KEY_
 ```
 
 The check verifies local ARNs, exact source and restore time, completion, active table and indexes, key definitions and projections against today's source, then reads only the projected key. Historical schema differences require investigation. Repeat across samples and related tables. Check counts, encryption, isolation, expiry and deprovision markers independently. Reconcile [image reservations](../setup.md#existing-publisher-migration) before any publisher recovery. Record recovery time and data gap. Quarantine discrepancies. Never route production to the copy. After retention and cleanup approval recheck the copy ARN, delete only the isolated table through the approved recovery process and verify absence. Remove temporary access and private samples per retention policy.
+
+## GitHub installation migration
+
+Pause intake and new grants, coordinate a deployment freeze and preserve cleanup. Inventory the primary installation and every active entitlement. Back up encrypted Terraform state and the policy authority table, verify recovery and record the state version privately. Replace legacy inputs with [the organization list](../wiki/Providers.md#github-repository-and-team-access), keeping the existing installation first. Compare IDs and secret references to the reviewed installation.
+
+Review a full plan and the exact state addresses with a second operator. The two obsolete singleton bindings have `prevent_destroy`. A blocked removal is expected when they are present. Keep both original AWS records and all unrelated state. Never remove the lifecycle guard or destroy the table items. Skip this procedure for new installations. If the addresses or planned changes differ, stop and reconcile them.
+
+In the verified platform workspace preview only those obsolete bindings.
+
+```sh
+terraform state rm -dry-run \
+  'aws_dynamodb_table_item.initial_authority["github_installation"]' \
+  'aws_dynamodb_table_item.initial_provenance["github_installation"]'
+```
+
+After explicit change approval, with state locking and an audit record of the reviewer, operator, backup and exact addresses, forget only the confirmed obsolete bindings before per-organization seeding.
+
+```sh
+terraform state rm \
+  'aws_dynamodb_table_item.initial_authority["github_installation"]' \
+  'aws_dynamodb_table_item.initial_provenance["github_installation"]'
+```
+
+Verify the legacy records still exist in AWS. Generate a fresh full plan. Confirm creation of `github_installation#<organization_id>` and its provenance per organization, without replacing existing policy. If any item already exists, stop and review ownership before seeding. Apply only through the reviewed platform process. Verify authority, per-organization identity and catalog publications, team freshness when configured and cleanup before restoring intake. If verification fails, keep intake closed and reconcile current state and retained records before rollback.
