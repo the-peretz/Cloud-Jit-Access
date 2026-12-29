@@ -550,6 +550,12 @@ class TestProviderDispatch:
             vend(REQUEST_ID, OWNER_EMAIL)
         assert exc.value.code == "not_vendable_generation"
 
+    def test_an_expired_agent_row_is_refused_as_grant_expired(self, stub_row, stub_tombstone):
+        stub_row.return_value = _valid_row(status="expired", expires_at=_past_iso())
+        with pytest.raises(VendRefused) as exc:
+            vend(REQUEST_ID, OWNER_EMAIL)
+        assert exc.value.code == "grant_expired"
+
     def test_not_approved(self, stub_row, stub_tombstone):
         # Also bad facts, expired.
         row = _valid_row(

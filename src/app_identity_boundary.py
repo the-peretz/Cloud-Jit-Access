@@ -54,22 +54,36 @@ that environment's lifetime -- so warming introduces no new rotation story.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from datetime import UTC, datetime
 
 from src.core.manifest import EntrypointManifest
 from src.core.readiness import READINESS_ACTION, readiness
+from src.handlers.boundary_runtime import BoundaryRuntime
+from src.handlers.boundary_runtime import register as _register_runtime
+from src.security.log_token_guard import install_token_namespace_guard
 
 logging.basicConfig(level=logging.INFO)
 # basicConfig alone is a no-op in Lambda: awslambdaric attaches its own root
 # handler at WARNING before this module imports. Mirrors src/app.py.
 logging.getLogger().setLevel(logging.INFO)
+# Anonymous routes served here (/oauth/*, refused /scim, ...) log raw request
+# values; neutralise the SCIM alarm-token namespace in any record the dedicated
+# emitters did not mark, so request text cannot move a metric filter.
+install_token_namespace_guard()
+
+# mangum's INFO access line ("METHOD path status") echoes the request-controlled
+# path into the log group the SCIM metric filters read. Nothing consumes it (no
+# filter, runbook or query), so it is silenced here: an unauthenticated request
+# whose path spells a filter token must not move an alarm metric.
+logging.getLogger("mangum.http").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
 
@@ -272,9 +286,37 @@ def _ack_gateway(deadline) -> "SlackGateway | None":  # noqa: F821 -- imported l
 
     from src.security.slack_gateway import SlackGateway
 
-    client = slack_sdk.WebClient(token=_config()["SLACK_BOT_TOKEN"], timeout=timeout)
+    client = _observe_token_errors(slack_sdk.WebClient(token=_config()["SLACK_BOT_TOKEN"], timeout=timeout))
     protected_store = _get_decision_stores(bounded=True)["protected_store"]
     return SlackGateway(slack_client=client, protected_store=protected_store)
+
+
+_EMAIL_LOOKUP_MIN_TIMEOUT_SECONDS = 0.5
+
+
+def _email_lookup_gateway(deadline) -> "SlackGateway | None":  # noqa: F821 -- imported lazily below
+    """The gateway for the web/MCP requester Slack lookup (``users.lookupByEmail``) ONLY.
+
+    Not :func:`_ack_gateway`: that one carries the SDK's default connection-retry handler (one
+    re-send after ``0.5 + random()`` s, so a reset can run a 1.5 s call to ~4.5 s) and builds the
+    ack-path stores. This client has ``retry_handlers=[]`` and a timeout of
+    ``min(SLACK_EMAIL_LOOKUP_TIMEOUT_SECONDS, deadline.remaining())``; the caller's sub-deadline is
+    ``min(2.0, remaining - 8.0)``, so the call can never outrun it. ``None`` when under 0.5 s is left.
+    The lookup touches no protected-message row, so there is no store.
+    """
+    from src.security.deadline import SLACK_EMAIL_LOOKUP_TIMEOUT_SECONDS
+
+    timeout = min(SLACK_EMAIL_LOOKUP_TIMEOUT_SECONDS, deadline.remaining())
+    if timeout < _EMAIL_LOOKUP_MIN_TIMEOUT_SECONDS:
+        return None
+    import slack_sdk
+
+    from src.security.slack_gateway import SlackGateway
+
+    client = _observe_token_errors(
+        slack_sdk.WebClient(token=_config()["SLACK_BOT_TOKEN"], timeout=timeout, retry_handlers=[])
+    )
+    return SlackGateway(slack_client=client, protected_store=None)
 
 
 def _approver_email_resolver(slack_user_id: str, timeout: float) -> str | None:
@@ -307,7 +349,9 @@ def _approver_email_resolver(slack_user_id: str, timeout: float) -> str | None:
 
     from src.security.decision_dispatch import lookup_approver_email
 
-    client = slack_sdk.WebClient(token=_config()["SLACK_BOT_TOKEN"], timeout=timeout, retry_handlers=[])
+    client = _observe_token_errors(
+        slack_sdk.WebClient(token=_config()["SLACK_BOT_TOKEN"], timeout=timeout, retry_handlers=[])
+    )
     return lookup_approver_email(client, slack_user_id)
 
 
@@ -315,6 +359,63 @@ def _config() -> dict:
     from src.config import get_slack_config
 
     return get_slack_config()
+
+
+def _within_replay_window(event: dict) -> bool:
+    """True if the request carries a signature header and an in-window integer timestamp.
+
+    Gates the secret re-read: a forged request with a stale or missing
+    timestamp must not cost an SSM read.
+    """
+    from src.security.slack_ingress import ASSERTION_TTL_SECONDS
+
+    headers = event.get("headers")
+    if not isinstance(headers, Mapping):
+        return False
+    normalized = {key.lower(): value for key, value in headers.items() if isinstance(key, str)}
+    if not normalized.get("x-slack-signature"):
+        return False
+    try:
+        signed_epoch = int(normalized.get("x-slack-request-timestamp"))
+    except (TypeError, ValueError):
+        return False
+    return abs(_now().timestamp() - signed_epoch) <= ASSERTION_TTL_SECONDS
+
+
+def _assert_slack_request_with_rotation(event: dict):
+    """``assert_slack_request``, re-reading the signing secret once after a signature mismatch.
+
+    Slack gives no overlap window when the signing secret is regenerated. The
+    request is verified against exactly ONE secret: the cached one, or the one
+    just re-read (rate-limited per container by ``refresh_slack_secret``).
+    Any failure to refresh leaves the original rejection in force.
+    """
+    from src.config import refresh_slack_secret
+    from src.security.slack_ingress import IngressRejected, assert_slack_request
+
+    secret = _config()["SLACK_SIGNING_SECRET"]
+    try:
+        return assert_slack_request(event, signing_secret=secret, now=_now())
+    except IngressRejected as rejection:
+        if rejection.reason != "invalid_signature" or not _within_replay_window(event):
+            raise
+        try:
+            refreshed = refresh_slack_secret("SLACK_SIGNING_SECRET")
+            fresh = _config()["SLACK_SIGNING_SECRET"] if refreshed else secret
+        except Exception as exc:
+            # Fail closed: the original rejection stands.
+            logger.warning(
+                "credential_refresh source=slack_signing_secret outcome=read_failed exception_class=%s",
+                type(exc).__name__,
+            )
+            raise rejection from None
+        if not refreshed:
+            raise
+        if fresh == secret:
+            logger.warning("credential_refresh source=slack_signing_secret outcome=unchanged")
+            raise
+        logger.warning("credential_refresh source=slack_signing_secret outcome=changed")
+        return assert_slack_request(event, signing_secret=fresh, now=_now())
 
 
 def _github_modal_metadata_key() -> bytes:
@@ -351,8 +452,13 @@ def _get_slack_client():
     if _slack_client is None:
         import slack_sdk
 
-        _slack_client = slack_sdk.WebClient(token=_config()["SLACK_BOT_TOKEN"])
+        _slack_client = _observe_token_errors(slack_sdk.WebClient(token=_config()["SLACK_BOT_TOKEN"]))
     return _slack_client
+
+
+# Slack token-auth errors that a rotated bot token explains. ``not_authed`` (no
+# token sent) is a wiring fault, not a rotation, and is deliberately absent.
+SLACK_TOKEN_AUTH_ERRORS = frozenset({"invalid_auth", "token_revoked", "account_inactive", "token_expired"})
 
 
 def _get_gateway():
@@ -362,6 +468,102 @@ def _get_gateway():
 
         _gateway = SlackGateway(slack_client=_get_slack_client(), protected_store=_get_protected_store())
     return _gateway
+
+
+def _drop_slack_clients() -> None:
+    """Forget every client built on the bot token so the next use rebuilds on the current one.
+
+    The Bolt client and ``post_github_approval`` reach Slack through
+    ``_get_gateway()`` on every call, and the ack-path clients are built per
+    call from the config cache, so dropping these three is enough for all of them.
+    """
+    global _slack_client, _gateway, _ack_verify_gateway
+    _slack_client = _gateway = _ack_verify_gateway = None
+
+
+def _on_slack_token_error(failure) -> None:
+    """After a token-auth error on any boundary Slack call: one gated re-read of the bot token.
+
+    No retry here; the next call heals. Fail closed: any exception keeps the old token.
+    """
+    response = getattr(failure, "response", None)
+    if (response.get("error") if hasattr(response, "get") else None) not in SLACK_TOKEN_AUTH_ERRORS:
+        return
+    from src.config import refresh_slack_secret
+
+    old = _config().get("SLACK_BOT_TOKEN")
+    try:
+        refreshed = refresh_slack_secret("SLACK_BOT_TOKEN")
+        fresh = _config().get("SLACK_BOT_TOKEN") if refreshed else old
+    except Exception as exc:
+        logger.warning(
+            "credential_refresh source=slack_bot_token outcome=read_failed exception_class=%s",
+            type(exc).__name__,
+        )
+        return
+    if not refreshed:
+        return
+    if fresh == old:
+        logger.warning("credential_refresh source=slack_bot_token outcome=unchanged")
+        return
+    logger.warning("credential_refresh source=slack_bot_token outcome=changed")
+    _drop_slack_clients()
+
+
+def _observe_token_errors(client):
+    """Make ``client`` report a Slack token-auth error to ``_on_slack_token_error`` before re-raising it.
+
+    Done by swapping the instance's class, not by assigning an instance
+    attribute: ``SlackGateway`` ``copy.copy``s the client for
+    ``post_github_approval`` (retry_handlers=[]), and a copied instance
+    attribute would still be bound to the ORIGINAL client and its retries.
+    """
+    from slack_sdk.errors import SlackApiError
+
+    base = type(client)
+
+    def api_call(self, *args, **kwargs):
+        try:
+            return base.api_call(self, *args, **kwargs)
+        except SlackApiError as failure:
+            _on_slack_token_error(failure)
+            raise
+
+    client.__class__ = type(base.__name__, (base,), {"api_call": api_call})
+    return client
+
+
+BOT_TOKEN_RECHECK_SECONDS = 300
+_bot_token_checked_at: float | None = None
+
+
+def _recheck_bot_token_if_due() -> None:
+    """At most every 300 s per container, compare the cached bot token with SSM.
+
+    Run only from ``handle_slack_api_call``, which is not on the 3 s ack path:
+    the bounded read (0.5 s connect, 1.0 s read, one attempt, fails closed) is
+    never paid by an ack. Ack-path containers heal through the error trigger.
+    """
+    global _bot_token_checked_at
+    now = time.monotonic()
+    if _bot_token_checked_at is None:
+        _bot_token_checked_at = now  # cold container: the token was just read
+        return
+    if now - _bot_token_checked_at < BOT_TOKEN_RECHECK_SECONDS:
+        return
+    _bot_token_checked_at = now
+    from src.config import refresh_slack_secret
+
+    old = _config()["SLACK_BOT_TOKEN"]
+    try:
+        if refresh_slack_secret("SLACK_BOT_TOKEN") and _config()["SLACK_BOT_TOKEN"] != old:
+            logger.warning("credential_refresh source=slack_bot_token outcome=changed")
+            _drop_slack_clients()
+    except Exception as exc:
+        logger.warning(
+            "credential_refresh source=slack_bot_token outcome=read_failed exception_class=%s",
+            type(exc).__name__,
+        )
 
 
 def _forward(event: dict, assertion_token: str) -> dict:
@@ -599,17 +801,27 @@ def handle_web_request(event: dict) -> dict:
     still raise the 401 for anything that actually requires one.
 
     ``/v1/github/*`` IS THE ONE EXCEPTION, and it is an exception because it is
-    not forwarded. A route this process SERVES has no downstream to raise the
+    not forwarded (the one exception is the credential-stripped CORS preflight,
+    OPTIONS, which goes to the api; the api has no /v1/github/* route, and every
+    other method is served here). A route this process SERVES has no downstream to raise the
     401 on its behalf, so it must decide itself -- which makes the github branch
     a gate rather than a classification. The distinction is not a softening of
     the rule above: the rule is about what a forwarded request is entitled to
     assume, and nothing about github is forwarded.
     """
-    from src.security import web_ingress
+    from src.security import web_ingress, web_request
     from src.security.directory_ingress import is_scim_path
     from src.security.oauth_boundary import is_oauth_path
     from src.security.console_roles import is_console_roles_path
     from src.security.web_github import is_github_web_path
+
+    # One spelling of the path before ANY route matching, and the forwarded event
+    # carries it too: a percent-encoded variant must not miss a matcher here and
+    # be decoded into a protected route downstream. Not behind a flag.
+    try:
+        event = web_request.canonicalize_event(event)
+    except web_request.AmbiguousPath:
+        return _error_response(400, "invalid_path", "The request path is ambiguous")
 
     path = event.get("rawPath") or (event.get("requestContext", {}).get("http", {}) or {}).get("path", "")
     if is_oauth_path(path):
@@ -637,7 +849,9 @@ def handle_web_request(event: dict) -> dict:
     if identity_route and credential != web_ingress.CREDENTIAL_HUMAN:
         return _error_response(403, "not_authorized", "Console administrator required.")
 
-    # TASK 23B: A GITHUB PATH IS NEVER FORWARDED, WHATEVER IT PRESENTED.
+    # TASK 23B: A GITHUB PATH IS SERVED HERE, WHATEVER IT PRESENTED. Only the
+    # credential-stripped CORS preflight (OPTIONS) is forwarded to the api, which has
+    # no /v1/github/* route; everything else on /v1/github/* is served at the boundary.
     #
     # This check comes BEFORE the machine/anonymous forward below, and that
     # ordering is the property. Without it an anonymous or api-key caller on a
@@ -650,6 +864,15 @@ def handle_web_request(event: dict) -> dict:
     # TWO DISTINCT CODES, not one. "You need to sign in" and "this credential
     # is not a person" have different remedies, and a shared code would tell a
     # caller nothing about which rule it hit.
+    # A CORS PREFLIGHT IS THE ONE EXCEPTION, as for console roles below: it carries
+    # no credential and no data, and the browser refuses the real request when the
+    # preflight gets a 401. It is forwarded anonymously (credentials stripped, no
+    # assertion minted, so it can never reach a github handler) and the api's CORS
+    # handling decides the origin. Only OPTIONS qualifies; every other method
+    # still takes the gate below.
+    if is_github_web_path(path) and web_ingress.request_method(event) == "OPTIONS":
+        return _forward_web(web_ingress.strip_credentials(event))
+
     if is_github_web_path(path) and credential != web_ingress.CREDENTIAL_HUMAN:
         from src.security.web_github import GITHUB_REQUIRES_HUMAN
 
@@ -813,6 +1036,18 @@ def handle_web_request(event: dict) -> dict:
     if is_admin_authoring_request(web_ingress.request_method(event), path):
         return handle_admin_authoring_request(event, identity)
 
+    # GITHUB MCP TOOL CALLS, SERVED HERE by the boundary's own GitHub-only MCP server.
+    #
+    # Below authentication (an ``identity`` exists) and above the forward, so a person's GitHub
+    # ``tools/call`` never reaches the API's stub tools. It is NOT behind the MCP flag: every GitHub
+    # tools/call from an authenticated human credential is intercepted and the flag gate runs INSIDE the
+    # tool (``github_mcp_requests_disabled``). Every other MCP message, and every API key call (which took
+    # the machine branch above), is forwarded exactly as before. The person rule is the tool's.
+    from src.security import github_mcp_app
+
+    if github_mcp_app.is_github_tool_call(web_ingress.request_method(event), path, web_ingress.raw_body_bytes(event)):
+        return github_mcp_app.serve_github_mcp_call(event, identity, _github_mcp_services())
+
     assertion = web_ingress.bind_request(identity, event, now=datetime.now(UTC))
     return _forward_web(web_ingress.forward_with_assertion(event, _get_web_signer().sign(assertion)))
 
@@ -844,9 +1079,13 @@ def handle_web_github_request(event: dict, identity) -> dict:
     from src.security.web_github import (
         ACCESS_ROUTE,
         GITHUB_REQUIRES_HUMAN,
+        IDENTITY_ROUTE,
         REPOSITORIES_ROUTE,
         SUBMIT_ROUTE,
+        TEAM_CATALOG_ROUTE,
+        TEAMS_ROUTE,
         is_console_human,
+        team_requests_enabled,
     )
     from src.security.web_ingress import normalize_route, raw_body_bytes, request_method, request_query
 
@@ -877,7 +1116,17 @@ def handle_web_github_request(event: dict, identity) -> dict:
     if route == ACCESS_ROUTE and method == "GET":
         return _web_github_access(identity, request_query(event))
     if route == SUBMIT_ROUTE and method == "POST":
-        return _web_github_submit(identity, raw_body_bytes(event))
+        return _web_github_submit(identity, raw_body_bytes(event), event.get("headers") or {})
+    if route == SUBMIT_ROUTE and method == "GET":
+        return _web_github_my_requests(identity, request_query(event))
+    if route == IDENTITY_ROUTE and method == "GET":
+        return _web_github_identity(identity)
+    # No flag: an administrator writes the team rules before the feature is turned on.
+    if route == TEAM_CATALOG_ROUTE and method == "GET":
+        return _web_github_team_catalog(identity)
+    # With teams off this falls through: the route does not exist.
+    if route == TEAMS_ROUTE and method == "GET" and team_requests_enabled():
+        return _web_github_teams(identity)
 
     # An unknown github route answers 404 HERE rather than being forwarded: the
     # general API has no route for it either, and forwarding would spend a
@@ -1071,32 +1320,53 @@ def _web_github_repositories() -> dict:
     from src.security.web_github import _json_response, repository_payload
 
     deps = github_jit.web_boundary_deps()
-    try:
-        snapshot = deps.read_catalog()
-    except LookupError:
-        # A DISTINCT STATE FROM AN EMPTY CATALOG, and read_catalog_snapshot
-        # raises rather than returning an empty snapshot for exactly this
-        # reason: "no catalog published yet" is a rollout gate and "the catalog
-        # is empty" is a legitimate picker state. Collapsing them would have the
-        # console say "no repositories" for an un-synced deployment, sending an
-        # operator to look for missing repositories rather than a missing sync.
-        logger.warning("github_jit.web.catalog_unavailable")
-        return _error_response(
-            503,
-            "github_catalog_unavailable",
-            "The repository catalog has not been published yet. An operator needs to run the sync.",
-        )
-    return _json_response(
-        200,
-        {
-            "items": [repository_payload(record) for record in snapshot.repositories],
-            "generation": snapshot.generation,
-            "organization_id": snapshot.organization_id,
-            # The console decides whether to warn about age; the boundary
-            # reports the fact rather than deciding for it.
-            "published_at": snapshot.published_at.isoformat(),
-        },
-    )
+    published = []
+    for organization in deps.organizations.organizations:
+        is_primary = organization.organization_id == deps.organization_id
+        try:
+            snapshot = deps.read_catalog(organization_id=organization.organization_id)
+        except LookupError as error:
+            if not is_primary and github_jit.is_catalog_not_published(error):
+                # A second organization that has not been synced yet contributes nothing.
+                logger.warning("github_jit.web.catalog_unavailable organization=%s", organization.organization_id)
+                continue
+            # Unpublished primary, or a published but damaged catalog: never a partial list.
+            snapshot = None
+        if snapshot is None:
+            # A DISTINCT STATE FROM AN EMPTY CATALOG, and read_catalog_snapshot
+            # raises rather than returning an empty snapshot for exactly this
+            # reason: "no catalog published yet" is a rollout gate and "the catalog
+            # is empty" is a legitimate picker state. Collapsing them would have the
+            # console say "no repositories" for an un-synced deployment, sending an
+            # operator to look for missing repositories rather than a missing sync.
+            logger.warning("github_jit.web.catalog_unavailable organization=%s", organization.organization_id)
+            return _error_response(
+                503,
+                "github_catalog_unavailable",
+                "The repository catalog has not been published yet. An operator needs to run the sync.",
+            )
+        published.append((organization, snapshot))
+
+    primary = published[0][1]
+    body = {
+        "items": [repository_payload(record) for _, snapshot in published for record in snapshot.repositories],
+        "generation": primary.generation,
+        "organization_id": primary.organization_id,
+        # The console decides whether to warn about age; the boundary
+        # reports the fact rather than deciding for it.
+        "published_at": primary.published_at.isoformat(),
+    }
+    if len(deps.organizations) > 1:
+        body["organizations"] = [
+            {
+                "organization_id": organization.organization_id,
+                "organization_login": organization.login,
+                "generation": snapshot.generation,
+                "published_at": snapshot.published_at.isoformat(),
+            }
+            for organization, snapshot in published
+        ]
+    return _json_response(200, body)
 
 
 def _web_github_access(identity, query: str) -> dict:
@@ -1121,8 +1391,25 @@ def _web_github_access(identity, query: str) -> dict:
         return _error_response(400, "invalid_request", str(error))
 
     deps = github_jit.web_boundary_deps()
+    requested_org = wanted["organization_id"]
+    if requested_org and requested_org not in deps.organizations:
+        return _error_response(400, "invalid_request", "unknown organization")
+    # With several organizations the org is the one whose published catalog holds the
+    # repository (ids are globally unique). A client value is honoured only when that
+    # catalog confirms it; otherwise it is ignored and the holder (else the primary) wins.
+    organization_id = deps.organization_id
+    if len(deps.organizations) == 1:
+        organization_id = requested_org or organization_id
+    elif deps.repository_in_catalog is not None:
+        candidates = ([requested_org] if requested_org else []) + list(deps.organizations.ids)
+        for candidate in candidates:
+            if deps.repository_in_catalog(organization_id=candidate, repository_id=wanted["repository_id"]):
+                organization_id = candidate
+                break
     try:
-        resolved = deps.resolve_identity(corporate_identity=identity.email)
+        resolved = deps.resolve_identity(
+            corporate_identity=identity.email, organization_id=organization_id, surface="web"
+        )
     except github_jit.IdentityUnresolved as unresolved:
         logger.warning("github_jit.web.identity_unresolved reason=%s", unresolved.reason)
         return _error_response(
@@ -1132,7 +1419,6 @@ def _web_github_access(identity, query: str) -> dict:
             f"({unresolved.reason}). An operator needs to fix the SAML link.",
         )
 
-    organization_id = wanted["organization_id"] or deps.organization_id
     entitlement = deps.read_entitlement(
         organization_id=organization_id,
         repository_id=wanted["repository_id"],
@@ -1191,54 +1477,19 @@ def _public_status(state) -> str | None:
     return project_status(state)
 
 
-def _web_github_submit(identity, body: bytes) -> dict:
-    """Q3 (spec §0, §12): refuse the console create route until a web confirm
-    design exists.
+def _web_surface_gate() -> dict | None:
+    """The two answers a NEW web route gives while it is dark, or ``None`` when it is live.
 
-    USER DECISION, ACCEPTED 2026-09-24 -- not a placeholder pending a future
-    task. The Slack submit path (``handle_github_jit_submission``) now records
-    a ``slack_confirmation`` evidence row and requires a confirmation-kind
-    protected coordinate before a request can ever reach SUBMIT
-    (``submission_dispatch``, spec §4.3 step 3). The console has no DM
-    channel and no button to click, so a request created here would be
-    created inert BY CONSTRUCTION: never confirmable, never submittable,
-    good for nothing but expiring at the 24h confirm window. Refusing here,
-    before any of that machinery runs, is honester than a 201 that promises
-    a request the requester can never actually move forward.
-
-    THE INTAKE KILL SWITCH STILL RUNS FIRST. An operator who pauses intake
-    during an incident must see a paused-intake response on EVERY surface,
-    Slack and web alike -- reordering these two checks would make a web
-    caller's "intake is paused" read as "GitHub JIT is Slack-only" instead,
-    which is a different message pointing at a different, wrong fix. Q3's
-    refusal is checked second, and both run BEFORE the body is parsed: a
-    malformed body must not get a different error than a well-formed one for
-    either reason, and neither reason needs to cost a parse whose result can
-    never be used.
-
-    ``identity`` is unused only so this keeps the same call signature as its
-    caller in ``handle_web_request``.
-
-    A FUTURE WEB-CONFIRM DESIGN MUST RESTORE THE PER-REASON 409 MAPPING this
-    replaced (fix round 1, review item 2). Before Q3, a ``PolicyBlocked``
-    reason from ``create_from_web_boundary`` (or its ``load_inputs`` call)
-    surfaced here as ``409 {blocked.reason}`` with that reason's own message
-    -- see the deleted ``except github_jit.PolicyBlocked`` arm this route
-    used to carry, and its still-live Slack-side twin in
-    ``handle_github_jit_submission`` below. Whoever re-wires this route must
-    catch ``PolicyBlocked`` EXPLICITLY and ahead of any ``CoreError`` catch:
-    it subclasses plain ``Exception``, not ``CoreError``, so a generic
-    ``except (AuthorityRefused, CoreError)`` never sees it and it escapes as
-    an unhandled 500 -- the exact defect
-    ``tests/security/test_web_github_boundary.py``'s old §9 existed to catch,
-    before Q3 made the whole route unreachable past the two checks below.
+    Intake first (an operator pausing intake must read as paused on every surface), then the
+    ``github_jit.web_requests`` flag, whose off answer is today's ``github_confirm_in_slack``.
+    Checked before any body is parsed or any authority dep is built.
     """
-    del identity
     from src.security.web_github import (
         GITHUB_CONFIRM_IN_SLACK,
         GITHUB_CONFIRM_IN_SLACK_MESSAGE,
         GITHUB_INTAKE_PAUSED,
         accepting_requests,
+        web_requests_enabled,
     )
 
     if not accepting_requests():
@@ -1249,14 +1500,445 @@ def _web_github_submit(identity, body: bytes) -> dict:
             "GitHub access requests are paused right now. Existing grants are unaffected "
             "and will still expire and be revoked on schedule.",
         )
+    if not web_requests_enabled():
+        logger.info("github_jit.web.confirm_in_slack")
+        return _error_response(409, GITHUB_CONFIRM_IN_SLACK, GITHUB_CONFIRM_IN_SLACK_MESSAGE)
+    return None
 
-    del body
-    logger.info("github_jit.web.confirm_in_slack")
-    return _error_response(
-        409,
-        GITHUB_CONFIRM_IN_SLACK,
-        GITHUB_CONFIRM_IN_SLACK_MESSAGE,
+
+def _header_value(headers: dict, name: str) -> str | None:
+    wanted = name.lower()
+    for key, value in headers.items():
+        if isinstance(key, str) and key.lower() == wanted and isinstance(value, str):
+            return value
+    return None
+
+
+_GITHUB_BUSY_MESSAGE = "GitHub requests could not be handled right now. Try again."
+_SUBMIT_INVALID_MESSAGE = "The request body or Idempotency-Key header is invalid."
+
+
+def _busy_on_unexpected_failure(route: str):
+    """For the NEW GitHub web routes only: an unexpected exception (building deps, the core) answers
+    503 ``github_busy`` in the standard envelope and logs the exception CLASS, never a Lambda error."""
+
+    def decorate(function):
+        @functools.wraps(function)
+        def wrapper(*args, **kwargs):
+            try:
+                return function(*args, **kwargs)
+            except Exception as error:  # noqa: BLE001 -- the envelope, never a Lambda error or exception text
+                logger.warning(
+                    "github_jit.web.unexpected_failure route=%s exception_class=%s", route, type(error).__name__
+                )
+                return _error_response(503, "github_busy", _GITHUB_BUSY_MESSAGE)
+
+        return wrapper
+
+    return decorate
+
+
+@_busy_on_unexpected_failure("submit")
+def _web_github_submit(identity, body: bytes, headers: dict | None = None) -> dict:
+    """Create a GitHub request for the signed-in person (dark behind ``github_jit.web_requests``).
+
+    The requester is ``identity.email`` from the verified console session and nothing in the body
+    names one. With the flag off the route answers exactly as it did before submit-on-create
+    (503 intake paused, else 409 ``github_confirm_in_slack``) without parsing the body. With it on,
+    the shared email-surface submit core does the work; this route parses the body and the
+    ``Idempotency-Key`` header, binds the claim to the actor, passes the body digest (the core
+    refuses a reused key with a different body) and maps the outcome code to its HTTP status.
+    """
+    import hashlib
+
+    from src.security import github_email_submit
+    from src.security.deadline import Deadline
+    from src.security.web_github import (
+        INVALID_REQUEST,
+        _json_response,
+        parse_idempotency_key,
+        parse_submit_body,
+        status_for_code,
+        web_requests_enabled,
     )
+
+    gated = _web_surface_gate()
+    if gated is not None:
+        return gated
+
+    try:
+        key = parse_idempotency_key(_header_value(headers or {}, "idempotency-key"))
+        fields = parse_submit_body(body)
+    except ValueError:
+        # Fixed text: a parser's (or a deeper helper's) exception text never reaches the body.
+        return _error_response(400, INVALID_REQUEST, _SUBMIT_INVALID_MESSAGE)
+
+    from src.handlers import github_jit
+
+    deadline = Deadline.start(budget_seconds=WEB_SUBMIT_BUDGET_SECONDS)
+    shown_subject = fields.pop("shown_subject")
+    try:
+        claim_key = github_email_submit.web_claim_key_for_email(identity.email, key)
+    except ValueError:
+        logger.warning("github_jit.web.email_unusable")
+        refused = github_email_submit.unusable_email_outcome()
+        return _error_response(status_for_code(refused.code), refused.code, refused.message)
+    request = github_email_submit.EmailSubmitRequest(
+        surface="web",
+        email=identity.email,
+        fields=fields,
+        shown_subject=shown_subject,
+        claim_key=claim_key,
+        body_sha256=hashlib.sha256(body).hexdigest(),
+    )
+    deps = github_jit.web_boundary_deps(deadline=deadline)
+    outcome = github_email_submit.submit_email_request(
+        request,
+        surface_enabled=web_requests_enabled,
+        services=_email_submit_services(deps=deps, deadline=deadline),
+    )
+    if outcome.code not in (github_email_submit.CREATED, github_email_submit.REPLAYED):
+        return _error_response(status_for_code(outcome.code), outcome.code, outcome.message)
+
+    from src.github_jit.team_models import TeamIntent
+
+    intent = outcome.record.intent
+    evaluation = outcome.record.evaluation or {}
+    approved_hours = evaluation.get("approved_duration_hours")
+    if isinstance(intent, TeamIntent):
+        target = {
+            "target_kind": "team",
+            "team_id": intent.team_id,
+            "team_name": _team_display_name(intent.team_id, deadline),
+            "grant_mode": intent.grant_mode,
+        }
+        # A replay reads the evaluation back from DynamoDB, where numbers are Decimals.
+        if intent.requested_duration_hours is None:
+            approved_hours = None
+        elif approved_hours is not None:
+            approved_hours = int(approved_hours)
+    else:
+        target = {
+            "repository_id": intent.repository_id,
+            "repository_name": _repository_name(deps, intent, deadline),
+            "role": intent.role,
+        }
+    return _json_response(
+        201 if outcome.code == github_email_submit.CREATED else 200,
+        {
+            "request_id": outcome.intent_id,
+            "status": outcome.status,
+            "route": outcome.route,
+            "organization_id": intent.organization_id,
+            "organization_login": deps.organizations.login_for(intent.organization_id),
+            **target,
+            "github_login": outcome.github_login,
+            "requested_duration_hours": intent.requested_duration_hours,
+            "approved_duration_hours": approved_hours,
+            "replayed": outcome.code == github_email_submit.REPLAYED,
+        },
+    )
+
+
+_LIMIT_MESSAGE = "limit must be a whole number between 1 and 50"
+
+
+@_busy_on_unexpected_failure("my_requests")
+def _web_github_my_requests(identity, query: str) -> dict:
+    """The signed-in person's own GitHub requests, newest first (dark behind ``github_jit.web_requests``).
+
+    The subject index finds candidates; each intent is re-read and shown only when its requester
+    email is the verified session's. Flag-off answers are the submit route's, before anything is parsed.
+    """
+    from src.github_jit.org_config import OrganizationConfig
+    from src.handlers import github_jit
+    from src.security import github_my_requests
+    from src.security.deadline import Deadline
+    from src.security.web_github import INVALID_REQUEST, _json_response, parse_limit, status_for_code
+
+    gated = _web_surface_gate()
+    if gated is not None:
+        return gated
+    try:
+        limit = parse_limit(query)
+    except ValueError:
+        return _error_response(400, INVALID_REQUEST, _LIMIT_MESSAGE)
+
+    deadline = Deadline.start(budget_seconds=WEB_SUBMIT_BUDGET_SECONDS)
+    deps = github_jit.web_boundary_deps(deadline=deadline)
+    organizations = deps.organizations
+    if not _non_primary_orgs_allowed(deps):
+        organizations = OrganizationConfig(tuple(organizations.organizations[:1]))
+    authority_store = _get_email_surface_stores()["authority_store"]
+
+    def _resolve_subject(email: str, organization_id: str) -> str:
+        try:
+            return deps.resolve_identity(
+                corporate_identity=email, organization_id=organization_id, surface="web"
+            ).github_user_id
+        except github_jit.IdentityUnresolved as unresolved:
+            # Only a stable machine code crosses; any other exception is a transient fault to the core.
+            code = str(unresolved.reason)
+            reason = code if re.fullmatch(r"[a-z0-9_]{1,64}", code) else "identity_unavailable"
+            raise github_my_requests.IdentityUnresolved(reason) from None
+
+    from src.security.github_followup import read_snapshot
+
+    followup = _followup_deps(email_surface_deps=deps)
+
+    def _read_state(intent_id: str):
+        return read_snapshot(intent_id, followup)
+
+    def _repository_name(organization_id: str, repository_id: str) -> str | None:
+        record = deps.repository_record(organization_id=organization_id, repository_id=repository_id)
+        return getattr(record, "name", None)
+
+    try:
+        page = github_my_requests.list_my_requests(
+            identity.email,
+            limit=limit,
+            deadline=deadline,
+            organizations=organizations,
+            resolve_subject=_resolve_subject,
+            query_subject=lambda subject, n: authority_store.query_subject_intent_ids(subject, limit=n),
+            read_state=_read_state,
+            login_for=deps.organizations.login_for,
+            repository_name=_repository_name,
+            team_name=getattr(followup, "team_name", None),
+        )
+    except github_my_requests.IdentityUnresolved as unresolved:
+        logger.warning("github_jit.web.identity_unresolved reason=%s", unresolved.reason)
+        return _error_response(
+            status_for_code("github_identity_unresolved"),
+            "github_identity_unresolved",
+            "Your GitHub identity could not be resolved from your corporate account "
+            f"({unresolved.reason}). An operator needs to fix the SAML link.",
+        )
+    except github_my_requests.IdentityLookupUnavailable:
+        logger.warning("github_jit.web.my_requests_identity_unavailable")
+        return _error_response(503, "github_busy", "Your GitHub requests could not be read right now. Try again.")
+    except Exception as error:  # noqa: BLE001 -- never a 500 carrying exception text
+        logger.warning("github_jit.web.my_requests_failed exception_class=%s", type(error).__name__)
+        return _error_response(503, "github_busy", "Your GitHub requests could not be read right now. Try again.")
+    return _json_response(
+        200,
+        {
+            "requests": [row.as_dict() for row in page.requests],
+            "count": len(page.requests),
+            "truncated": page.truncated,
+        },
+    )
+
+
+#: The web submit's whole-request budget (spec 6.3); the claim lease outlives it.
+WEB_SUBMIT_BUDGET_SECONDS = 12.0
+
+
+_REPOSITORY_NAME_MIN_REMAINING_SECONDS = 1.0
+
+
+def _repository_name(deps, intent, deadline) -> str | None:
+    """The catalog's ``owner/name`` for the request's repository; ``None`` when it cannot be read.
+
+    The request already exists, so a failed catalog read must not turn a success into an error, and
+    with under a second of the budget left the read (up to 3 attempts) is skipped.
+    """
+    if deadline.remaining() < _REPOSITORY_NAME_MIN_REMAINING_SECONDS:
+        logger.info("github_jit.web.repository_name_skipped_budget")
+        return None
+    try:
+        record = deps.repository_record(organization_id=intent.organization_id, repository_id=intent.repository_id)
+    except Exception as error:  # noqa: BLE001 -- a display-only read after the commit
+        logger.warning("github_jit.web.repository_name_failed exception_class=%s", type(error).__name__)
+        return None
+    return getattr(record, "name", None)
+
+
+def _team_display_name(team_id: str, deadline) -> str | None:
+    """:func:`_repository_name` for a team, from the published list. A team that is not visible has no name here."""
+    from src.github_jit.team_policy import is_visible
+
+    if deadline.remaining() < _REPOSITORY_NAME_MIN_REMAINING_SECONDS:
+        logger.info("github_jit.web.team_name_skipped_budget")
+        return None
+    try:
+        team = _read_email_surface_teams().teams.get(int(team_id))
+    except Exception as error:  # noqa: BLE001 -- a display-only read after the commit
+        logger.warning("github_jit.web.team_name_failed exception_class=%s", type(error).__name__)
+        return None
+    return team.facts.name if team is not None and is_visible(team.facts) else None
+
+
+@_busy_on_unexpected_failure("team_catalog")
+def _web_github_team_catalog(identity) -> dict:
+    """The published teams the organization can see, for whoever may read the access rules.
+
+    A list that is old, or was published while the app could not change memberships, is still
+    shown: a rule only names teams, and each request checks the list again.
+    """
+    from src.github_jit.team_models import TEAM_LIST_UNAVAILABLE
+    from src.security.admin_authoring import AdminWriteRefused, require_authoring_permission
+    from src.security.github_email_submit import CATALOG_UNAVAILABLE
+    from src.security.web_github import _json_response, status_for_code, team_catalog_payload
+
+    try:
+        require_authoring_permission(identity, "GET /v1/rules")
+    except AdminWriteRefused as refused:
+        return _error_response(403, refused.code, str(refused))
+    try:
+        snapshot = _read_email_surface_teams()
+    except Exception as error:  # noqa: BLE001 -- missing, damaged and unreachable all answer the same
+        logger.warning("github_jit.web.team_catalog_unavailable exception_class=%s", type(error).__name__)
+        return _error_response(status_for_code(CATALOG_UNAVAILABLE), CATALOG_UNAVAILABLE, TEAM_LIST_UNAVAILABLE)
+    return _json_response(200, team_catalog_payload(snapshot))
+
+
+@_busy_on_unexpected_failure("teams")
+def _web_github_teams(identity) -> dict:
+    """The teams the signed-in person may request, by name (reached only with team requests enabled).
+
+    Only teams an access rule could open. Picker data: the submit checks everything again.
+    """
+    from src.core.provider_catalog import GITHUB_TEAM_RULE_PROVIDER
+    from src.github_jit.policy import TEAM_ROLE
+    from src.github_jit.team_models import TEAM_LIST_UNAVAILABLE
+    from src.github_jit.team_policy import TEAM_ORGANIZATION_ID
+    from src.handlers import github_jit, github_team
+    from src.security.deadline import Deadline
+    from src.security.github_email_submit import CATALOG_UNAVAILABLE, ORGANIZATION_PAUSED
+    from src.security.web_github import _json_response, status_for_code
+
+    gated = _web_surface_gate()
+    if gated is not None:
+        return gated
+    deps = github_jit.web_boundary_deps(deadline=Deadline.start(budget_seconds=WEB_SUBMIT_BUDGET_SECONDS))
+    if TEAM_ORGANIZATION_ID not in deps.organizations:
+        return _error_response(404, "not_found", "No such GitHub route")
+    if TEAM_ORGANIZATION_ID != deps.organizations.primary.organization_id and not _non_primary_orgs_allowed(deps):
+        return _error_response(
+            status_for_code(ORGANIZATION_PAUSED),
+            ORGANIZATION_PAUSED,
+            "Requests for that GitHub organization are paused right now.",
+        )
+
+    now = _now()
+    config = github_team.jit_config()
+    try:
+        snapshot = github_team.read_usable_teams(_read_email_surface_teams, now=now)
+    except github_team.TeamListUnavailable as unavailable:
+        logger.warning("github_jit.web.team_list_unavailable cause=%s", unavailable.cause)
+        return _error_response(status_for_code(CATALOG_UNAVAILABLE), CATALOG_UNAVAILABLE, TEAM_LIST_UNAVAILABLE)
+
+    try:
+        user_id = deps.resolve_identity(
+            corporate_identity=identity.email, organization_id=TEAM_ORGANIZATION_ID, surface="web"
+        ).github_user_id
+    except github_jit.IdentityUnresolved as unresolved:
+        logger.warning("github_jit.web.identity_unresolved reason=%s", unresolved.reason)
+        return _error_response(
+            status_for_code("github_identity_unresolved"),
+            "github_identity_unresolved",
+            github_team.identity_message(unresolved.reason),
+        )
+
+    email = identity.email.strip()
+    # Unreadable rules raise, and the route answers busy rather than listing everything.
+    inputs = deps.load_inputs(role=TEAM_ROLE, requester_email=email, provider=GITHUB_TEAM_RULE_PROVIDER)
+    held = _held_temporary_ends(user_id)
+    teams = []
+    for team in github_team.offered_teams(
+        snapshot,
+        github_user_id=user_id,
+        held=held,
+        opened=github_team.opened_by_rules(inputs, email=email),
+        now=now,
+        config=config,
+    ):
+        team_id = team.facts.team_id
+        until = held.get(str(team_id))
+        teams.append(
+            {
+                "team_id": str(team_id),
+                "name": team.facts.name,
+                "slug": team.facts.slug,
+                "temporary_until": None if until is None else until.isoformat(),
+            }
+        )
+    teams.sort(key=lambda entry: (entry["name"].casefold(), entry["team_id"]))
+    return _json_response(
+        200,
+        {"organization_id": TEAM_ORGANIZATION_ID, "teams": teams, "published_at": snapshot.published_at.isoformat()},
+    )
+
+
+def _held_temporary_ends(github_user_id: str) -> dict:
+    """``team_id`` to the end of each temporary membership the person holds. A failed lookup is empty, as in
+    :func:`_held_team_ids`.
+    """
+    from src.github_jit.team_policy import TEAM_ORGANIZATION_ID
+
+    try:
+        grants = _email_surface_team_store().held_temporary_for_user(github_user_id)
+    except Exception as error:  # noqa: BLE001 -- picker data; the submit reads the person's own rows again
+        logger.warning("github_jit.web.held_teams_unreadable exception_class=%s", type(error).__name__)
+        return {}
+    return {grant.team_id: grant.expires_at for grant in grants if grant.organization_id == TEAM_ORGANIZATION_ID}
+
+
+@_busy_on_unexpected_failure("identity")
+def _web_github_identity(identity) -> dict:
+    """The GitHub login each organization resolves for the signed-in person.
+
+    While ``github_jit.web_requests`` is off or intake is paused it answers 200
+    ``{"web_requests_enabled": false, "organizations": []}`` (never the submit route's 409/503: the
+    console reads this on every Requests view, and a 5xx there would page ``api_v1_5xx``), and builds
+    no deps. The console then keeps its presentation-only panel. The email is the verified session's. Lists
+    the primary organization only unless the multi-org flag allows more; a per-organization failure
+    is reported on that organization's entry (a code, never exception text), never as a 500.
+    """
+    from src.github_jit.team_policy import TEAM_ORGANIZATION_ID
+    from src.handlers import github_jit
+    from src.security.deadline import Deadline
+    from src.security.web_github import _json_response
+
+    from src.security.web_github import team_requests_enabled, web_requests_enabled
+
+    if not web_requests_enabled():
+        return _json_response(200, {"web_requests_enabled": False, "organizations": []})
+
+    deps = github_jit.web_boundary_deps(deadline=Deadline.start(budget_seconds=WEB_SUBMIT_BUDGET_SECONDS))
+    organizations = list(deps.organizations.organizations)
+    if not _non_primary_orgs_allowed(deps):
+        organizations = organizations[:1]
+
+    entries = []
+    for organization in organizations:
+        entry = {
+            "organization_id": organization.organization_id,
+            "organization_login": organization.login,
+            "github_login": None,
+            "github_user_id": None,
+            "unresolved_reason": None,
+        }
+        try:
+            resolved = deps.resolve_identity(
+                corporate_identity=identity.email, organization_id=organization.organization_id, surface="web"
+            )
+            entry["github_login"] = resolved.github_login
+            entry["github_user_id"] = resolved.github_user_id
+        except github_jit.IdentityUnresolved as unresolved:
+            entry["unresolved_reason"] = unresolved.reason
+        except Exception as error:  # noqa: BLE001 -- reported per organization, never a 500
+            logger.warning("github_jit.web.identity_failed exception_class=%s", type(error).__name__)
+            entry["unresolved_reason"] = "identity_unavailable"
+        entries.append(entry)
+    body = {"web_requests_enabled": True, "organizations": entries}
+    # Absent, never false: with teams off the answer keeps its bytes.
+    if team_requests_enabled() and any(
+        entry["organization_id"] == TEAM_ORGANIZATION_ID and entry["github_user_id"] for entry in entries
+    ):
+        body["teams_enabled"] = True
+    return _json_response(200, body)
 
 
 #: The slash command whose ``request`` subcommand opens the provider modal.
@@ -1273,6 +1955,13 @@ GITHUB_REPOSITORY_ACTION_ID = "repository_select"
 #: The provider screen's callback id. SHARED BY EVERY PROVIDER, which is why
 #: the predicate that uses it also tests the selected option.
 SYSTEM_SELECT_CALLBACK_ID = "system_select_modal"
+
+#: The organization step's screen, block and action ids. Kept here as literals (like the
+#: provider screen's) so the classifier never imports the handler module just to route; a
+#: test pins them equal to the handler's, which builds the view.
+GITHUB_ORG_SELECT_CALLBACK_ID = "github_org_select_modal"
+GITHUB_ORG_BLOCK_ID = "github_org_block"
+GITHUB_ORG_ACTION_ID = "github_org_select"
 
 
 #: Stamped on a cross-Lambda views.update that carries no private_metadata of its own.
@@ -1337,9 +2026,22 @@ def handle_slack_api_call(event: dict) -> dict:
             return {"ok": False, "error": "gateway_denied:malformed_view"}
         args = stamped
 
+    from slack_sdk.errors import SlackApiError
+
     from src.security.slack_gateway import gateway_response
 
-    return gateway_response(_get_gateway(), method, args)
+    _recheck_bot_token_if_due()
+    used = _config().get("SLACK_BOT_TOKEN")
+    try:
+        return gateway_response(_get_gateway(), method, args)
+    except SlackApiError as failure:
+        response = getattr(failure, "response", None)
+        code = response.get("error") if response is not None else None
+        # The client already reported the failure (gated re-read, clients dropped
+        # when the token changed); retry once only if it did change.
+        if code not in SLACK_TOKEN_AUTH_ERRORS or _config().get("SLACK_BOT_TOKEN") == used:
+            raise
+        return gateway_response(_get_gateway(), method, args)
 
 
 _MAX_FOLLOWUP_INTENT_ID_LENGTH = 128
@@ -1361,7 +2063,7 @@ _MAX_OPERATOR_TS_LENGTH = 32
 _TS_PATTERN = re.compile(r"^[0-9]{1,10}\.[0-9]{1,10}$")
 
 
-def _followup_deps():
+def _followup_deps(*, email_surface_deps=None):
     """Everything `run_followup` (and, Task 25, the two operator actions)
     needs, built from the SAME cached objects every other ack-path caller
     uses -- `_get_decision_stores()` (unbounded: these all run outside the
@@ -1392,14 +2094,20 @@ def _followup_deps():
     from src.services.dynamo import get_config_value
 
     region = os.environ.get("AWS_REGION", "us-east-1")
-    stores = _get_decision_stores()
+    # ``email_surface_deps`` (the web/MCP replay read): the email-surface stores and entitlement
+    # reader, so a replay never builds the unbounded, default-retry clients.
+    stores = _get_decision_stores() if email_surface_deps is None else _get_email_surface_stores()
 
     def _read_operation(entitlement_key: str):
         # Reuses github_jit._entitlement_store's own @lru_cache(maxsize=8) --
         # the SAME cached EntitlementStore boundary_deps()/web_boundary_deps()
         # already build for this table/region, rather than a fresh one per
         # follow-up run.
-        store = github_jit._entitlement_store(os.environ["GITHUB_ENTITLEMENTS_TABLE"], region)
+        table = os.environ["GITHUB_ENTITLEMENTS_TABLE"]
+        if email_surface_deps is not None:
+            store = github_jit._email_surface_entitlement_store(table, region)
+        else:
+            store = github_jit._entitlement_store(table, region)
         return store.read_operation_for_action(entitlement_key)
 
     def _invoke_authority(intent_id: str) -> None:
@@ -1414,16 +2122,70 @@ def _followup_deps():
         if not sent:
             logger.warning("github_jit.followup.authority_invoke_failed intent_id=%s", intent_id)
 
+    bundle = github_jit.boundary_deps() if email_surface_deps is None else email_surface_deps
     return FollowupDeps(
+        **_team_followup_reads(region, email_surface=email_surface_deps is not None),
         authority_store=stores["authority_store"],
         replay_store=stores["replay_store"],
         gateway=_get_gateway(),
         read_operation=_read_operation,
         read_config=get_config_value,
-        repository_name=github_jit.boundary_deps().read_repository_name,
+        repository_name=bundle.read_repository_name,
         invoke_authority=_invoke_authority,
         now=_now(),
+        organizations=bundle.organizations,
+        lookup_gateway=_followup_lookup_gateway,
     )
+
+
+def _team_followup_reads(region: str, *, email_surface: bool = False) -> dict:
+    """The two reads a team follow-up adds. The published list is read at most
+    once per returned set, so once per invocation, a failure included.
+    ``email_surface`` reads on the web and MCP clients, and gives no name for a
+    team that is not visible. Slack messages keep it.
+    """
+    from src.github_jit.team_policy import is_visible
+    from src.handlers import github_jit
+
+    def read_team_grant(entitlement_key: str, grant_id: str):
+        build = (
+            github_jit._email_surface_team_entitlement_store if email_surface else github_jit._team_entitlement_store
+        )
+        return build(os.environ["GITHUB_TEAM_ENTITLEMENTS_TABLE"], region).read_grant(entitlement_key, grant_id)
+
+    @functools.cache
+    def teams():
+        from src.github_jit.team_catalog import read_team_snapshot
+
+        build = github_jit._email_surface_stores if email_surface else github_jit._boundary_stores
+        catalog_store = build(
+            region,
+            os.environ["GITHUB_CATALOG_TABLE"],
+            os.environ["GITHUB_AUTHORITY_TABLE"],
+            os.environ["GITHUB_AUTHORITY_AUDIT_TABLE"],
+            os.environ["EVIDENCE_REPLAY_TABLE"],
+        )[0]
+        try:
+            return read_team_snapshot(catalog_store).teams
+        except Exception as error:  # noqa: BLE001 -- the name is for display; the id stands in
+            logger.warning("github_jit.followup.team_list_unreadable exception_class=%s", type(error).__name__)
+            return {}
+
+    def team_name(team_id: str) -> str | None:
+        team = teams().get(int(team_id))
+        if team is None or (email_surface and not is_visible(team.facts)):
+            return None
+        return team.facts.name
+
+    return {"read_team_grant": read_team_grant, "team_name": team_name}
+
+
+def _followup_lookup_gateway() -> "SlackGateway | None":  # noqa: F821
+    """The result-DM requester lookup's own client: :func:`_email_lookup_gateway` over a fresh
+    ``SLACK_EMAIL_LOOKUP_TIMEOUT_SECONDS`` budget (no resend, bounded), never the egress client."""
+    from src.security.deadline import SLACK_EMAIL_LOOKUP_TIMEOUT_SECONDS, Deadline
+
+    return _email_lookup_gateway(Deadline.start(budget_seconds=SLACK_EMAIL_LOOKUP_TIMEOUT_SECONDS))
 
 
 def handle_github_jit_followup(event: dict) -> dict:
@@ -1597,14 +2359,10 @@ def handle_slack_request(event: dict, deadline=None) -> dict:
 
         deadline = Deadline.start()
 
-    from src.security.slack_ingress import IngressRejected, assert_slack_request
+    from src.security.slack_ingress import IngressRejected
 
     try:
-        assertion = assert_slack_request(
-            event,
-            signing_secret=_config()["SLACK_SIGNING_SECRET"],
-            now=_now(),
-        )
+        assertion = _assert_slack_request_with_rotation(event)
     except IngressRejected as rejection:
         # .reason ONLY -- never str(exc), never exc_info: both format
         # __cause__, which on the parse path still carries the raw body.
@@ -1628,6 +2386,12 @@ def handle_slack_request(event: dict, deadline=None) -> dict:
                 "body": json.dumps({"challenge": challenge}),
                 "headers": {"Content-Type": "application/json", "Cache-Control": "no-store"},
             }
+
+
+    # The team screens, by callback and action id: ahead of the general GitHub
+    # submission test below, which would read them as the repository form.
+    if (team_answer := _handle_github_team_payload(event, assertion, deadline)) is not None:
+        return team_answer
 
     if assertion.is_github_jit:
         # NOT FORWARDED TO THE GENERAL HANDLER, deliberately. A github_jit_*
@@ -1663,11 +2427,19 @@ def handle_slack_request(event: dict, deadline=None) -> dict:
     # ORDER MATTERS: the suggestion test runs before the submission test only
     # because the two shapes are disjoint; neither can match the other.
     if _is_github_repository_suggestion(event):
-        return handle_repository_suggestion(event)
+        return handle_repository_suggestion(event, assertion)
+    if _is_github_org_selection(event):
+        return handle_org_selection(event, assertion)
     if _is_github_provider_selection(event):
         return handle_provider_selection(event, assertion)
     if _is_request_access_command(event) or _is_home_request_access_click(event):
         return handle_modal_open(event, assertion, deadline=deadline)
+    # The event's shape first, so no other Slack event costs a kill-switch read.
+    if _is_app_home_opened(event):
+        from src.security.web_github import team_requests_enabled
+
+        if team_requests_enabled():
+            return handle_app_home(assertion, deadline)
 
     return _forward(event, _get_signer().sign(assertion))
 
@@ -1691,7 +2463,7 @@ def _interactive_payload(event: dict) -> dict | None:
         if not payloads:
             return None
         document = json.loads(payloads[0])
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         return None
     return document if isinstance(document, dict) else None
 
@@ -1745,6 +2517,20 @@ def _is_github_provider_selection(event: dict) -> bool:
     return is_github_provider(selected)
 
 
+def _is_github_org_selection(event: dict) -> bool:
+    """The organization step's submission. INGRESS (C2).
+
+    The org view's ``callback_id`` is GitHub's alone, so unlike the provider screen no
+    selected-option test is needed. It carries no ``private_metadata``, which is why
+    ``slack_ingress`` does not classify it ``github_jit``: it is answered here, never
+    forwarded, because resolving the identity reads the catalog."""
+    document = _interactive_payload(event)
+    if document is None or document.get("type") != "view_submission":
+        return False
+    view = document.get("view")
+    return isinstance(view, dict) and view.get("callback_id") == GITHUB_ORG_SELECT_CALLBACK_ID
+
+
 def _captured_ack():
     """A Bolt-shaped ``ack`` that RECORDS instead of replying.
 
@@ -1766,7 +2552,17 @@ def _captured_ack():
     return ack, captured
 
 
-def handle_repository_suggestion(event: dict) -> dict:
+def _non_primary_orgs_allowed(deps) -> bool:
+    """Whether a NON-primary organization may be served right now: more than one is
+    configured AND the multi-org flag is on. Every ``multi_org_picker`` read on the
+    Slack surface is here; the handler module never reads the flag. The one-org path
+    never reaches the flag."""
+    from src.core.flags import is_enabled
+
+    return len(deps.organizations) > 1 and is_enabled("github_jit.multi_org_picker")
+
+
+def handle_repository_suggestion(event: dict, assertion) -> dict:
     """Answer the repository picker from THIS process's catalog. INGRESS (D).
 
     Synchronous request/response: a suggestion carries no ``trigger_id`` and
@@ -1776,13 +2572,22 @@ def handle_repository_suggestion(event: dict) -> dict:
     ``boundary_deps()`` rather than ``default_deps()``: the general bundle
     builds its catalog store from a variable this feature keeps off the
     general Lambda, and passing it here would defeat the point of the move.
+
+    THE ORGANIZATION COMES FROM THE FORM'S MAC, verified for the ASSERTION's actor, never
+    from the request body. ``body["user"]["id"]`` is rewritten from the assertion (as
+    :func:`handle_provider_selection` does) so a MAC minted for another actor fails.
+    Whether a non-primary organization may be served is decided HERE (the flag read) and
+    handed down; absent, the handler refuses it.
     """
     from src.handlers import github_jit
 
     document = _interactive_payload(event) or {}
+    body = dict(document)
+    body["user"] = {**(body.get("user") or {}), "id": assertion.actor_id}
     ack, captured = _captured_ack()
     try:
-        github_jit.handle_repository_options(ack, document, _deps=github_jit.boundary_deps())
+        deps = github_jit.boundary_deps()
+        github_jit.handle_repository_options(ack, body, _deps=deps, allow_non_primary=_non_primary_orgs_allowed(deps))
     except Exception:
         # An EMPTY option list, never a 500. Slack renders a failed
         # options load as a picker that spins forever, so a refusal the
@@ -1822,9 +2627,65 @@ def handle_provider_selection(event: dict, assertion) -> dict:
 
     ack, captured = _captured_ack()
     try:
-        _ack_github_details_modal(ack, body, _deps=github_jit.boundary_deps())
+        deps = github_jit.boundary_deps()
+        if _non_primary_orgs_allowed(deps):
+            # Two or more organizations and the flag on: ask which one first.
+            ack(response_action="update", view=github_jit.build_org_select_view(deps.organizations))
+        elif _team_step_offered(deps):
+            _ack_kind_view(ack, body, deps, organization_id=deps.organization_id)
+        else:
+            _ack_github_details_modal(ack, body, _deps=deps)
     except Exception:
         logger.exception("github_jit.provider_selection.failed")
+        return _error_modal_response(
+            "GitHub access requests could not be loaded just now. Please try again in a moment."
+        )
+    if "view" not in captured:
+        return _error_modal_response(
+            "GitHub access requests could not be loaded just now. Please try again in a moment."
+        )
+    return {
+        "statusCode": 200,
+        "headers": {"content-type": "application/json"},
+        "body": json.dumps({"response_action": captured.get("response_action", "update"), "view": captured["view"]}),
+    }
+
+
+def handle_org_selection(event: dict, assertion) -> dict:
+    """The organization step's submission: show the details screen for THAT organization.
+
+    The chosen value is read from the signed body and trusted only if it is in the
+    configured list AND the flag is on (a view opened before a kill is refused). It is
+    then used for exactly two things: which organization's identity snapshot is read, and
+    the organization the new form's MAC binds. The actor comes from the assertion.
+    """
+    from src.handlers import github_jit
+    from src.handlers.modals import _ack_github_details_modal
+
+    document = _interactive_payload(event) or {}
+    body = dict(document)
+    body["user"] = {**(body.get("user") or {}), "id": assertion.actor_id}
+    try:
+        value = body["view"]["state"]["values"][GITHUB_ORG_BLOCK_ID][GITHUB_ORG_ACTION_ID]["selected_option"]["value"]
+    except (KeyError, TypeError):
+        logger.warning("github_jit.org_selection.malformed")
+        return _modal_refusal(GITHUB_FORM_STALE_MESSAGE)
+
+    ack, captured = _captured_ack()
+    try:
+        deps = github_jit.boundary_deps()
+        if not isinstance(value, str) or value not in deps.organizations:
+            logger.warning("github_jit.org_selection.organization_not_configured")
+            return _modal_refusal(GITHUB_FORM_STALE_MESSAGE)
+        if not _non_primary_orgs_allowed(deps):
+            logger.warning("github_jit.org_selection.flag_off")
+            return _modal_refusal(GITHUB_ORG_PAUSED_MESSAGE)
+        if _team_step_offered(deps, value):
+            _ack_kind_view(ack, body, deps, organization_id=value)
+        else:
+            _ack_github_details_modal(ack, body, _deps=deps, organization_id=value)
+    except Exception:
+        logger.exception("github_jit.org_selection.failed")
         return _error_modal_response(
             "GitHub access requests could not be loaded just now. Please try again in a moment."
         )
@@ -1947,6 +2808,45 @@ def _is_home_request_access_click(event: dict) -> bool:
     return actions[0].get("action_id") == HOME_REQUEST_ACTION_ID
 
 
+def _is_app_home_opened(event: dict) -> bool:
+    """An Events API ``app_home_opened`` for the Home tab, from the SIGNED bytes.
+
+    Tolerant like ``_interactive_payload``: it only chooses a route, so a body
+    that cannot be parsed answers ``False`` and is forwarded.
+    """
+    from src.security.slack_ingress import IngressRejected, raw_body_bytes
+
+    try:
+        document = json.loads(raw_body_bytes(event).decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError, IngressRejected):
+        return False
+    if not isinstance(document, dict) or document.get("type") != "event_callback":
+        return False
+    inner = document.get("event")
+    return isinstance(inner, dict) and inner.get("type") == "app_home_opened" and inner.get("tab") == "home"
+
+
+def handle_app_home(assertion, deadline) -> dict:
+    """Publish the App Home HERE, while team requests are on.
+
+    The general Slack function renders it otherwise and does not hold the flag.
+    Always an empty 200: a failed publish is logged, never surfaced to Slack. The
+    client is the deadline-capped one, so a slow Slack is cut off within the time
+    Slack allows for an answer. A refused connection is the exception: the SDK
+    sends it once more, which can take longer.
+    """
+    from src.handlers.home import build_home_view
+
+    try:
+        gateway = _ack_gateway(deadline) if deadline.slack_timeout() is not None else None
+        if gateway is None:
+            raise TimeoutError("no time left to publish")
+        gateway.call("views.publish", {"user_id": assertion.actor_id, "view": build_home_view(teams=True)})
+    except Exception as exc:
+        logger.warning("github_jit.app_home.publish_failed exception_class=%s", type(exc).__name__)
+    return {"statusCode": 200, "body": "", "headers": {}}
+
+
 def _bolt_gateway_client():
     """A Bolt-shaped Slack client that calls the gateway IN-PROCESS.
 
@@ -2030,6 +2930,62 @@ def handle_modal_open(event: dict, assertion, deadline=None) -> dict:
     return {"statusCode": 200, "body": "", "headers": {}}
 
 
+def _policy_stores(authority_store, dynamodb_resource, region) -> dict:
+    """The two policy objects both store dicts carry: the approver check and the request re-check."""
+    from src.github_jit.authority import GitHubRequestPolicy
+    from src.github_jit.catalog import CatalogStore
+    from src.github_jit.config import GitHubJitConfig
+    from src.github_jit.inputs import load_policy_inputs
+    from src.github_jit.team_authority import authorize_team_request
+    from src.github_jit.team_catalog import read_team_snapshot
+    from src.security.decision_dispatch import ApproverPolicy
+    from src.security.policy_authority import PolicyAuthorityStore
+
+    def team_policy(intent):
+        def teams():
+            catalog = CatalogStore(
+                table_name=os.environ["GITHUB_CATALOG_TABLE"],
+                region_name=region,
+                dynamodb_resource=dynamodb_resource,
+            )
+            return read_team_snapshot(catalog)
+
+        return authorize_team_request(
+            intent,
+            store=authority_store,
+            load_inputs=load_policy_inputs,
+            read_snapshot=teams,
+            config=GitHubJitConfig(clock_allowance_seconds=5, ambiguous_call_quarantine_seconds=180),
+            now=_now(),
+        )
+
+    return {
+        "policy_authority": ApproverPolicy(
+            PolicyAuthorityStore(
+                table_name=os.environ["POLICY_AUTHORITY_TABLE"],
+                region_name=region,
+                dynamodb_resource=dynamodb_resource,
+            ),
+            approver_email_resolver=_approver_email_resolver,
+        ),
+        # TASK 9: the REQUEST re-check, distinct from the APPROVER check
+        # above. ApproverPolicy answers "may this person decide?";
+        # without this one nothing ever asks "is this request still
+        # allowed to proceed?", so an administrator could approve a
+        # request the ruleset denies and every downstream check would
+        # pass. The AWS path performs the same re-check at approval time.
+        #
+        # ``load_inputs`` rather than a prebuilt bundle: the role is not
+        # known until dispatch_decision has read the intent, and the AWS
+        # reference row to fetch depends on it.
+        "request_policy": GitHubRequestPolicy(
+            store=authority_store,
+            load_inputs=load_policy_inputs,
+            team_policy=team_policy,
+        ),
+    }
+
+
 def _get_decision_stores(*, bounded: bool = False):
     """The stores the decision/submission/follow-up paths need, built once
     per process -- ONE cache per ``bounded`` value, not a single dict keyed
@@ -2063,11 +3019,7 @@ def _get_decision_stores(*, bounded: bool = False):
     if cached is not None:
         return cached
 
-    from src.github_jit.authority import GitHubRequestPolicy
     from src.github_jit.authority_store import AuthorityStore
-    from src.github_jit.inputs import load_policy_inputs
-    from src.security.decision_dispatch import ApproverPolicy
-    from src.security.policy_authority import PolicyAuthorityStore
     from src.security.store import EvidenceReplayStore
 
     region = os.environ.get("AWS_REGION", "us-east-1")
@@ -2083,6 +3035,7 @@ def _get_decision_stores(*, bounded: bool = False):
         region_name=region,
         dynamodb_resource=dynamodb_resource,
         dynamodb_client=dynamodb_client,
+        accept_teams=True,
     )
     stores = {
         "authority_store": authority_store,
@@ -2092,28 +3045,7 @@ def _get_decision_stores(*, bounded: bool = False):
             dynamodb_resource=dynamodb_resource,
             dynamodb_client=dynamodb_client,
         ),
-        "policy_authority": ApproverPolicy(
-            PolicyAuthorityStore(
-                table_name=os.environ["POLICY_AUTHORITY_TABLE"],
-                region_name=region,
-                dynamodb_resource=dynamodb_resource,
-            ),
-            approver_email_resolver=_approver_email_resolver,
-        ),
-        # TASK 9: the REQUEST re-check, distinct from the APPROVER check
-        # above. ApproverPolicy answers "may this person decide?";
-        # without this one nothing ever asks "is this request still
-        # allowed to proceed?", so an administrator could approve a
-        # request the ruleset denies and every downstream check would
-        # pass. The AWS path performs the same re-check at approval time.
-        #
-        # ``load_inputs`` rather than a prebuilt bundle: the role is not
-        # known until dispatch_decision has read the intent, and the AWS
-        # reference row to fetch depends on it.
-        "request_policy": GitHubRequestPolicy(
-            store=authority_store,
-            load_inputs=load_policy_inputs,
-        ),
+        **_policy_stores(authority_store, dynamodb_resource, region),
     }
     if bounded:
         from src.security.protected_messages import ProtectedMessageStore
@@ -2137,6 +3069,147 @@ def _get_decision_stores(*, bounded: bool = False):
     else:
         _decision_stores = stores
     return stores
+
+
+_email_surface_decision_stores = None
+
+
+def _get_email_surface_stores():
+    """:func:`_get_decision_stores`' counterpart for the web and MCP email surfaces.
+
+    The same keys, built on ``email_surface_client_config()`` (3 attempts, 1.0 s
+    connect, 2.0 s read) instead of the one-attempt Slack ack clients, because
+    these requests have a 12 s budget and a transient DynamoDB fault should be
+    retried, not refused. ``authority_store`` and ``replay_store`` are the SAME
+    instances ``web_boundary_deps`` builds (one lru-cached builder), so the create
+    and the claim share a connection pool. ``view_claim_store`` keeps the 35 s
+    ``VIEW_CLAIM_LEASE_SECONDS`` lease, so the 12 s budget always fits inside it;
+    the 120 s ``replay_store`` is never used to claim. Cached per process, reset
+    by :func:`_reset_warm_state`.
+    """
+    global _email_surface_decision_stores
+    if _email_surface_decision_stores is not None:
+        return _email_surface_decision_stores
+
+    from src.handlers import github_jit
+    from src.security.protected_messages import ProtectedMessageStore
+    from src.security.store import EvidenceReplayStore
+    from src.security.view_submission_identity import VIEW_CLAIM_LEASE_SECONDS
+
+    region = os.environ.get("AWS_REGION", "us-east-1")
+    resource, client = github_jit._email_surface_dynamodb(region)
+    _, authority_store, replay_store = github_jit._email_surface_stores(
+        region,
+        os.environ["GITHUB_CATALOG_TABLE"],
+        os.environ["GITHUB_AUTHORITY_TABLE"],
+        os.environ["GITHUB_AUTHORITY_AUDIT_TABLE"],
+        os.environ["EVIDENCE_REPLAY_TABLE"],
+    )
+    _email_surface_decision_stores = {
+        "authority_store": authority_store,
+        "replay_store": replay_store,
+        "view_claim_store": EvidenceReplayStore(
+            table_name=os.environ["EVIDENCE_REPLAY_TABLE"],
+            region_name=region,
+            dynamodb_resource=resource,
+            dynamodb_client=client,
+            lease_seconds=VIEW_CLAIM_LEASE_SECONDS,
+        ),
+        "protected_store": ProtectedMessageStore(table=resource.Table(os.environ["PROTECTED_MESSAGES_TABLE"])),
+        **_policy_stores(authority_store, resource, region),
+    }
+    return _email_surface_decision_stores
+
+
+def _github_mcp_services():
+    """The boundary's services for the GitHub MCP tools (ruling A19), every one a lazy callable.
+
+    Nothing is built here: a flag-off or non-person call never builds deps or touches a store, because
+    the tool gates run before any of these is invoked.
+    """
+    from src.handlers import github_jit
+    from src.security.github_mcp_app import McpServices
+    from src.security.web_github import mcp_requests_enabled, team_requests_enabled
+
+    def submit_services(deadline):
+        deps = github_jit.web_boundary_deps(deadline=deadline)
+        return _email_submit_services(deps=deps, deadline=deadline)
+
+    return McpServices(
+        submit_services=submit_services,
+        surface_stores=_get_email_surface_stores,
+        mcp_requests_enabled=mcp_requests_enabled,
+        team_requests_enabled=team_requests_enabled,
+        read_teams=_read_email_surface_teams,
+        held_temporary_ends=_held_temporary_ends,
+    )
+
+
+def _email_submit_services(*, deps, deadline):
+    """The :class:`EmailSubmitServices` for one web or MCP request, wired to this process's own helpers.
+
+    Nothing here moves Slack-path logic: each field is the existing helper, handed to the core as a
+    callable so the core never imports this module.
+    """
+    from src.security.github_email_submit import EmailSubmitServices, TeamSubmitServices
+    from src.security.web_github import accepting_requests, team_requests_enabled
+
+    def _read_snapshot(intent_id: str):
+        from src.security.github_followup import read_snapshot
+
+        return read_snapshot(intent_id, _followup_deps(email_surface_deps=deps))
+
+    return EmailSubmitServices(
+        deps=deps,
+        deadline=deadline,
+        now=_now,
+        intake_open=accepting_requests,
+        non_primary_orgs_allowed=_non_primary_orgs_allowed,
+        get_stores=_get_email_surface_stores,
+        release_claim=_release_view_claim,
+        commit_landed=_commit_landed,
+        invoke_followup=_invoke_followup,
+        invoke_authority=_invoke_authority_if_budget_allows,
+        slack_gateway=_email_lookup_gateway,
+        read_snapshot=_read_snapshot,
+        teams=TeamSubmitServices(enabled=team_requests_enabled, create=_create_team_from_email),
+    )
+
+
+def _read_email_surface_teams():
+    """The published team list, on the web and MCP clients. ``LookupError`` when there is none."""
+    from src.handlers import github_jit
+
+    catalog_store = github_jit._email_surface_stores(
+        os.environ.get("AWS_REGION", "us-east-1"),
+        os.environ["GITHUB_CATALOG_TABLE"],
+        os.environ["GITHUB_AUTHORITY_TABLE"],
+        os.environ["GITHUB_AUTHORITY_AUDIT_TABLE"],
+        os.environ["EVIDENCE_REPLAY_TABLE"],
+    )[0]
+    return _read_published_teams(catalog_store)
+
+
+def _email_surface_team_store():
+    from src.handlers import github_jit
+
+    return github_jit._email_surface_team_entitlement_store(
+        os.environ["GITHUB_TEAM_ENTITLEMENTS_TABLE"], os.environ.get("AWS_REGION", "us-east-1")
+    )
+
+
+def _create_team_from_email(**kwargs):
+    """``create_team_from_email_boundary`` on this process's email-surface stores, built on use."""
+    from src.handlers import github_team
+
+    stores = _get_email_surface_stores()
+    return github_team.create_team_from_email_boundary(
+        read_teams=_read_email_surface_teams,
+        authority_store=stores["authority_store"],
+        team_store=_email_surface_team_store(),
+        replay_store=stores["replay_store"],
+        **kwargs,
+    )
 
 
 def _ephemeral(text: str) -> dict:
@@ -2232,6 +3305,30 @@ GITHUB_SUBMIT_BUSY_MESSAGE = "Busy, please submit again"
 #: The metadata MAC failed: the form was not issued by this boundary, or has aged out.
 GITHUB_FORM_STALE_MESSAGE = "This form is out of date or was not issued by Cloud Access. Please open it again."
 
+#: Intake is off, or team requests are.
+GITHUB_REQUESTS_PAUSED_MESSAGE = (
+    "GitHub access requests are paused right now. Existing grants are unaffected "
+    "and will still expire and be revoked on schedule."
+)
+
+#: Only the team switch is off: repository requests still work.
+GITHUB_TEAM_REQUESTS_PAUSED_MESSAGE = (
+    "GitHub team requests are paused right now. Existing memberships are unaffected, "
+    "and temporary ones will still end on schedule."
+)
+
+#: A non-primary organization while ``github_jit.multi_org_picker`` is off (a form opened
+#: before a kill, or a request for a paused organization). Existing grants are untouched.
+GITHUB_ORG_PAUSED_MESSAGE = (
+    "GitHub access requests for this organization are paused right now. Existing grants are "
+    "unaffected and will still expire and be revoked on schedule."
+)
+
+#: The submitted repository is not in the organization the form was issued for.
+GITHUB_REPOSITORY_NOT_IN_ORG_MESSAGE = (
+    "That repository is not in the selected GitHub organization. Please reopen the form and choose again."
+)
+
 #: Another invocation of the same form still holds the view claim. Shown as a field error so the form stays open.
 GITHUB_SUBMIT_IN_PROGRESS_MESSAGE = "This request is still being processed. Press Submit again in a few seconds."
 
@@ -2254,18 +3351,19 @@ GITHUB_SUBJECT_MISMATCH_TEMPLATE = (
 _VIEW_CLAIM_LOG_PREFIX = "github_jit.submission.view"
 
 
-def _modal_errors(text: str) -> dict:
+def _modal_errors(text: str, block_id: str | None = None) -> dict:
     """A ``response_action: errors`` answer, which keeps the form OPEN with
     ``text`` under the repository field, unlike :func:`_modal_refusal`, which
     replaces the view with a dead end. Used where the requester should simply
     retry. ``ERROR_BLOCK_ID`` is the details modal's first input block, so
-    Slack has a field to attach the message to."""
+    Slack has a field to attach the message to; another form passes its own
+    ``block_id``."""
     from src.handlers.github_jit import ERROR_BLOCK_ID
 
     return {
         "statusCode": 200,
         "headers": {"content-type": "application/json"},
-        "body": json.dumps({"response_action": "errors", "errors": {ERROR_BLOCK_ID: text}}),
+        "body": json.dumps({"response_action": "errors", "errors": {block_id or ERROR_BLOCK_ID: text}}),
     }
 
 
@@ -2292,7 +3390,7 @@ def _is_view_submission(event: dict) -> bool:
         if not payloads:
             return False
         document = json.loads(payloads[0])
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         return False
     return isinstance(document, dict) and document.get("type") == "view_submission"
 
@@ -2304,7 +3402,9 @@ def _release_view_claim(store, key: str, *, claimant: str, reason: str) -> None:
     release_best_effort(store, key, claimant=claimant, now=_now(), reason=reason, log_prefix=_VIEW_CLAIM_LOG_PREFIX)
 
 
-def _transport_busy(store, key: str, *, claimant: str, stage: str, error: Exception, intent_id: str | None) -> dict:
+def _transport_busy(
+    store, key: str, *, claimant: str, stage: str, error: Exception, intent_id: str | None, block_id: str | None = None
+) -> dict:
     """Answer BUSY for a botocore or replay-store failure and give the view claim back.
 
     The cause is logged (class and AWS error code, with the traceback, which
@@ -2323,7 +3423,7 @@ def _transport_busy(store, key: str, *, claimant: str, stage: str, error: Except
         exc_info=error,
     )
     _release_view_claim(store, key, claimant=claimant, reason=f"transport_{stage}")
-    return _modal_errors(GITHUB_SUBMIT_BUSY_MESSAGE)
+    return _modal_errors(GITHUB_SUBMIT_BUSY_MESSAGE, block_id)
 
 
 def _commit_landed(store, key: str, *, intent_id: str) -> bool:
@@ -2353,6 +3453,65 @@ def _commit_landed(store, key: str, *, intent_id: str) -> bool:
         and claim.get("state") == "complete"
         and (claim.get("result") or {}).get("intent_id") == intent_id
     )
+
+
+def _claim_view(view_claim_store, key: str, *, claimant: str, deadline, block_id: str | None = None) -> dict | None:
+    """Claim this view. ``None`` when this invocation now holds it, else the answer."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from src.security.store import ClaimInProgress, ReplayStoreError
+
+    try:
+        claim = view_claim_store.begin_claim(key, claimant=claimant, now=_now())
+    except ClaimInProgress:
+        # Another invocation of this same form is still running. The form
+        # stays open: the next submit replays or meets that invocation's
+        # real outcome.
+        logger.info("github_jit.submission.view_in_progress")
+        return _modal_errors(GITHUB_SUBMIT_IN_PROGRESS_MESSAGE, block_id)
+    except (BotoCoreError, ClientError, ReplayStoreError) as error:
+        # AFTER ClaimInProgress, which subclasses ReplayStoreError: that claim
+        # belongs to someone else and must keep its own answer and never be
+        # released. Here the claim Put may or may not have landed; a release
+        # by this claimant is a fenced no-op when it did not.
+        return _transport_busy(
+            view_claim_store,
+            key,
+            claimant=claimant,
+            stage="begin_claim",
+            error=error,
+            intent_id=None,
+            block_id=block_id,
+        )
+    if claim.replayed:
+        replayed_intent_id = (claim.result or {}).get("intent_id")
+        if not isinstance(replayed_intent_id, str) or not replayed_intent_id:
+            logger.error("github_jit.submission.view_replayed_without_intent")
+            return _modal_refusal(GITHUB_SUBMIT_FAILED_MESSAGE)
+        logger.info("github_jit.submission.view_replayed intent_id=%s", replayed_intent_id)
+        _invoke_followup(replayed_intent_id, deadline)
+        return {"statusCode": 200, "body": "", "headers": {}}
+    return None
+
+
+def _report_submit_busy(busy) -> None:
+    """Log why a submission was answered "busy", and report a dead Slack token."""
+    # The cause is logged, not just the reason: every users.info failure
+    # answers busy, so a permanent fault (invalid_auth, missing_scope, a
+    # revoked token) would otherwise look like a blip forever. The traceback
+    # carries only the Slack error payload, never the token.
+    cause = busy.__cause__
+    cause_response = getattr(cause, "response", None)
+    logger.warning(
+        "github_jit.submission.busy reason=%s cause_class=%s slack_error=%s",
+        busy.reason,
+        type(cause).__name__ if cause is not None else None,
+        cause_response.get("error") if hasattr(cause_response, "get") else None,
+        exc_info=cause,
+    )
+    # github_jit builds its own bot-token client (it must not import this module),
+    # so a token-auth failure there reaches the boundary only as this cause.
+    _on_slack_token_error(cause)
 
 
 def handle_github_jit_submission(event: dict, assertion, deadline=None) -> dict:
@@ -2399,15 +3558,12 @@ def handle_github_jit_submission(event: dict, assertion, deadline=None) -> dict:
     from botocore.exceptions import BotoCoreError, ClientError
 
     from src.core.errors import CoreError
-    from src.github_jit.authority import EVALUATION_EVIDENCE_ID, AuthorityRefused, RequesterIdentityInconsistent
+    from src.github_jit.authority import AuthorityRefused, RequesterIdentityInconsistent
     from src.handlers import github_jit
-    from src.security.decision_dispatch import DECISION_EVIDENCE_ID
     from src.security.deadline import CLAIM_FLOOR_SECONDS
-    from src.security.evidence import Action, action_binding_digest, intent_digest
     from src.security.modal_metadata import MetadataRejected, verify_metadata
     from src.security.slack_rendering import escape_mrkdwn
-    from src.security.store import ClaimInProgress, ReplayStoreError, _isoformat
-    from src.security.submission_dispatch import SubmissionRefused, commit_submission, route_from_stored
+    from src.security.store import ReplayStoreError
     from src.security.view_submission_identity import view_claim_key
     from src.security.web_github import accepting_requests
 
@@ -2431,10 +3587,7 @@ def handle_github_jit_submission(event: dict, assertion, deadline=None) -> dict:
     # two-flag design exists to prevent, reached through the wrong door.
     if not accepting_requests():
         logger.warning("github_jit.submission.intake_paused")
-        return _modal_refusal(
-            "GitHub access requests are paused right now. Existing grants are unaffected "
-            "and will still expire and be revoked on schedule."
-        )
+        return _modal_refusal(GITHUB_REQUESTS_PAUSED_MESSAGE)
 
     # The claim key is pure derivation, so it may precede the MAC check and
     # writes nothing.
@@ -2457,9 +3610,22 @@ def handle_github_jit_submission(event: dict, assertion, deadline=None) -> dict:
     except MetadataRejected as rejected:
         logger.warning("github_jit.submission.metadata_rejected reason=%s", rejected.reason)
         return _modal_refusal(GITHUB_FORM_STALE_MESSAGE)
+    if verified.target_kind != "repository":
+        logger.warning("github_jit.submission.metadata_for_another_form")
+        return _modal_refusal(GITHUB_FORM_STALE_MESSAGE)
     # The organization that goes into the intent is the MAC'd one, not whatever
     # ``parse_submission`` read out of the same blob.
     fields = {**fields, "organization_id": verified.organization_id}
+
+    # Built ONCE, here, so the organization checks read the same configured list
+    # ``create_from_boundary`` and the receipt use. Nothing is claimed yet.
+    deps = github_jit.boundary_deps(deadline=deadline)
+    if verified.organization_id not in deps.organizations:
+        logger.warning("github_jit.submission.organization_not_configured")
+        return _modal_refusal(GITHUB_FORM_STALE_MESSAGE)
+    if verified.organization_id != deps.organizations.primary.organization_id and not _non_primary_orgs_allowed(deps):
+        logger.warning("github_jit.submission.non_primary_paused")
+        return _modal_refusal(GITHUB_ORG_PAUSED_MESSAGE)
 
     if not deadline.allows(CLAIM_FLOOR_SECONDS):
         logger.info("github_jit.submission.busy_before_claim")
@@ -2471,35 +3637,12 @@ def handle_github_jit_submission(event: dict, assertion, deadline=None) -> dict:
     view_claim_store = stores["view_claim_store"]
     authority_store = stores["authority_store"]
     claimant = f"boundary-{uuid.uuid4()}"
-    try:
-        claim = view_claim_store.begin_claim(key, claimant=claimant, now=_now())
-    except ClaimInProgress:
-        # Another invocation of this same form is still running. The form
-        # stays open: the next submit replays or meets that invocation's
-        # real outcome.
-        logger.info("github_jit.submission.view_in_progress")
-        return _modal_errors(GITHUB_SUBMIT_IN_PROGRESS_MESSAGE)
-    except (BotoCoreError, ClientError, ReplayStoreError) as error:
-        # AFTER ClaimInProgress, which subclasses ReplayStoreError: that claim
-        # belongs to someone else and must keep its own answer and never be
-        # released. Here the claim Put may or may not have landed; a release
-        # by this claimant is a fenced no-op when it did not.
-        return _transport_busy(
-            view_claim_store, key, claimant=claimant, stage="begin_claim", error=error, intent_id=None
-        )
-    if claim.replayed:
-        replayed_intent_id = (claim.result or {}).get("intent_id")
-        if not isinstance(replayed_intent_id, str) or not replayed_intent_id:
-            logger.error("github_jit.submission.view_replayed_without_intent")
-            return _modal_refusal(GITHUB_SUBMIT_FAILED_MESSAGE)
-        logger.info("github_jit.submission.view_replayed intent_id=%s", replayed_intent_id)
-        _invoke_followup(replayed_intent_id, deadline)
-        return {"statusCode": 200, "body": "", "headers": {}}
+    if (answer := _claim_view(view_claim_store, key, claimant=claimant, deadline=deadline)) is not None:
+        return answer
 
     # Create. Narrow on purpose: a refusal arm here must not be able to answer
     # for an exception raised by the read-back or the digest below.
     try:
-        deps = github_jit.boundary_deps(deadline=deadline)
         record = github_jit.create_from_boundary(
             fields=fields,
             verified_actor_id=assertion.actor_id,
@@ -2509,19 +3652,7 @@ def handle_github_jit_submission(event: dict, assertion, deadline=None) -> dict:
             deadline=deadline,
         )
     except github_jit.SubmitBusy as busy:
-        # The cause is logged, not just the reason: every users.info failure
-        # answers busy, so a permanent fault (invalid_auth, missing_scope, a
-        # revoked token) would otherwise look like a blip forever. The traceback
-        # carries only the Slack error payload, never the token.
-        cause = busy.__cause__
-        cause_response = getattr(cause, "response", None)
-        logger.warning(
-            "github_jit.submission.busy reason=%s cause_class=%s slack_error=%s",
-            busy.reason,
-            type(cause).__name__ if cause is not None else None,
-            cause_response.get("error") if hasattr(cause_response, "get") else None,
-            exc_info=cause,
-        )
+        _report_submit_busy(busy)
         _release_view_claim(view_claim_store, key, claimant=claimant, reason=f"busy_{busy.reason}")
         return _modal_errors(GITHUB_SUBMIT_BUSY_MESSAGE)
     except github_jit.IdentityUnresolved as unresolved:
@@ -2556,6 +3687,9 @@ def handle_github_jit_submission(event: dict, assertion, deadline=None) -> dict:
             "We could not verify your identity for this request. Please try again or contact "
             "an operator if this keeps happening."
         )
+    except github_jit.RepositoryNotInOrganization:
+        _release_view_claim(view_claim_store, key, claimant=claimant, reason="repository_not_in_organization")
+        return _modal_refusal(GITHUB_REPOSITORY_NOT_IN_ORG_MESSAGE)
     except github_jit.PreflightRefused as refused:
         # already_has_access / baseline_unresolved / revocation_pending --
         # three states, three messages, carried through from core rather than
@@ -2587,6 +3721,50 @@ def handle_github_jit_submission(event: dict, assertion, deadline=None) -> dict:
         _release_view_claim(view_claim_store, key, claimant=claimant, reason="unexpected_exception")
         raise
 
+    return _commit_and_answer(
+        record,
+        authority_store=authority_store,
+        view_claim_store=view_claim_store,
+        key=key,
+        claimant=claimant,
+        assertion=assertion,
+        verified=verified,
+        deps=deps,
+        deadline=deadline,
+    )
+
+
+def _commit_and_answer(
+    record,
+    *,
+    authority_store,
+    view_claim_store,
+    key: str,
+    claimant: str,
+    assertion,
+    verified,
+    deps,
+    deadline,
+    target_kind: str | None = None,
+    block_id: str | None = None,
+    render_context=None,
+) -> dict:
+    """What every modal submission does once its request is created, holding the
+    view claim: read back, commit, receipt, follow-up, authority.
+
+    ``target_kind`` names the pending row of a request that is not a repository
+    one, ``block_id`` the form field a retry message goes on, and
+    ``render_context`` builds the receipt's context for that kind.
+    """
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from src.github_jit.authority import EVALUATION_EVIDENCE_ID
+    from src.security.decision_dispatch import DECISION_EVIDENCE_ID
+    from src.security.deadline import CLAIM_FLOOR_SECONDS
+    from src.security.evidence import Action, action_binding_digest, intent_digest
+    from src.security.store import ReplayStoreError, _isoformat
+    from src.security.submission_dispatch import SubmissionRefused, commit_submission, route_from_stored
+
     try:
         intent_id = record.intent.intent_id
         # The stored rows, not the in-memory record: ``create_request`` returns
@@ -2596,7 +3774,13 @@ def handle_github_jit_submission(event: dict, assertion, deadline=None) -> dict:
         evaluation = authority_store.read_evidence(intent_id, EVALUATION_EVIDENCE_ID) or {}
     except (BotoCoreError, ClientError, ReplayStoreError) as error:
         return _transport_busy(
-            view_claim_store, key, claimant=claimant, stage="read_back", error=error, intent_id=intent_id
+            view_claim_store,
+            key,
+            claimant=claimant,
+            stage="read_back",
+            error=error,
+            intent_id=intent_id,
+            block_id=block_id,
         )
     except Exception:
         _release_view_claim(view_claim_store, key, claimant=claimant, reason="unexpected_exception")
@@ -2607,7 +3791,7 @@ def handle_github_jit_submission(event: dict, assertion, deadline=None) -> dict:
         if not deadline.allows(CLAIM_FLOOR_SECONDS):
             logger.info("github_jit.submission.busy_before_commit intent_id=%s", intent_id)
             _release_view_claim(view_claim_store, key, claimant=claimant, reason="busy_before_commit")
-            return _modal_errors(GITHUB_SUBMIT_BUSY_MESSAGE)
+            return _modal_errors(GITHUB_SUBMIT_BUSY_MESSAGE, block_id)
         if record.intent.actor_id != assertion.actor_id:
             logger.error("github_jit.submission.actor_mismatch intent_id=%s", intent_id)
             _release_view_claim(view_claim_store, key, claimant=claimant, reason="actor_mismatch")
@@ -2652,6 +3836,7 @@ def handle_github_jit_submission(event: dict, assertion, deadline=None) -> dict:
             route=route,
             submission_payload=submission_payload,
             now=commit_now,
+            target_kind=target_kind,
         )
     except SubmissionRefused as refused:
         if refused.outcome_unknown:
@@ -2660,17 +3845,23 @@ def handle_github_jit_submission(event: dict, assertion, deadline=None) -> dict:
             # the claim row is the evidence either way.
             if not _commit_landed(view_claim_store, key, intent_id=intent_id):
                 logger.warning("github_jit.submission.commit_unknown_not_landed intent_id=%s", intent_id)
-                return _modal_errors(GITHUB_SUBMIT_BUSY_MESSAGE)
+                return _modal_errors(GITHUB_SUBMIT_BUSY_MESSAGE, block_id)
             logger.warning("github_jit.submission.commit_unknown_landed intent_id=%s", intent_id)
         elif refused.reason == "busy":
             logger.warning("github_jit.submission.commit_busy intent_id=%s", intent_id)
-            return _modal_errors(GITHUB_SUBMIT_BUSY_MESSAGE)
+            return _modal_errors(GITHUB_SUBMIT_BUSY_MESSAGE, block_id)
         else:
             logger.error("github_jit.submission.commit_refused intent_id=%s reason=%s", intent_id, refused.reason)
             return _modal_refusal(GITHUB_SUBMIT_FAILED_MESSAGE)
     except (BotoCoreError, ClientError, ReplayStoreError) as error:
         return _transport_busy(
-            view_claim_store, key, claimant=claimant, stage="commit", error=error, intent_id=intent_id
+            view_claim_store,
+            key,
+            claimant=claimant,
+            stage="commit",
+            error=error,
+            intent_id=intent_id,
+            block_id=block_id,
         )
     except Exception:
         _release_view_claim(view_claim_store, key, claimant=claimant, reason="commit_unexpected_exception")
@@ -2682,7 +3873,12 @@ def handle_github_jit_submission(event: dict, assertion, deadline=None) -> dict:
     # may undo or 500 the request: it is committed and live.
     _post_commit_deadline_hook(deadline)
     receipt = _post_submission_receipt(
-        record, deps, authority_store=authority_store, status=_RECEIPT_STATUS[route], deadline=deadline
+        record,
+        deps,
+        authority_store=authority_store,
+        status=_RECEIPT_STATUS[route],
+        deadline=deadline,
+        render_context=render_context,
     )
     _invoke_followup(intent_id, deadline)
     if route == "execute":
@@ -2699,7 +3895,9 @@ def handle_github_jit_submission(event: dict, assertion, deadline=None) -> dict:
 _RECEIPT_STATUS = {"execute": "submitted_auto", "approval": "submitted_approval"}
 
 
-def _post_submission_receipt(record, deps, *, authority_store, status: str, deadline) -> "ReceiptResult | None":  # noqa: F821 -- the type lives in the handler module, imported lazily
+def _post_submission_receipt(
+    record, deps, *, authority_store, status: str, deadline, render_context=None
+) -> "ReceiptResult | None":  # noqa: F821 -- the type lives in the handler module, imported lazily
     """Post the buttonless receipt DM and return what it came to. NEVER RAISES.
 
     ``None`` means it was skipped (no budget, no gateway); ``not_posted`` is
@@ -2718,7 +3916,7 @@ def _post_submission_receipt(record, deps, *, authority_store, status: str, dead
         if deadline.slack_timeout() is None:
             logger.info("github_jit.submission.receipt_skipped reason=no_budget intent_id=%s", intent_id)
             return None
-        context = github_jit.display_context(record, deps)
+        context = github_jit.display_context(record, deps) if render_context is None else render_context()
         if deadline.slack_timeout() is None:
             logger.info("github_jit.submission.receipt_skipped reason=no_budget intent_id=%s", intent_id)
             return None
@@ -2772,12 +3970,503 @@ def _submission_document(event: dict) -> dict:
     payloads = parse_qs(text, keep_blank_values=True).get("payload")
     if not payloads:
         raise ValueError("submission carries no payload")
-    document = json.loads(payloads[0])
+    try:
+        document = json.loads(payloads[0])
+    except RecursionError as error:
+        # Deep nesting is not a ValueError; the caller refuses ValueError cleanly.
+        raise ValueError("submission payload is nested too deeply") from error
     if not isinstance(document, dict):
         raise ValueError(  # noqa: TRY004 -- ValueError kept uniform with the parse failure above
             "submission payload is not an object"
         )
     return document
+
+
+# -- GitHub team requests ----------------------------------------------------
+
+_TEAM_ACTION_IDS = ("github_kind_select", "github_team_select", "team_duration_select")
+
+
+def _handle_github_team_payload(event: dict, assertion, deadline) -> dict | None:
+    """Answer a payload of the team screens, or ``None`` for any other.
+
+    Keyed on the callback and action ids alone, so none of them can reach the
+    general Lambda whatever its metadata says.
+    """
+    document = _interactive_payload(event)
+    if document is None:
+        return None
+    kind = document.get("type")
+    if kind == "block_suggestion":
+        if document.get("action_id") == "github_team_select":
+            return handle_team_suggestion(event, assertion, deadline=deadline)
+    elif kind == "block_actions":
+        actions = document.get("actions")
+        if isinstance(actions, list) and len(actions) == 1 and isinstance(actions[0], dict):
+            if actions[0].get("action_id") in _TEAM_ACTION_IDS:
+                return _bare_ack()
+    elif kind == "view_submission":
+        view = document.get("view")
+        callback_id = view.get("callback_id") if isinstance(view, dict) else None
+        if callback_id == "github_kind_select_modal":
+            return handle_github_kind_selection(event, assertion)
+        if callback_id == "github_team_details_modal":
+            return handle_github_team_submission(event, assertion, deadline=deadline)
+    return None
+
+
+def _team_step_offered(deps, organization_id: str | None = None) -> bool:
+    """Whether the requester is asked what they need; ``None`` means the primary
+    organization. The flag is read first, so that with it off nothing else is
+    looked at."""
+    from src.github_jit.team_policy import TEAM_ORGANIZATION_ID
+    from src.security.web_github import team_requests_enabled
+
+    return team_requests_enabled() and (organization_id or deps.organization_id) == TEAM_ORGANIZATION_ID
+
+
+def _team_paused_text() -> str:
+    """Why a team screen is refused while team requests are off."""
+    from src.security.web_github import accepting_requests
+
+    return GITHUB_TEAM_REQUESTS_PAUSED_MESSAGE if accepting_requests() else GITHUB_REQUESTS_PAUSED_MESSAGE
+
+
+def _resolve_shown_identity(deps, actor_id: str, organization_id: str):
+    """``(resolution, None)``, or ``(None, the text for the requester)``."""
+    from src.handlers import github_jit, github_team
+
+    try:
+        return deps.resolve_identity(slack_user_id=actor_id, organization_id=organization_id), None
+    except github_jit.IdentityUnresolved as unresolved:
+        logger.warning("github_jit.modal.identity_unresolved reason=%s", unresolved.reason)
+        return None, github_team.identity_message(unresolved.reason)
+
+
+#: Slack's limit on a view's ``private_metadata``.
+_PRIVATE_METADATA_MAX_LENGTH = 3000
+
+
+def _minted_metadata(
+    deps, identity, *, actor_id: str, view_id: str, organization_id: str, picker_email: str | None = None, **kind
+) -> str:
+    """``picker_email`` is for the team picker alone, so that a search asks Slack
+    nothing. It is signed with the form, and no submit reads it.
+    """
+    subject = {"github_user_id": identity.github_user_id, "github_login": identity.github_login}
+
+    def minted(shown_subject: dict) -> str:
+        return json.dumps(
+            deps.mint_modal_metadata(
+                organization_id=organization_id,
+                shown_subject=shown_subject,
+                actor_id=actor_id,
+                view_id=view_id,
+                issued_at=int(deps.now.timestamp()),
+                **kind,
+            )
+        )
+
+    if picker_email:
+        # Measured as sent: escaping can make one character twelve.
+        carried = minted({**subject, "email": picker_email})
+        if len(carried) <= _PRIVATE_METADATA_MAX_LENGTH:
+            return carried
+        logger.warning("github_jit.team_form.email_not_carried")
+    return minted(subject)
+
+
+def _ack_kind_view(ack, body, deps, *, organization_id: str) -> None:
+    from src.handlers import github_team
+
+    actor_id = body["user"]["id"]
+    view_id = body["view"]["id"]
+    resolution, refusal = _resolve_shown_identity(deps, actor_id, organization_id)
+    if refusal is not None:
+        ack(response_action="update", view=_message_view(refusal))
+        return
+    identity = resolution.identity
+    metadata = _minted_metadata(deps, identity, actor_id=actor_id, view_id=view_id, organization_id=organization_id)
+    ack(response_action="update", view=github_team.build_kind_view(metadata))
+
+
+def _message_view(text: str) -> dict:
+    return json.loads(_modal_refusal(text)["body"])["view"]
+
+
+def _update_response(view: dict) -> dict:
+    return {
+        "statusCode": 200,
+        "headers": {"content-type": "application/json"},
+        "body": json.dumps({"response_action": "update", "view": view}),
+    }
+
+
+def _team_form(document: dict, actor_id: str, deps, *, target_kind: str):
+    """``(metadata, None)`` for a team screen's own metadata, or ``(None, the
+    refusal text)``.
+
+    Every screen asks this again: the MAC for this actor and view, the kind, the
+    one organization that allows teams, and that it may be served now.
+    """
+    from src.github_jit.team_policy import TEAM_ORGANIZATION_ID
+    from src.security.modal_metadata import MetadataRejected, verify_metadata
+
+    try:
+        view = document["view"]
+        verified = verify_metadata(
+            json.loads(view.get("private_metadata", "")),
+            key=_github_modal_metadata_key(),
+            actor_id=actor_id,
+            view_id=view["id"],
+            now_epoch=int(_now().timestamp()),
+        )
+    except MetadataRejected as rejected:
+        logger.warning("github_jit.team_form.metadata_rejected reason=%s", rejected.reason)
+        return None, GITHUB_FORM_STALE_MESSAGE
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        logger.warning("github_jit.team_form.metadata_unreadable")
+        return None, GITHUB_FORM_STALE_MESSAGE
+    organization_id = verified.organization_id
+    if (
+        verified.target_kind != target_kind
+        or organization_id != TEAM_ORGANIZATION_ID
+        or organization_id not in deps.organizations
+    ):
+        logger.warning("github_jit.team_form.metadata_not_for_this_screen")
+        return None, GITHUB_FORM_STALE_MESSAGE
+    if organization_id != deps.organizations.primary.organization_id and not _non_primary_orgs_allowed(deps):
+        logger.warning("github_jit.team_form.non_primary_paused")
+        return None, GITHUB_ORG_PAUSED_MESSAGE
+    return verified, None
+
+
+def handle_github_kind_selection(event: dict, assertion) -> dict:
+    """ "What do you need?": today's repository form, or the team form."""
+    from src.github_jit.team_models import TEAM_LIST_UNAVAILABLE
+    from src.handlers import github_jit, github_team
+    from src.handlers.modals import _ack_github_details_modal
+    from src.security.web_github import team_requests_enabled
+
+    document = _interactive_payload(event) or {}
+    body = dict(document)
+    body["user"] = {**(body.get("user") or {}), "id": assertion.actor_id}
+    try:
+        choice = body["view"]["state"]["values"][github_team.KIND_BLOCK_ID][github_team.KIND_ACTION_ID][
+            "selected_option"
+        ]["value"]
+    except (KeyError, TypeError):
+        choice = None
+    if choice not in (github_team.KIND_REPOSITORY, github_team.KIND_TEAM):
+        logger.warning("github_jit.kind_selection.malformed")
+        return _modal_refusal(GITHUB_FORM_STALE_MESSAGE)
+
+    try:
+        deps = github_jit.boundary_deps()
+        verified, refusal = _team_form(body, assertion.actor_id, deps, target_kind="repository")
+        if refusal is not None:
+            return _modal_refusal(refusal)
+        organization_id = verified.organization_id
+        if choice == github_team.KIND_REPOSITORY:
+            # The team flag says nothing about repositories.
+            ack, captured = _captured_ack()
+            _ack_github_details_modal(ack, body, _deps=deps, organization_id=organization_id)
+            return _update_response(captured["view"])
+        if not team_requests_enabled():
+            return _modal_refusal(_team_paused_text())
+        # Said now, rather than as a team form with an empty picker.
+        store = github_jit._bounded_catalog_store(
+            os.environ["GITHUB_CATALOG_TABLE"], os.environ.get("AWS_REGION", "us-east-1")
+        )
+        try:
+            github_team.read_usable_teams(lambda: _read_published_teams(store), now=_now())
+        except github_team.TeamListUnavailable as unavailable:
+            logger.warning("github_jit.kind_selection.team_list_unavailable cause=%s", unavailable.cause)
+            return _modal_errors(TEAM_LIST_UNAVAILABLE, github_team.KIND_BLOCK_ID)
+        resolution, refusal = _resolve_shown_identity(deps, assertion.actor_id, organization_id)
+        if refusal is not None:
+            return _modal_refusal(refusal)
+        identity = resolution.identity
+        metadata = _minted_metadata(
+            deps,
+            identity,
+            actor_id=assertion.actor_id,
+            view_id=body["view"]["id"],
+            organization_id=organization_id,
+            target_kind="team",
+            picker_email=resolution.corporate_email,
+        )
+        return _update_response(github_team.build_team_view(identity=identity, private_metadata=metadata))
+    except Exception as error:  # noqa: BLE001 -- the class only, never exception text
+        logger.error("github_jit.kind_selection.failed exception_class=%s", type(error).__name__)
+        return _error_modal_response(
+            "GitHub access requests could not be loaded just now. Please try again in a moment."
+        )
+
+
+def _team_picker_opened(deps, email, deadline) -> Callable[[str], bool] | None:
+    """What the access rules open for the person the form was opened for, or
+    ``None`` when that cannot be told in time: the picker then offers nothing,
+    never the unfiltered list. ``email`` is the one the signed form carries.
+    """
+    from src.core.provider_catalog import GITHUB_TEAM_RULE_PROVIDER
+    from src.github_jit.policy import TEAM_ROLE
+    from src.handlers import github_team
+    from src.security.deadline import PICKER_RULES_FLOOR_SECONDS
+
+    if not deadline.allows(PICKER_RULES_FLOOR_SECONDS):
+        logger.warning("github_jit.team_picker.out_of_time")
+        return None
+    try:
+        inputs = deps.load_inputs(role=TEAM_ROLE, requester_email=email, provider=GITHUB_TEAM_RULE_PROVIDER)
+    except Exception as error:  # noqa: BLE001 -- the class only, never exception text
+        logger.warning("github_jit.team_picker.rules_unavailable exception_class=%s", type(error).__name__)
+        return None
+    return github_team.opened_by_rules(inputs, email=email)
+
+
+def handle_team_suggestion(event: dict, assertion, deadline=None) -> dict:
+    """The team picker, of the teams an access rule could open. PICKER DATA: the
+    submit and the broker check again.
+
+    The GitHub user id is the MAC'd shown subject's. Any failure is an empty
+    list, never a 500, which Slack shows as a picker that spins forever.
+    """
+    from src.handlers import github_jit, github_team
+    from src.security.deadline import Deadline
+    from src.security.web_github import team_requests_enabled
+
+    deadline = deadline or Deadline.start()
+
+    document = _interactive_payload(event) or {}
+    try:
+        if not team_requests_enabled():
+            return _options_response([])
+        # The bounded bundle: the rule load must fit Slack's answer time.
+        deps = github_jit.boundary_deps(deadline=deadline)
+        verified, refusal = _team_form(document, assertion.actor_id, deps, target_kind="team")
+        if refusal is not None:
+            return _options_response([])
+        # Before any read: without it there is nothing to offer.
+        email = verified.shown_subject.get("email")
+        if not isinstance(email, str) or not email.strip():
+            logger.warning("github_jit.team_picker.email_missing")
+            return _options_response([])
+        store = _team_catalog_store()
+        now = _now()
+        snapshot = github_team.read_usable_teams(lambda: _read_published_teams(store), now=now)
+        github_user_id = str(verified.shown_subject["github_user_id"])
+        held = _held_team_ids(github_user_id, verified.organization_id)
+        opened = _team_picker_opened(deps, email, deadline)
+        if opened is None:
+            return _options_response([])
+        query = document.get("value")
+        return _options_response(
+            github_team.team_options(
+                snapshot,
+                github_user_id=github_user_id,
+                held_team_ids=held,
+                opened=opened,
+                query=query if isinstance(query, str) else "",
+                now=now,
+                config=github_team.jit_config(),
+            )
+        )
+    except github_team.TeamListUnavailable as unavailable:
+        logger.warning("github_jit.team_picker.team_list_unavailable cause=%s", unavailable.cause)
+        return _options_response([])
+    except Exception as error:  # noqa: BLE001 -- the class only, never exception text
+        logger.error("github_jit.team_picker.failed exception_class=%s", type(error).__name__)
+        return _options_response([])
+
+
+def _team_catalog_store():
+    """The bounded catalog store: the list is read within Slack's answer time."""
+    from src.handlers import github_jit
+
+    return github_jit._bounded_catalog_store(
+        os.environ["GITHUB_CATALOG_TABLE"], os.environ.get("AWS_REGION", "us-east-1")
+    )
+
+
+def _held_team_ids(github_user_id: str, organization_id: str) -> set[str]:
+    """The teams this person is in through the bot's temporary membership. A
+    failed lookup is empty: it must only leave out those teams."""
+    from src.handlers import github_jit
+
+    try:
+        grants = github_jit._bounded_team_entitlement_store(
+            os.environ["GITHUB_TEAM_ENTITLEMENTS_TABLE"], os.environ.get("AWS_REGION", "us-east-1")
+        )
+        return {
+            grant.team_id
+            for grant in grants.held_temporary_for_user(github_user_id)
+            if grant.organization_id == organization_id
+        }
+    except Exception as error:  # noqa: BLE001 -- picker data; the submit reads the person's own rows again
+        logger.warning("github_jit.team_picker.held_unreadable exception_class=%s", type(error).__name__)
+        return set()
+
+
+def _read_published_teams(catalog_store):
+    from src.github_jit.team_catalog import read_team_snapshot
+
+    return read_team_snapshot(catalog_store)
+
+
+def handle_github_team_submission(event: dict, assertion, deadline=None) -> dict:
+    """:func:`handle_github_jit_submission` for the team form, in the same order:
+    intake, parse, the metadata MAC, the view claim, create, commit, tail.
+    """
+    import uuid
+
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    from src.core.errors import CoreError
+    from src.github_jit.authority import AuthorityRefused, RequesterIdentityInconsistent
+    from src.github_jit.team_authority import TeamRefused
+    from src.github_jit.team_models import TEAM_LIST_UNAVAILABLE
+    from src.handlers import github_jit, github_team
+    from src.security.deadline import CLAIM_FLOOR_SECONDS
+    from src.security.slack_rendering import escape_mrkdwn
+    from src.security.store import ReplayStoreError
+    from src.security.view_submission_identity import view_claim_key
+    from src.security.web_github import team_requests_enabled
+
+    if deadline is None:
+        from src.security.deadline import Deadline
+
+        deadline = Deadline.start()
+
+    # Covers the intake switch too, and is checked before anything is parsed.
+    if not team_requests_enabled():
+        logger.warning("github_jit.team_submission.paused")
+        return _modal_refusal(_team_paused_text())
+
+    try:
+        document = _submission_document(event)
+        fields = github_team.parse_team_submission(document)
+        key = view_claim_key(document, actor_id=assertion.actor_id)
+    except ValueError:
+        logger.warning("Refused a GitHub team submission: malformed payload")
+        return _modal_refusal("This request could not be read. Please reopen the form and try again.")
+
+    deps = github_jit.boundary_deps(deadline=deadline)
+    verified, refusal = _team_form(document, assertion.actor_id, deps, target_kind="team")
+    if refusal is not None:
+        return _modal_refusal(refusal)
+
+    field = github_team.TEAM_ERROR_BLOCK_ID
+    if not deadline.allows(CLAIM_FLOOR_SECONDS):
+        logger.info("github_jit.submission.busy_before_claim")
+        return _modal_errors(GITHUB_SUBMIT_BUSY_MESSAGE, field)
+
+    stores = _get_decision_stores(bounded=True)
+    view_claim_store = stores["view_claim_store"]
+    authority_store = stores["authority_store"]
+    claimant = f"boundary-{uuid.uuid4()}"
+    answer = _claim_view(view_claim_store, key, claimant=claimant, deadline=deadline, block_id=field)
+    if answer is not None:
+        return answer
+
+    def release(reason: str) -> None:
+        _release_view_claim(view_claim_store, key, claimant=claimant, reason=reason)
+
+    region = os.environ.get("AWS_REGION", "us-east-1")
+    try:
+        now = _now()
+        try:
+            snapshot = github_team.read_usable_teams(
+                lambda: _read_published_teams(
+                    github_jit._bounded_catalog_store(os.environ["GITHUB_CATALOG_TABLE"], region)
+                ),
+                now=now,
+            )
+        except github_team.TeamListUnavailable as unavailable:
+            logger.warning("github_jit.team_submission.team_list_unavailable cause=%s", unavailable.cause)
+            release("team_list_unavailable")
+            return _modal_errors(TEAM_LIST_UNAVAILABLE, field)
+        record = github_team.create_from_team_boundary(
+            fields=fields,
+            verified_actor_id=assertion.actor_id,
+            deps=deps,
+            shown_subject=verified.shown_subject,
+            snapshot=snapshot,
+            authority_store=authority_store,
+            team_store=github_jit._bounded_team_entitlement_store(os.environ["GITHUB_TEAM_ENTITLEMENTS_TABLE"], region),
+            replay_store=stores["replay_store"],
+            now=now,
+            deadline=deadline,
+        )
+    except github_jit.SubmitBusy as busy:
+        _report_submit_busy(busy)
+        release(f"busy_{busy.reason}")
+        return _modal_errors(GITHUB_SUBMIT_BUSY_MESSAGE, field)
+    except TeamRefused as refused:
+        logger.info("github_jit.team_submission.refused reason=%s", refused.reason)
+        release("team_refused")
+        text = refused.message
+        # An end that has passed means the removal is still running.
+        if refused.reason == "temporary_active" and (refused.until is None or refused.until <= _now()):
+            text = github_team.STILL_REMOVING_MESSAGE
+        return _modal_errors(text, field)
+    except github_jit.PolicyBlocked as blocked:
+        logger.info("github_jit.submission.policy_blocked reason=%s", blocked.reason)
+        release("policy_blocked")
+        return _modal_errors(github_team.policy_message(blocked.reason), field)
+    except github_jit.IdentityUnresolved as unresolved:
+        logger.warning("github_jit.submission.identity_unresolved reason=%s", unresolved.reason)
+        release("identity_unresolved")
+        return _modal_refusal(github_team.identity_message(unresolved.reason))
+    except github_jit.SubjectMismatch as mismatch:
+        release("subject_mismatch")
+        return _modal_refusal(
+            GITHUB_SUBJECT_MISMATCH_TEMPLATE.format(
+                shown_login=escape_mrkdwn(mismatch.shown_login),
+                shown_id=escape_mrkdwn(mismatch.shown_id),
+                bound_login=escape_mrkdwn(mismatch.bound_login),
+                bound_id=escape_mrkdwn(mismatch.bound_id),
+            )
+        )
+    except RequesterIdentityInconsistent:
+        logger.error("github_jit.submission.identity_inconsistent")
+        release("identity_inconsistent")
+        return _modal_refusal(
+            "We could not verify your identity for this request. Please try again or contact "
+            "an operator if this keeps happening."
+        )
+    except (AuthorityRefused, CoreError):
+        logger.warning("github_jit.submission.authority_refused", exc_info=True)
+        release("authority_refused")
+        return _modal_refusal(github_team.REFUSED_MESSAGE)
+    except (BotoCoreError, ClientError, ReplayStoreError) as error:
+        return _transport_busy(
+            view_claim_store,
+            key,
+            claimant=claimant,
+            stage="create",
+            error=error,
+            intent_id=None,
+            block_id=field,
+        )
+    except Exception:
+        release("unexpected_exception")
+        raise
+
+    return _commit_and_answer(
+        record,
+        authority_store=authority_store,
+        view_claim_store=view_claim_store,
+        key=key,
+        claimant=claimant,
+        assertion=assertion,
+        verified=verified,
+        deps=deps,
+        deadline=deadline,
+        target_kind="team",
+        block_id=field,
+        render_context=lambda: github_team.receipt_context(record, deps, snapshot),
+    )
 
 
 def _post_commit_deadline_hook(deadline) -> None:
@@ -3159,7 +4848,8 @@ MANIFEST = EntrypointManifest(
         "GITHUB_AUTHORITY_TABLE",
         "GITHUB_CATALOG_TABLE",
         "GITHUB_ENTITLEMENTS_TABLE",
-        "GITHUB_ORGANIZATION_ID",
+        "GITHUB_ORGANIZATIONS",
+        "GITHUB_TEAM_ENTITLEMENTS_TABLE",
         # Plan 4 Task 5 wired src.core.flags._killed into
         # src.core.kill_switches, so every is_enabled call resolves
         # get_table_name("kill_switches") and Scans this table. Live-path here,
@@ -3202,7 +4892,21 @@ MANIFEST = EntrypointManifest(
     # which is this process's job (design section 3) -- core/grants.py is
     # also in this closure but its worker-routing flags gate grant/revoke
     # EXECUTION, which this process never performs.
-    flags_read=("github_jit.accept_requests", "provider.aws_gov", "provider.oci", "provider.gcp", "console.roles"),
+    flags_read=(
+        "github_jit.accept_requests",
+        "provider.aws_gov",
+        "provider.oci",
+        "provider.gcp",
+        "provider.azure_primary",
+        "provider.azure_dev",
+        "provider.azure_research",
+        "console.roles",
+        "api_keys.revoke_on_offboarding",
+        "github_jit.multi_org_picker",
+        "github_jit.web_requests",
+        "github_jit.mcp_requests",
+        "github_jit.team_requests",
+    ),
 )
 
 
@@ -3335,7 +5039,11 @@ def _warm() -> None:
     # Imported for their import cost: the routes below import them per
     # request, and the first import would otherwise land on a user.
     import src.api.errors  # noqa: F401
+    import src.github_jit.target_kinds  # noqa: F401
+    import src.github_jit.team_models  # noqa: F401
+    import src.github_jit.team_policy  # noqa: F401
     import src.handlers.commands  # noqa: F401
+    import src.handlers.github_team  # noqa: F401
     import src.handlers.home  # noqa: F401
     import src.handlers.modals  # noqa: F401
     import src.security.admin_authoring  # noqa: F401
@@ -3352,12 +5060,22 @@ def _warm() -> None:
     logger.info("boundary.warm.complete duration_ms=%d", int((time.monotonic() - started) * 1000))
 
 
+def _clear_email_surface_builders(github_jit) -> None:
+    """The lru-cached email-surface builders hold the clients the cache above built."""
+    github_jit._email_surface_dynamodb.cache_clear()
+    github_jit._email_surface_stores.cache_clear()
+    github_jit._email_surface_entitlement_store.cache_clear()
+    github_jit._email_surface_team_entitlement_store.cache_clear()
+
+
 def _reset_warm_state() -> None:
     """Drop every per-environment object. For tests only (tests/conftest.py)."""
     global _signer, _gateway, _slack_client, _web_signer, _oauth_handler, _scim_handler, _decision_stores
     global _ack_lambda_client, _protected_store, _bounded_decision_stores, _ack_verify_gateway
-    global _bounded_dynamodb_pair
+    global _bounded_dynamodb_pair, _bot_token_checked_at, _email_surface_decision_stores
     _bounded_dynamodb_pair = None
+    _email_surface_decision_stores = None
+    _bot_token_checked_at = None
     # The submit path's lru-cached stores hold the pair dropped above.
     import sys
 
@@ -3365,12 +5083,28 @@ def _reset_warm_state() -> None:
     if github_jit is not None:
         github_jit._bounded_catalog_store.cache_clear()
         github_jit._bounded_entitlement_store.cache_clear()
+        github_jit._bounded_team_entitlement_store.cache_clear()
+        _clear_email_surface_builders(github_jit)
     _signer = _gateway = _slack_client = _web_signer = _oauth_handler = _scim_handler = _decision_stores = None
     _ack_lambda_client = None
     _protected_store = None
     _bounded_decision_stores = None
     _ack_verify_gateway = None
 
+
+# handlers/github_jit reaches this process's getters through this hook, never by
+# importing this module (cycle 2a). Late-bound lambdas, so a patch on any of
+# these module attributes still reaches the GitHub JIT call sites.
+_register_runtime(
+    BoundaryRuntime(
+        slack_client=lambda: _get_slack_client(),
+        gateway=lambda: _get_gateway(),
+        bounded_dynamodb=lambda: _bounded_dynamodb(),
+        decision_stores=lambda *, bounded: _get_decision_stores(bounded=bounded),
+        modal_metadata_key=lambda: _github_modal_metadata_key(),
+        config=lambda: _config(),
+    )
+)
 
 if _should_warm_at_import():
     _warm()

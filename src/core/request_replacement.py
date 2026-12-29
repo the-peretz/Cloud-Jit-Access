@@ -20,6 +20,7 @@ from uuid import NAMESPACE_URL, uuid5
 from src.core import audit
 from src.core.flags import is_enabled
 from src.core.presenter import NULL_PRESENTER
+from src.core.request_blocking import row_blocks_new_request
 from src.core.sources import REPLACEABLE_SOURCES, REPLACING_SOURCES
 from src.models.request import AccessRequest
 from src.services.dynamo import replace_pending_request_row
@@ -78,9 +79,6 @@ def replace_pending_request(*, blocking, new_request, actor, client, presenter=N
     Audit, DM and redraw run ONLY after a won write and never raise: the
     replacement is committed and a Slack or audit blip must not undo it.
     """
-    # Deferred: core.requests imports this module at load time.
-    from src.core.requests import row_blocks_new_request
-
     written, row = replace_pending_request_row(blocking.request_id, replaced_by_request_id=new_request.request_id)
     if not written:
         if row is None or row.replaced_by_request_id == new_request.request_id:

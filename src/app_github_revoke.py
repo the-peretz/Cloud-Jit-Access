@@ -106,13 +106,20 @@ def _build_clients():
     from src.github_jit.config import GitHubJitConfig
     from src.github_jit.entitlement_store import EntitlementStore
 
+    from src.github_jit.org_config import parse_organizations
+
+    organization_logins = {
+        organization.organization_id: organization.login
+        for organization in parse_organizations(os.environ["GITHUB_ORGANIZATIONS"]).organizations
+    }
+
     region = os.environ.get("AWS_REGION")
     return {
         "config": GitHubJitConfig(clock_allowance_seconds=5, ambiguous_call_quarantine_seconds=180),
         "entitlement_store": EntitlementStore(table_name=get_table_name("github_entitlements"), region_name=region),
         "lambda_client": boto3.client("lambda", region_name=region),
         "broker_function_name": os.environ["GITHUB_REVOKE_BROKER_FUNCTION_NAME"],
-        "organization_login": os.environ["GITHUB_ORGANIZATION_LOGIN"],
+        "organization_logins": organization_logins,
     }
 
 

@@ -661,7 +661,7 @@ class TestCreateRequestResolvesSlackId:
         mock_resolve.return_value = "URESOLVED"
         client = MagicMock()
         core_requests.create_request(
-            requester_email="alexm@acme.example",
+            requester_email="alice@example.test",
             provider="aws",
             account_id="123456789012",
             role="ReadOnly",
@@ -670,7 +670,7 @@ class TestCreateRequestResolvesSlackId:
             idempotency_token="tok-1",
             client=client,
         )
-        mock_resolve.assert_called_once_with("alexm@acme.example", client=client)
+        mock_resolve.assert_called_once_with("alice@example.test", client=client)
         assert mock_begin.call_args.kwargs["slack_user_id"] == "URESOLVED"
 
     @patch("src.core.requests.begin_submission")
@@ -683,7 +683,7 @@ class TestCreateRequestResolvesSlackId:
         a lookup on it."""
         with patch("src.core.requests.resume_submission"), patch("src.core.requests.route_approval"):
             core_requests.create_request(
-                requester_email="alexm@acme.example",
+                requester_email="alice@example.test",
                 provider="aws",
                 account_id="123456789012",
                 role="ReadOnly",
@@ -753,7 +753,7 @@ class TestCreateRequestResolvesSlackId:
     def test_resolution_requires_a_client(self, mock_resolve):
         with pytest.raises(ValueError, match="client"):
             core_requests.create_request(
-                requester_email="alexm@acme.example",
+                requester_email="alice@example.test",
                 provider="aws",
                 account_id="123456789012",
                 role="ReadOnly",
@@ -892,7 +892,7 @@ class TestSlackApiEndToEndContract:
 
     ACCOUNT_ID = "123456789012"
     ROLE = "ReadOnly"
-    REQUESTER_EMAIL = "alexm@acme.example"
+    REQUESTER_EMAIL = "alice@example.test"
     SLACK_USER_ID = "U12345678"
     APPROVAL_CHANNEL = "C12345678"
     ADMIN_USER_ID = "U87654321"

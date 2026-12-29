@@ -173,7 +173,7 @@ def test_unknown_provider_uses_available_permissions_fallback(mock_get_config_va
     from src.handlers.modals import _get_configured_permissions
 
     mock_get_config_value.return_value = [{"name": "Generic"}]
-    assert _get_configured_permissions("azure") == {"Generic"}
+    assert _get_configured_permissions("il") == {"Generic"}
     mock_get_config_value.assert_called_once_with("available_permissions")
 
 
@@ -268,7 +268,7 @@ def modal_denying_policy(monkeypatch):
             "group_ids": [_GROUP_ALLOWED] if email == "member@acme.example" else [_GROUP_ELSEWHERE],
         },
     )
-    monkeypatch.setattr(_policies, "get_scim_group_ids", lambda: {_GROUP_ALLOWED, _GROUP_ELSEWHERE})
+    monkeypatch.setattr(_policies, "get_scim_group_ids", lambda *_a: {_GROUP_ALLOWED, _GROUP_ELSEWHERE})
     return ruleset
 
 

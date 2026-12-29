@@ -445,21 +445,22 @@ def test_an_approver_added_to_protected_storage_may_decide(harness):
 # ---------------------------------------------------------------------------
 
 WEB_INTENT_ID = "intent-web-1"
-WEB_REQUESTER_EMAIL = "Alexm.Smith@Acme.Example "  # deliberately mixed case + trailing whitespace
+WEB_REQUESTER_EMAIL = "Alice@Example.Test "  # deliberately mixed case + trailing whitespace
 WEB_CHANNEL = "C_WEB_APPROVALS"
 WEB_MESSAGE_TS = "555.666"
 
 
-def _web_intent() -> GrantIntent:
+def _web_intent(prefix: str = "web:", email: str | None = None) -> GrantIntent:
+    email = WEB_REQUESTER_EMAIL if email is None else email
     return GrantIntent(
         intent_id=WEB_INTENT_ID,
         identity=VerifiedGitHubIdentity(
-            actor_id=f"web:{WEB_REQUESTER_EMAIL}",
+            actor_id=f"{prefix}{email}",
             github_user_id="gh-2",
-            github_login="alexm",
-            evidence_ref=f"saml:{WEB_REQUESTER_EMAIL}",
+            github_login="alex",
+            evidence_ref=f"saml:{email}",
         ),
-        actor_id=f"web:{WEB_REQUESTER_EMAIL}",
+        actor_id=f"{prefix}{email}",
         organization_id="org-1",
         repository_id="repo-1",
         role="write",
@@ -474,13 +475,14 @@ def _web_evidence(
     action: Action = Action.APPROVE,
     actor_id: str = APPROVER,
     signed_at: datetime = NOW,
+    intent: GrantIntent | None = None,
 ) -> VerifiedSlackAction:
     return VerifiedSlackAction(
         actor_id=actor_id,
         workspace_id=WORKSPACE,
         action=action,
         intent_id=WEB_INTENT_ID,
-        claimed_intent_digest=intent_digest(_web_intent()),
+        claimed_intent_digest=intent_digest(intent or _web_intent()),
         replay_key="replay-web-1",
         signed_at=signed_at,
         expires_at=signed_at + timedelta(minutes=5),
@@ -512,7 +514,17 @@ def web_harness(harness):
     seeded alongside the Slack-origin one -- so a test can prove a web-only
     code path never touches the Slack-origin intent's rows, and vice versa.
     """
-    harness.authority.save_intent(_web_intent(), now=NOW)
+    return _seed_email_intent(harness, _web_intent())
+
+
+@pytest.fixture
+def mcp_harness(harness):
+    """Like `web_harness`, but the intent is MCP-origin (``mcp:`` actor)."""
+    return _seed_email_intent(harness, _web_intent("mcp:", "Alice@Example.Test"))
+
+
+def _seed_email_intent(harness, intent: GrantIntent):
+    harness.authority.save_intent(intent, now=NOW)
     harness.protected.record(WEB_CHANNEL, WEB_MESSAGE_TS, WEB_INTENT_ID, kind="approval")
     client = boto3.client("dynamodb", region_name="us-east-1")
     client.transact_write_items(
@@ -534,11 +546,32 @@ def _dispatch_web(harness, evidence, *, resolver, **kwargs):
     )
 
 
+def test_an_mcp_requester_cannot_approve_their_own_request_across_email_case(mcp_harness):
+    """The approver's Slack profile email differs from the MCP requester's
+    OAuth email only in case: the self-approval guard must still refuse."""
+    resolver = _RecordingResolver(email="alice@example.test")
+    evidence = _web_evidence(intent=_web_intent("mcp:", "Alice@Example.Test"))
+
+    with pytest.raises(DecisionRefused) as raised:
+        _dispatch_web(mcp_harness, evidence, resolver=resolver)
+
+    assert raised.value.reason == "self_approval"
+    assert mcp_harness.authority.read_evidence(WEB_INTENT_ID, "decision") is None
+    assert (
+        boto3.resource("dynamodb", region_name="us-east-1")
+        .Table(REPLAY_TABLE)
+        .get_item(Key={"replay_key": decision_replay_key(WEB_INTENT_ID)}, ConsistentRead=True)
+        .get("Item")
+        is None
+    ), "a refused click must leave no claim behind"
+    assert resolver.calls == [(APPROVER, 0.5)]
+
+
 def test_web_origin_intent_approved_by_the_same_person_via_slack_is_refused(web_harness):
     """THE GAP THIS GUARD CLOSES. APPROVER is a Slack admin whose profile
     email happens to be the web requester's email -- R1 cannot catch this
     (a Slack id never equals "web:<email>"), so only R2 can."""
-    resolver = _RecordingResolver(email="alexm.smith@acme.example")
+    resolver = _RecordingResolver(email="alice@example.test")
 
     with pytest.raises(DecisionRefused) as raised:
         _dispatch_web(web_harness, _web_evidence(), resolver=resolver)
@@ -559,11 +592,11 @@ def test_web_origin_intent_approved_by_the_same_person_via_slack_is_refused(web_
     "resolved_email",
     [
         # No stripping needed, only casefold -- proves casefold alone.
-        "ALEXM.SMITH@ACME.EXAMPLE",
+        "ALICE@EXAMPLE.TEST",
         # Leading whitespace plus a case difference.
-        "  ALEXM.SMITH@acme.example",
+        "  Alice@Example.Test",
         # Trailing whitespace plus a case difference.
-        "alexm.smith@acme.example\t",
+        "alice@example.test\t",
     ],
 )
 def test_self_approval_match_ignores_case_and_whitespace(web_harness, resolved_email):
@@ -757,7 +790,7 @@ def test_deny_on_web_origin_intent_makes_no_lookup(web_harness):
     web_harness.policy_store.put(
         ADMIN_USERS_KEY, [APPROVER, "U_WEB_REQUESTER_SLACK"], expected_version=1, updated_by="alexm", now=NOW
     )
-    resolver = _RecordingResolver(email="alexm.smith@acme.example")
+    resolver = _RecordingResolver(email="alice@example.test")
 
     result = _dispatch_web(
         web_harness, _web_evidence(action=Action.DENY, actor_id="U_WEB_REQUESTER_SLACK"), resolver=resolver

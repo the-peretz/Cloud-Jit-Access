@@ -60,7 +60,7 @@ from typing import Any
 import boto3
 from botocore.exceptions import ClientError
 
-from src.core.provider_catalog import all_providers, permission_config_key
+from src.core.provider_catalog import all_providers, config_key, permission_config_key
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +132,7 @@ PROTECTED_CONFIG_KEYS = frozenset(
         # long a role may be held and which folders are off limits.
         "gcp_role_limits",
         "gcp_excluded_folder_ids",
+        *(config_key(entry, "role_limits") for entry in all_providers() if entry.family == "azure"),
         *(permission_config_key(entry) for entry in all_providers()),
         # BLOCKER 1. Declared here for the same reason the duration catalog
         # prefix is: this set's stated purpose is that an access-deciding key

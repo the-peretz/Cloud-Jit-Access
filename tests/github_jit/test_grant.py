@@ -55,6 +55,7 @@ from src.github_jit.catalog import (
     IDENTITY_POINTER_SK,
     CatalogStore,
     RepositoryRecord,
+    SnapshotLayout,
 )
 from src.github_jit.config import GitHubJitConfig
 from src.github_jit.entitlement_store import EntitlementStore
@@ -85,6 +86,13 @@ REPO_NODE_ID = "R_repo1"
 GH_USER_ID = "77001"
 GH_LOGIN = "octocat"
 WORKER_ID = "worker-1"
+PLAY_ORG_ID = "100000002"
+PLAY_ORG_LOGIN = "acme-playground"
+ORG_LOGINS = {ORG_ID: ORG_LOGIN, PLAY_ORG_ID: PLAY_ORG_LOGIN}
+
+
+def _admit_configured(organization_id: str) -> str | None:
+    return None if organization_id in ORG_LOGINS else "organization_not_configured"
 
 
 # ---------------------------------------------------------------------------
@@ -204,13 +212,13 @@ def _repo_payload(**overrides) -> tuple[int, bytes]:
     return _json(200, payload)
 
 
-def _saml_page(*, nameid: str = "alice@acme.example") -> tuple[int, bytes]:
+def _saml_page(*, nameid: str = "alice@acme.example", org_id: str = ORG_ID) -> tuple[int, bytes]:
     return _json(
         200,
         {
             "data": {
                 "organization": {
-                    "databaseId": int(ORG_ID),
+                    "databaseId": int(org_id),
                     "samlIdentityProvider": {
                         "externalIdentities": {
                             "edges": [
@@ -303,7 +311,14 @@ class Harness:
         self.scheduler = boto3.client("scheduler", region_name="us-east-1")
         self.config = GitHubJitConfig(clock_allowance_seconds=5, ambiguous_call_quarantine_seconds=180)
 
-    def intent(self, *, role: str = "write", duration_hours: int = 4, intent_id: str = INTENT_ID) -> GrantIntent:
+    def intent(
+        self,
+        *,
+        role: str = "write",
+        duration_hours: int = 4,
+        intent_id: str = INTENT_ID,
+        organization_id: str = ORG_ID,
+    ) -> GrantIntent:
         return GrantIntent(
             intent_id=intent_id,
             identity=VerifiedGitHubIdentity(
@@ -313,7 +328,7 @@ class Harness:
                 evidence_ref="saml:alice@acme.example",
             ),
             actor_id="U0REQ",
-            organization_id=ORG_ID,
+            organization_id=organization_id,
             repository_id=REPO_ID,
             role=role,
             requested_duration_hours=duration_hours,
@@ -327,6 +342,7 @@ class Harness:
         repositories=None,
         identities=None,
         organization_id: str = ORG_ID,
+        pointer_organization_id: str | None = None,
         now=NOW,
     ) -> None:
         """Publish both snapshots through the REAL two-phase store.
@@ -335,7 +351,12 @@ class Harness:
         to the intent's immutable ids -- but they are still published the way
         production publishes them, because a hand-written pointer would leave
         the reader's own completeness and organization checks unexercised.
+
+        Published under ``organization_id``'s per-org keys. ``pointer_
+        organization_id`` makes the pointer NAME another organization (a
+        corrupt per-org pointer).
         """
+        layout = SnapshotLayout(organization_id)
         if repositories is None:
             repositories = [
                 RepositoryRecord(
@@ -372,14 +393,20 @@ class Harness:
             # test that re-publishes (to override the default fixtures) must
             # advance -- exactly as a real re-sync does.
             generation = self.catalog.next_generation(now=now) + offset + (self._publications * 10)
-            assert self.catalog.stage_items(items=[r.to_item(generation=generation) for r in records])
+            assert self.catalog.stage_items(items=[r.to_item(layout=layout, generation=generation) for r in records])
             assert self.catalog.publish_pointer(
+                layout=layout,
                 kind=kind,
                 generation=generation,
                 item_count=len(records),
-                organization_id=organization_id,
                 published_at=now,
             )
+            if pointer_organization_id is not None:
+                self.catalog.table.update_item(
+                    Key={"pk": "CURRENT", "sk": layout.pointer_sk(kind)},
+                    UpdateExpression="SET organization_id = :o",
+                    ExpressionAttributeValues={":o": pointer_organization_id},
+                )
 
     def authorize(self, intent: GrantIntent, *, now=NOW, ttl_seconds: int = 120) -> str:
         """intent + approval + a REAL signed envelope."""
@@ -557,6 +584,9 @@ def _run(
         harness.publish_snapshots()
         token = harness.authorize(harness.intent(role=intent_role, intent_id=intent_id))
 
+    kwargs.setdefault("organization_logins", ORG_LOGINS)
+    kwargs.setdefault("admit_organization", _admit_configured)
+
     return execute_grant(
         token,
         config=harness.config,
@@ -567,7 +597,6 @@ def _run(
         scheduler_client=harness.scheduler,
         lambda_client=lambda_client if lambda_client is not None else FakeLambda(_broker_issued()),
         broker_function_name="cloud-access-bot-github-broker-grant",
-        organization_login=ORG_LOGIN,
         revoke_queue_arn=REVOKE_QUEUE_ARN,
         scheduler_role_arn=SCHEDULER_ROLE_ARN,
         opener=opener,
@@ -595,6 +624,82 @@ def _happy_routes(*, granted_role: str = "write") -> RouteOpener:
             _collaborators_page([_direct_edge(granted_role)]),  # 4. post-write DIRECT evidence
         ],
     )
+
+
+# ---------------------------------------------------------------------------
+# 0. THE ORG LOGIN COMES FROM CONFIG, PER REQUEST
+# ---------------------------------------------------------------------------
+
+
+def _playground_routes() -> RouteOpener:
+    login = PLAY_ORG_LOGIN
+    return RouteOpener(
+        {
+            f"GET /repos/{login}/{REPO_NAME}": [
+                _repo_payload(owner={"id": int(PLAY_ORG_ID), "login": login}),
+                _repo_payload(owner={"id": int(PLAY_ORG_ID), "login": login}),
+            ],
+            f"PUT /repos/{login}/{REPO_NAME}/collaborators/{GH_LOGIN}": _json(204, {}),
+            f"GET /repos/{login}/{REPO_NAME}/collaborators/{GH_LOGIN}/permission": _json(
+                200, {"permission": "write", "role_name": "write"}
+            ),
+        },
+        graphql=[
+            _saml_page(org_id=PLAY_ORG_ID),
+            _baseline_absent(),
+            _baseline_absent(),
+            _collaborators_page([_direct_edge("write")]),
+        ],
+    )
+
+
+def test_the_grant_uses_the_intents_org_login_as_owner(harness):
+    harness.publish_snapshots(organization_id=PLAY_ORG_ID)
+    token = harness.authorize(harness.intent(organization_id=PLAY_ORG_ID))
+    opener = _playground_routes()
+
+    result = _run(harness, opener, token=token)
+
+    assert result.outcome == "active", result
+    login = PLAY_ORG_LOGIN
+    assert f"GET /repos/{login}/{REPO_NAME}" in opener.calls
+    assert f"PUT /repos/{login}/{REPO_NAME}/collaborators/{GH_LOGIN}" in opener.calls
+    assert f"GET /repos/{login}/{REPO_NAME}/collaborators/{GH_LOGIN}/permission" in opener.calls
+    assert not any(ORG_LOGIN in route for route in opener.calls)
+
+
+def test_a_grant_for_an_unconfigured_org_is_refused_before_the_claim(harness):
+    harness.publish_snapshots(organization_id=PLAY_ORG_ID)
+    token = harness.authorize(harness.intent(organization_id=PLAY_ORG_ID))
+    lambda_client = FakeLambda(_broker_issued())
+
+    result = _run(
+        harness,
+        RouteOpener({}),
+        token=token,
+        lambda_client=lambda_client,
+        organization_logins={ORG_ID: ORG_LOGIN},
+        admit_organization=lambda org: None if org == ORG_ID else "organization_not_configured",
+    )
+
+    assert result.outcome == "refused"
+    assert result.reason == "organization_not_configured"
+    key = harness.intent(organization_id=PLAY_ORG_ID).entitlement_key()
+    assert harness.item(key, "OPERATION") is None
+    assert lambda_client.invocations == []
+
+
+def test_the_fresh_owner_check_still_refuses_a_cross_org_repository(harness):
+    harness.publish_snapshots()
+    token = harness.authorize(harness.intent())
+    opener = RouteOpener(
+        {_repo_route(): _repo_payload(owner={"id": int(PLAY_ORG_ID), "login": ORG_LOGIN})},
+    )
+
+    result = _run(harness, opener, token=token)
+
+    assert result.outcome == "refused"
+    assert result.reason == "repository_organization_mismatch"
 
 
 # ---------------------------------------------------------------------------
@@ -764,6 +869,44 @@ def test_a_tampered_authorization_never_reaches_github(harness):
     assert result.outcome == "refused"
     assert result.reason == "invalid_signature"
     assert opener.calls == [], "a tampered authorization reached GitHub"
+
+
+@pytest.mark.parametrize(
+    "publish_kwargs, expected",
+    [
+        # Per-org pointers that name another org: corruption, not "unpublished".
+        ({"pointer_organization_id": "999"}, "catalog_organization_mismatch"),
+        # Snapshots exist, but only for another organization: no usable pointer.
+        ({"organization_id": "999"}, "catalog_unpublished"),
+    ],
+)
+def test_the_catalog_lookup_maps_the_reader_errors_to_the_existing_reasons(harness, publish_kwargs, expected):
+    from src.github_jit.grant import _Blocked, _resolve_repository_path
+
+    harness.publish_snapshots(**publish_kwargs)
+
+    with pytest.raises(_Blocked) as blocked:
+        _resolve_repository_path(harness.catalog, intent=harness.intent())
+
+    assert blocked.value.reason == expected
+
+
+@pytest.mark.parametrize(
+    "publish_kwargs, expected",
+    [
+        ({"pointer_organization_id": "999"}, "identity_snapshot_organization_mismatch"),
+        ({"organization_id": "999"}, "identity_snapshot_unpublished"),
+    ],
+)
+def test_the_identity_lookup_maps_the_reader_errors_to_the_existing_reasons(harness, publish_kwargs, expected):
+    from src.github_jit.grant import _Blocked, _resolve_corporate_identity
+
+    harness.publish_snapshots(**publish_kwargs)
+
+    with pytest.raises(_Blocked) as blocked:
+        _resolve_corporate_identity(harness.catalog, intent=harness.intent())
+
+    assert blocked.value.reason == expected
 
 
 def test_a_cancellation_landing_before_the_claim_refuses_without_touching_github(harness):
@@ -2013,7 +2156,8 @@ def _stub_clients(harness, *, verify=None, opener=None):
         "scheduler_client": harness.scheduler,
         "lambda_client": FakeLambda(_broker_issued()),
         "broker_function_name": "cloud-access-bot-github-broker-grant",
-        "organization_login": ORG_LOGIN,
+        "organization_logins": ORG_LOGINS,
+        "admit_organization": _admit_configured,
         "revoke_queue_arn": REVOKE_QUEUE_ARN,
         "scheduler_role_arn": SCHEDULER_ROLE_ARN,
         "opener": opener if opener is not None else RouteOpener({}),
@@ -2276,7 +2420,7 @@ def test_the_real_handler_wiring_supplies_every_required_parameter_of_execute_gr
         "FLAG_GITHUB_JIT_GRANT_ENABLED": "true",
         "GITHUB_AUTHORIZATION_KEY_ID": "key-1",
         "GITHUB_GRANT_BROKER_FUNCTION_NAME": "cloud-access-bot-github-broker-grant",
-        "GITHUB_ORGANIZATION_LOGIN": ORG_LOGIN,
+        "GITHUB_ORGANIZATIONS": f"{ORG_ID}:{ORG_LOGIN}",
         "GITHUB_REVOKE_QUEUE_ARN": REVOKE_QUEUE_ARN,
         "GITHUB_EXPIRY_SCHEDULER_ROLE_ARN": SCHEDULER_ROLE_ARN,
     }.items():
@@ -2469,3 +2613,67 @@ def test_an_expired_lease_blocker_older_than_the_sweep_window_logs_the_token(har
     assert result.reason == "operation_in_flight"
     (record,) = [r for r in caplog.records if _BLOCKED_TOKEN in r.getMessage()]
     assert "lease=expired" in record.getMessage()
+
+
+# ---------------------------------------------------------------------------
+# github_jit.multi_org_picker: the worker-side stop for a non-primary org.
+# ---------------------------------------------------------------------------
+
+
+def _real_admit_organization(monkeypatch, *, rollout, killed=False):
+    """The admit closure ``_build_clients`` really builds, over a two-org
+    list, with the flag in the requested state (kill via the ``_killed`` seam,
+    never a patched ``is_enabled``)."""
+    import src.app_github_grant as handler
+    from src.core import flags
+
+    monkeypatch.setenv("GITHUB_ORGANIZATIONS", f"{ORG_ID}:{ORG_LOGIN},{PLAY_ORG_ID}:{PLAY_ORG_LOGIN}")
+    monkeypatch.setenv("GITHUB_AUTHORIZATION_KEY_ID", "key-id")
+    monkeypatch.setenv("GITHUB_GRANT_BROKER_FUNCTION_NAME", "broker")
+    monkeypatch.setenv("GITHUB_REVOKE_QUEUE_ARN", REVOKE_QUEUE_ARN)
+    monkeypatch.setenv("GITHUB_EXPIRY_SCHEDULER_ROLE_ARN", SCHEDULER_ROLE_ARN)
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("FLAG_GITHUB_JIT_MULTI_ORG_PICKER", rollout)
+    monkeypatch.setattr(flags, "_killed", lambda name: killed and name == "github_jit.multi_org_picker")
+    return handler._build_clients()["admit_organization"]
+
+
+@pytest.mark.parametrize(("rollout", "killed"), [("false", False), ("true", True)], ids=["never_enabled", "killed"])
+def test_flag_off_a_non_primary_delivery_is_acked_without_a_claim(harness, monkeypatch, rollout, killed):
+    import src.app_github_grant as handler
+
+    admit = _real_admit_organization(monkeypatch, rollout=rollout, killed=killed)
+    monkeypatch.setenv("FLAG_GITHUB_JIT_GRANT_ENABLED", "true")
+    harness.publish_snapshots(organization_id=PLAY_ORG_ID)
+    token = harness.authorize(harness.intent(organization_id=PLAY_ORG_ID))
+    lambda_client = FakeLambda(_broker_issued())
+    clients = _stub_clients(harness, opener=RouteOpener({}))()
+    clients.update(admit_organization=admit, lambda_client=lambda_client)
+    monkeypatch.setattr(handler, "_build_clients", lambda: clients)
+    monkeypatch.setattr(handler, "datetime", _FrozenDatetime)
+
+    response = handler.lambda_handler(_sqs_event(json.dumps({"authorization": token})), _Ctx())
+
+    assert response == {"batchItemFailures": []}
+    key = harness.intent(organization_id=PLAY_ORG_ID).entitlement_key()
+    assert harness.item(key, "OPERATION") is None
+    assert lambda_client.invocations == []
+
+
+def test_flag_off_the_primary_org_is_still_admitted(monkeypatch):
+    admit = _real_admit_organization(monkeypatch, rollout="false")
+
+    assert admit(ORG_ID) is None
+    assert admit(PLAY_ORG_ID) == "organization_paused"
+    assert admit("999") == "organization_not_configured"
+
+
+def test_flag_on_a_non_primary_delivery_is_executed(harness, monkeypatch):
+    admit = _real_admit_organization(monkeypatch, rollout="true")
+    harness.publish_snapshots(organization_id=PLAY_ORG_ID)
+    token = harness.authorize(harness.intent(organization_id=PLAY_ORG_ID))
+    opener = _playground_routes()
+
+    result = _run(harness, opener, token=token, admit_organization=admit)
+
+    assert result.outcome == "active", result

@@ -173,14 +173,14 @@ class TestConfiguredPermissionNames:
         from src.core.config import configured_permission_names
 
         with patch("src.core.config.get_config_value", return_value=None):
-            assert configured_permission_names("azure") == set()
+            assert configured_permission_names("il") == set()
 
     @patch("src.core.config.get_config_value")
     def test_unknown_provider_falls_back_to_available_permissions(self, mock_get):
         from src.core.config import configured_permission_names
 
         mock_get.return_value = [{"name": "Generic"}]
-        assert configured_permission_names("azure") == {"Generic"}
+        assert configured_permission_names("il") == {"Generic"}
         mock_get.assert_called_once_with("available_permissions")
 
     @patch("src.handlers.modals.get_config_value")
@@ -188,7 +188,7 @@ class TestConfiguredPermissionNames:
         from src.handlers.modals import _get_configured_permissions
 
         mock_get.return_value = [{"name": "Generic"}]
-        assert _get_configured_permissions("azure") == {"Generic"}
+        assert _get_configured_permissions("il") == {"Generic"}
         mock_get.assert_called_once_with("available_permissions")
 
     @patch("src.core.config.get_config_value")

@@ -31,14 +31,16 @@ class TestScimReadsGoThroughCoreScimStore:
             assert policy_store.get_scim_user_by_email("a@acme.example") == {"scim_id": "u-1"}
         reader.assert_called_once_with("a@acme.example")
 
-    def test_get_scim_group_ids_returns_a_set_of_ids(self):
-        rows = [{"scim_id": "g-1"}, {"scim_id": "g-2"}, {"displayName": "no id"}]
-        with patch("src.core.policy_store.scim_store.list_group_records", return_value=rows):
-            assert policy_store.get_scim_group_ids() == {"g-1", "g-2"}
+    def test_get_scim_group_ids_delegates_the_named_candidates_to_the_keyed_read(self):
+        with patch("src.core.policy_store.scim_store.existing_group_ids", return_value={"g-1"}) as reader:
+            assert policy_store.get_scim_group_ids({"g-1", "g-2"}) == {"g-1"}
+        reader.assert_called_once_with({"g-1", "g-2"})
 
-    def test_get_scim_group_ids_is_empty_for_an_empty_directory(self):
-        with patch("src.core.policy_store.scim_store.list_group_records", return_value=[]):
-            assert policy_store.get_scim_group_ids() == set()
+    def test_get_scim_group_ids_never_scans_the_directory(self):
+        with patch("src.core.policy_store.scim_store.list_group_records") as scan:
+            with patch("src.core.policy_store.scim_store.existing_group_ids", return_value=set()):
+                policy_store.get_scim_group_ids({"g-1"})
+        scan.assert_not_called()
 
 
 class TestLayering:

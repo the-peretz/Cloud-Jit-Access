@@ -243,3 +243,39 @@ def test_the_module_imports_only_the_standard_library():
             imported.add((node.module or "").split(".")[0])
     assert imported, "expected at least one import"
     assert imported <= allowed, imported - allowed
+
+
+# -- the team form's kind -----------------------------------------------------
+
+
+def test_metadata_without_a_kind_is_what_an_earlier_release_minted():
+    """A golden MAC from before ``target_kind``: a form opened then still verifies."""
+    minted = _mint()
+    assert minted["mac"] == "521dc49e16ea224e0412b3eb47bdad377a3ee122fd1789e020386a875e97cb35"
+    assert "target_kind" not in minted
+    assert _mint(target_kind="repository") == minted
+    assert _verify(minted).target_kind == "repository"
+
+
+def test_team_metadata_carries_and_binds_its_kind():
+    minted = _mint(target_kind="team")
+
+    assert minted["target_kind"] == "team"
+    assert minted["mac"] != _mint()["mac"]
+    assert _verify(minted).target_kind == "team"
+
+
+def test_a_kind_added_to_signed_metadata_is_rejected():
+    assert _reason({**_mint(), "target_kind": "team"}) == "bad_mac"
+
+
+def test_a_kind_removed_from_signed_metadata_is_rejected():
+    minted = _mint(target_kind="team")
+    del minted["target_kind"]
+
+    assert _reason(minted) == "bad_mac"
+
+
+@pytest.mark.parametrize("value", ["repository", "Team", "", None, 1])
+def test_any_other_kind_value_is_rejected(value):
+    assert _reason({**_mint(), "target_kind": value}) == "missing"

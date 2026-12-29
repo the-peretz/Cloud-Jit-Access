@@ -155,3 +155,38 @@ def test_key_lifecycle_logs_omit_identifiers(api_keys_table, caplog):
     assert "api key revoked" in caplog.text
     for value in (record["key_id"], wire, "owner@acme.example", "admin@acme.example"):
         assert value not in caplog.text
+
+
+class TestExpiry:
+    def test_create_api_key_returns_expires_at(self, api_keys_table):
+        record, full_key = key_store.create_api_key(
+            "a@acme.example", ["requests:read"], created_by="admin@acme.example"
+        )
+        assert datetime.fromisoformat(record["expires_at"]) - datetime.fromisoformat(record["created_at"]) == timedelta(
+            days=90
+        )
+        stored = key_store.get_api_key(keys.parse_key(full_key)[0])
+        assert stored["expires_at"] == record["expires_at"]
+
+    def test_key_store_refuses_a_key_older_than_90_days(self, api_keys_table):
+        _, full_key = key_store.create_api_key("a@acme.example", ["requests:read"], created_by="admin@acme.example")
+        assert key_store.authenticate(full_key) is not None
+        later = datetime.now(timezone.utc) + timedelta(days=91)
+        with patch("src.api.key_store._utc_now", return_value=later):
+            assert key_store.authenticate(full_key) is None
+
+    def test_key_store_refuses_a_row_without_created_at(self, api_keys_table):
+        from src.services import dynamo
+
+        generated = keys.generate_key()
+        dynamo.put_api_key_item(
+            {
+                "key_id": generated.key_id,
+                "salt": generated.salt,
+                "hashed_secret": generated.hashed_secret,
+                "owner_email": "a@acme.example",
+                "scopes": ["requests:read"],
+                "revoked": False,
+            }
+        )
+        assert key_store.authenticate(generated.full_key) is None

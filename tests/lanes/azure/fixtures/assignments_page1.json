@@ -1,0 +1,15 @@
+{
+  "value": [
+    {
+      "name": "one",
+      "properties": {
+        "scope": "/subscriptions/12345678-1234-1234-abcd-123456789abc",
+        "description": "cab-jit",
+        "roleDefinitionId": "/providers/Microsoft.Authorization/roleDefinitions/acdd72a7-3385-48ef-bd42-f606fba81ae7",
+        "principalId": "first",
+        "principalType": "User"
+      }
+    }
+  ],
+  "nextLink": "https://management.azure.com/subscriptions/12345678-1234-1234-abcd-123456789abc/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&skipToken=next"
+}

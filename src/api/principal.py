@@ -28,6 +28,10 @@ class ApiPrincipal:
     session_id: str = ""  # OAuth session family; "" for keys, humans and SCIM
     first_party: bool = False
     agent_context: bool = False
+    #: The OAuth client the token was issued to, copied from the token record.
+    #: "" for API keys, humans and SCIM. The trusted boundary classifies by it
+    #: (the GitHub MCP people-client allow-list); it confers no privilege here.
+    client_id: str = ""
 
     def has_scope(self, scope: str) -> bool:
         """Admin humans hold every scope; keys hold exactly what was granted."""
@@ -159,6 +163,7 @@ def principal_from_oauth_token_record(record: dict, *, admin_emails) -> ApiPrinc
         session_id=str(record.get("session_id") or ""),
         first_party=first_party,
         agent_context=agent_context,
+        client_id=str(record.get("client_id") or ""),
     )
 
 

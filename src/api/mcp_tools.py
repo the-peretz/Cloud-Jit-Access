@@ -52,6 +52,7 @@ from src.core.agent_grants import is_owner_confirmation_expired, timeout_owner_c
 from src.core.approvals import DENIAL_REASON_MAX_LENGTH, approve_for_actor, deny_for_actor
 from src.core.audit import emit
 from src.core.errors import CoreError, NotFound, ProviderDisabled
+from src.core import github_mcp_contract as github_contract
 from src.core.grants import get_grant, list_active_grants
 from src.core.policies import eligible_permissions, load_ruleset_snapshot
 from src.services.approval_presenter import stored_copies_presenter
@@ -122,6 +123,7 @@ class RequestStatusResult(TypedDict):
     requester: str
     created_at: str
     justification: str
+    denial_reason: Optional[str]
     # Both, so a capped requester sees 12 -> 4. A model shown only the
     # granted figure cannot tell the platform shortened the grant and will
     # report the wrong expiry to its user.
@@ -374,6 +376,56 @@ def _idempotency_token(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _refuse_github_stub(tool_name: str) -> None:
+    """The real GitHub tools run in the trusted boundary; the API only lists them.
+
+    A call reaching here is an API key (refused) or an OAuth person whose request the boundary
+    failed to intercept (logged; never echoes caller input)."""
+    principal = get_principal()
+    # Positive rule (as write_requests._require_github_human): only an oauth_user that is not an
+    # agent-context token is a person; every other principal, present or future, is refused.
+    if principal is not None and principal.actor_type == "oauth_user" and not principal.agent_context:
+        logger.error("github_mcp.stub_reached tool=%s", tool_name)
+        raise ToolError(github_contract.UNAVAILABLE_MESSAGE)
+    raise ToolError(github_contract.requires_person_message(tool_name))
+
+
+def _register_github_stubs(server: MCPServer) -> None:
+    descriptions = github_contract.DESCRIPTIONS
+
+    @server.tool(name=github_contract.LIST_REPOSITORIES, description=descriptions[github_contract.LIST_REPOSITORIES])
+    def list_github_repositories(
+        organization: Optional[str] = None, query: Optional[str] = None
+    ) -> github_contract.ListGitHubRepositoriesResult:
+        _refuse_github_stub(github_contract.LIST_REPOSITORIES)
+
+    @server.tool(name=github_contract.REQUEST_ACCESS, description=descriptions[github_contract.REQUEST_ACCESS])
+    def request_github_access(
+        repository: str, role: str, justification: str, duration_hours: Optional[int] = None
+    ) -> github_contract.GitHubRequestResult:
+        _refuse_github_stub(github_contract.REQUEST_ACCESS)
+
+    @server.tool(name=github_contract.LIST_MY_REQUESTS, description=descriptions[github_contract.LIST_MY_REQUESTS])
+    def list_my_github_requests(limit: Optional[int] = None) -> github_contract.MyGitHubRequestsResult:
+        _refuse_github_stub(github_contract.LIST_MY_REQUESTS)
+
+    @server.tool(name=github_contract.GET_REQUEST_STATUS, description=descriptions[github_contract.GET_REQUEST_STATUS])
+    def get_github_request_status(request_id: str) -> github_contract.MyGitHubRequestEntry:
+        _refuse_github_stub(github_contract.GET_REQUEST_STATUS)
+
+    @server.tool(name=github_contract.LIST_TEAMS, description=descriptions[github_contract.LIST_TEAMS])
+    def list_github_teams(query: Optional[str] = None) -> github_contract.ListGitHubTeamsResult:
+        _refuse_github_stub(github_contract.LIST_TEAMS)
+
+    @server.tool(
+        name=github_contract.REQUEST_TEAM_ACCESS, description=descriptions[github_contract.REQUEST_TEAM_ACCESS]
+    )
+    def request_github_team_access(
+        team: str, justification: str, duration_hours: Optional[int] = None, permanent: Optional[bool] = None
+    ) -> github_contract.GitHubTeamRequestResult:
+        _refuse_github_stub(github_contract.REQUEST_TEAM_ACCESS)
+
+
 def register(server: MCPServer) -> None:
     """Register every tool on the server."""
 
@@ -389,6 +441,7 @@ def register(server: MCPServer) -> None:
 
         Args:
             provider: Cloud platform. One of "aws", "aws-gov", "tencent", "alicloud", "oci", "gcp".
+                For Azure, use the tenant’s provider ID "azure-primary", "azure-dev", or "azure-research".
                 Call list_accounts to see which providers have accounts.
             account: The target account's ID (not its display name). For AWS this is
                 the 12-digit account number, e.g. "123456789012". Get valid values
@@ -551,7 +604,7 @@ def register(server: MCPServer) -> None:
 
         Returns:
             A dict with request_id, status, provider, account, role, requester,
-            created_at, justification, requested_duration_hours, and
+            created_at, justification, denial_reason, requested_duration_hours, and
             approved_duration_hours (both may be null if no duration was
             requested or decided).
 
@@ -656,6 +709,7 @@ def register(server: MCPServer) -> None:
             "requester": request.user_email,
             "created_at": request.created_at,
             "justification": request.justification,
+            "denial_reason": getattr(request, "denial_reason", None),
             # Both, so a capped requester sees 12 -> 4. A model shown only the
             # granted figure cannot tell the platform shortened the grant and
             # will report the wrong expiry to its user.
@@ -755,6 +809,7 @@ def register(server: MCPServer) -> None:
 
         Args:
             provider: Cloud platform. One of "aws", "aws-gov", "tencent", "alicloud", "oci", "gcp".
+                For Azure, use the tenant’s provider ID "azure-primary", "azure-dev", or "azure-research".
 
         Returns:
             A dict with accounts (a list of {account_id, account_name}) and count.
@@ -804,6 +859,7 @@ def register(server: MCPServer) -> None:
 
         Args:
             provider: Cloud platform. One of "aws", "aws-gov", "tencent", "alicloud", "oci", "gcp".
+                For Azure, use the tenant’s provider ID "azure-primary", "azure-dev", or "azure-research".
 
         Returns:
             A dict with roles (a sorted list of role names) and count.
@@ -1123,3 +1179,5 @@ def register(server: MCPServer) -> None:
             "approver": principal.email,
             "reason": stripped_reason,
         }
+
+    _register_github_stubs(server)

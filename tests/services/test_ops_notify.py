@@ -38,7 +38,7 @@ def test_operator_notification_reports_config_read_failure_without_sensitive_val
     assert "secret-operation-id" not in caplog.text
 
 
-def test_operator_notification_attempts_all_destinations_and_reports_partial_failure():
+def test_one_failing_admin_does_not_make_a_generic_alert_undelivered():
     client = MagicMock()
 
     def post_message(*, channel, text):
@@ -53,7 +53,7 @@ def test_operator_notification_attempts_all_destinations_and_reports_partial_fai
         ],
     ):
         notified = notify_operators(client, reason="threshold")
-    assert notified is False
+    assert notified is True
     assert [c.kwargs["channel"] for c in client.chat_postMessage.call_args_list] == [
         "C_OPS",
         "U_FIRST_ADMIN",
@@ -220,12 +220,29 @@ def test_delivery_is_zero_of_zero_without_a_destination_or_a_config_read():
         assert notify_operators_delivery(client, reason="threshold") == (0, 0)
 
 
-def test_delivery_keeps_the_boolean_notify_operators_unchanged_for_a_partial_failure():
+def test_a_partial_failure_with_a_carrier_reached_is_delivered():
     client = MagicMock()
     with _admins(client, failing={"U_BAD"}):
-        assert notify_operators(client, reason="threshold") is False
+        assert notify_operators(client, reason="threshold") is True
 
 
 def test_delivery_refuses_an_unregistered_reason_like_notify_operators():
     with pytest.raises(ValueError):
         notify_operators_delivery(MagicMock(), reason="not_registered")
+
+
+def test_the_grant_invariant_reason_has_a_generic_channel_message():
+    """Task 4. The sweep's alert posts this reason; without the key notify_operators
+    raises ValueError. The channel line names no request, user or account."""
+    text = OPERATOR_MESSAGES["grant_invariant_violation"]
+    assert text == (
+        "Automated checks found cloud access rows whose expiry state is inconsistent. Operator review is required."
+    )
+    assert "@" not in text
+
+    client = MagicMock()
+    with patch(CONFIG, side_effect=lambda key: {"ops_channel": "C_OPS", "admin_users": ["U_ADMIN"]}[key]):
+        notified = notify_operators(client, reason="grant_invariant_violation", detail="request=req-1")
+    assert notified is True
+    texts = {c.kwargs["channel"]: c.kwargs["text"] for c in client.chat_postMessage.call_args_list}
+    assert texts == {"C_OPS": text, "U_ADMIN": "request=req-1"}

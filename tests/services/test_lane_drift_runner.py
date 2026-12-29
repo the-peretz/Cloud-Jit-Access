@@ -58,9 +58,9 @@ def test_run_all_lanes_uses_each_lanes_own_runner_or_adapter(fake_lane):
 
     results = lane_drift.run_all_lanes(client=None, now=NOW)
 
-    # The fixture empties the runner table, so the real lanes (oci, gcp) have neither runner nor adapter here.
-    assert [r["provider"] for r in results] == ["oci", "gcp", "gcp-test"]
-    assert [r["complete"] for r in results] == [False, False, True]
+    # The fixture empties the runner table, so the real lanes (oci, gcp, azure) have neither runner nor adapter here.
+    assert [r["provider"] for r in results] == ["oci", "gcp", "azure-primary", "azure-dev", "azure-research", "gcp-test"]
+    assert [r["complete"] for r in results] == [False, False, False, False, False, True]
 
 
 def test_one_lanes_runner_failing_does_not_stop_the_next(fake_lane, caplog):

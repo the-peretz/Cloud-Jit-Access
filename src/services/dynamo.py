@@ -1,5 +1,8 @@
 import json
 import logging
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -19,6 +22,8 @@ _dynamodb = None
 _interaction_dynamodb = None
 
 EXPIRY_RETRY_BUDGET = 3
+# Statuses a scheduled expiry (and its retry) treats as already closed. Shared with app_revoke's retry fence.
+EXPIRY_CLOSED_STATUSES = frozenset({"expired", "revoked"})
 
 
 class ExpiryAttempt(NamedTuple):
@@ -30,8 +35,25 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# Set only by ``default_resource_override``: lets a 3 s ack path route the
+# default-resource readers (ruleset, SCIM, accounts) through a bounded resource.
+_default_resource_override: ContextVar = ContextVar("default_dynamodb_resource_override", default=None)
+
+
+@contextmanager
+def default_resource_override(resource):
+    token = _default_resource_override.set(resource)
+    try:
+        yield
+    finally:
+        _default_resource_override.reset(token)
+
+
 def _get_dynamodb():
     global _dynamodb
+    override = _default_resource_override.get()
+    if override is not None:
+        return override
     if _dynamodb is None:
         _dynamodb = boto3.resource("dynamodb")
     return _dynamodb
@@ -1296,6 +1318,90 @@ def expire_request_for_matching_schedule(
         raise
 
 
+def claim_sweep_redrive(
+    request_id: str,
+    *,
+    schedule_name: str,
+    expires_at: str,
+    claimed_at: str,
+    not_before: str,
+) -> bool:
+    """Claim one sweep re-drive of an approved row, at most one per interval and fenced to its schedule.
+
+    Independent of ``expiry_attempts``: that is PR1's retry budget and is usually spent by the time the sweep
+    looks. A missing row fails the ``#status`` condition and is never created.
+    """
+    try:
+        _get_dynamodb().Table(get_table_name("access_requests")).update_item(
+            Key={"request_id": request_id},
+            UpdateExpression="SET sweep_redrive_at = :now ADD sweep_redrive_count :one",
+            ConditionExpression=(
+                "#status = :approved AND scheduler_name = :s AND expires_at = :e "
+                "AND (attribute_not_exists(sweep_redrive_at) OR sweep_redrive_at < :not_before)"
+            ),
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={
+                ":now": claimed_at,
+                ":one": 1,
+                ":approved": "approved",
+                ":s": schedule_name,
+                ":e": expires_at,
+                ":not_before": not_before,
+            },
+        )
+        return True
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        return False
+
+
+def mark_expiry_failed(request_id: str, *, expires_at: str, failed_at: str) -> bool:
+    """Record that the expiry for ``expires_at`` failed, once per (row, expiry). False when it was already recorded.
+
+    Also False for a missing row or an ``expires_at`` that is no longer the row's (never creates a row). The marker
+    is intentionally left in place when the row later expires: a late expiry keeps its record.
+    """
+    try:
+        _get_dynamodb().Table(get_table_name("access_requests")).update_item(
+            Key={"request_id": request_id},
+            UpdateExpression="SET expiry_failed_at = :now, expiry_failed_for = :e",
+            ConditionExpression=(
+                "attribute_exists(request_id) AND expires_at = :e "
+                "AND (attribute_not_exists(expiry_failed_for) OR expiry_failed_for <> :e)"
+            ),
+            ExpressionAttributeValues={":now": failed_at, ":e": expires_at},
+        )
+        return True
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        return False
+
+
+def mark_expiry_status_alert(request_id: str, *, expires_at: str, alerted_at: str) -> bool:
+    """Record that the status-write-failed ops alert went out, once per (row, expiry). False when it already did.
+
+    Its own marker, separate from ``mark_expiry_failed``: spending that one here would suppress the
+    grant.expire_failed audit row a later delete failure owes.
+    """
+    try:
+        _get_dynamodb().Table(get_table_name("access_requests")).update_item(
+            Key={"request_id": request_id},
+            UpdateExpression="SET expiry_status_alert_at = :now, expiry_status_alert_for = :e",
+            ConditionExpression=(
+                "attribute_exists(request_id) AND expires_at = :e "
+                "AND (attribute_not_exists(expiry_status_alert_for) OR expiry_status_alert_for <> :e)"
+            ),
+            ExpressionAttributeValues={":now": alerted_at, ":e": expires_at},
+        )
+        return True
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        return False
+
+
 def claim_expiry_attempt(
     request_id: str,
     *,
@@ -1313,7 +1419,7 @@ def claim_expiry_attempt(
                 UpdateExpression="ADD expiry_attempts :one",
                 ConditionExpression=(
                     "scheduler_name = :s AND expires_at = :e "
-                    "AND NOT (#status IN (:expired, :revoked)) "
+                    "AND NOT (#status IN (:closed0, :closed1)) "
                     "AND (attribute_not_exists(expiry_attempts) OR expiry_attempts < :max)"
                 ),
                 ExpressionAttributeNames={"#status": "status"},
@@ -1321,8 +1427,7 @@ def claim_expiry_attempt(
                     ":one": 1,
                     ":s": schedule_name,
                     ":e": expires_at,
-                    ":expired": "expired",
-                    ":revoked": "revoked",
+                    **{f":closed{i}": status for i, status in enumerate(sorted(EXPIRY_CLOSED_STATUSES))},
                     ":max": max_attempts,
                 },
                 ReturnValues="UPDATED_NEW",
@@ -1349,7 +1454,7 @@ def claim_expiry_attempt(
         if old is None:
             return ExpiryAttempt("stale", None)
         fence_matches = old.get("scheduler_name") == schedule_name and old.get("expires_at") == expires_at
-        open_status = old.get("status") not in {"expired", "revoked"}
+        open_status = old.get("status") not in EXPIRY_CLOSED_STATUSES
         raw_attempts = old.get("expiry_attempts")
         attempts = int(raw_attempts) if raw_attempts is not None else None
         if fence_matches and open_status and attempts is not None and attempts >= max_attempts:
@@ -1904,6 +2009,54 @@ def hand_off_due_grant_pending_to_granted(
         raise
 
 
+def mark_invariant_alerted(
+    request_id: str,
+    *,
+    kind: str,
+    alerted_at: str,
+    previous_at: str | None,
+    previous_kind: str | None,
+) -> bool:
+    """Claim the per-(row, kind) alert for one tick. False means another tick won.
+
+    The condition compares against the mark the caller read, so two ticks
+    racing on the same row cannot both page. A missing row is False, never an
+    upsert.
+    """
+    for field_name, value in (("request_id", request_id), ("kind", kind), ("alerted_at", alerted_at)):
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{field_name} must be a non-empty string")
+    # The condition mirrors the mark as read, field by field. A half-set mark (one field
+    # present) is a real row state, not a caller error: it must not abort the tick.
+    names = {"#at": "invariant_alerted_at", "#kind": "invariant_alerted_kind"}
+    values = {":at": alerted_at, ":kind": kind}
+    clauses = ["attribute_exists(request_id)"]
+    if previous_at is None:
+        clauses.append("attribute_not_exists(#at)")
+    else:
+        clauses.append("#at = :prev_at")
+        values[":prev_at"] = previous_at
+    if previous_kind is None:
+        clauses.append("attribute_not_exists(#kind)")
+    else:
+        clauses.append("#kind = :prev_kind")
+        values[":prev_kind"] = previous_kind
+    condition = " AND ".join(clauses)
+    try:
+        _get_dynamodb().Table(get_table_name("access_requests")).update_item(
+            Key={"request_id": request_id},
+            UpdateExpression="SET #at = :at, #kind = :kind",
+            ConditionExpression=condition,
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=values,
+        )
+        return True
+    except ClientError as error:
+        if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
 def expire_grant_pending_after_reconciliation(
     request_id: str,
     *,
@@ -2157,7 +2310,7 @@ def claim_request_processing(
                 "SET #status = :processing, status_updated_at = :now, "
                 "processing_started_at = :now, processing_attempt_id = :attempt_id, "
                 "approver_id = :approver_id "
-                "REMOVE resolved_at, provider_operation_id, grant_started_at, "
+                "REMOVE resolved_at, denial_reason, provider_operation_id, grant_started_at, "
                 "granted_at, scheduler_arn, scheduler_name, expires_at, "
                 "provider_principal_id, provider_permission_id, "
                 "reconciliation_generation, reconciliation_owner, "
@@ -2195,7 +2348,7 @@ def claim_request_processing(
                 "SET #status = :processing, status_updated_at = :now, "
                 "processing_started_at = :now, processing_attempt_id = :attempt_id, "
                 "approver_id = :approver_id "
-                "REMOVE resolved_at, provider_operation_id, "
+                "REMOVE resolved_at, denial_reason, provider_operation_id, "
                 "superseded_by_request_id"
             ),
             ConditionExpression=(
@@ -2367,6 +2520,7 @@ def _provider_transition_parts(
     reconciliation_generation: int | None = None,
     reconciliation_owner: str | None = None,
     clear_schedule: bool = False,
+    denial_reason: str | None = None,
 ) -> _TransitionParts:
     """Pure builder for the SET / REMOVE / condition of a fenced provider-request transition.
 
@@ -2432,6 +2586,9 @@ def _provider_transition_parts(
         removals.append("resolved_at")
     else:
         setters.append("resolved_at = :now")
+        if denial_reason is not None:
+            setters.append("denial_reason = :denial_reason")
+            values[":denial_reason"] = denial_reason
         removals.append("provider_operation_id")
         if clear_schedule:
             removals.extend(
@@ -2459,6 +2616,7 @@ def _transition_provider_request(
     reconciliation_generation: int | None = None,
     reconciliation_owner: str | None = None,
     clear_schedule: bool = False,
+    denial_reason: str | None = None,
 ) -> bool:
     for field_name, value in (
         ("request_id", request_id),
@@ -2514,6 +2672,7 @@ def _transition_provider_request(
         reconciliation_generation=reconciliation_generation,
         reconciliation_owner=reconciliation_owner,
         clear_schedule=clear_schedule,
+        denial_reason=denial_reason,
     )
     try:
         _get_dynamodb().Table(get_table_name("access_requests")).update_item(
@@ -2540,6 +2699,7 @@ def transition_processing_request(
     scheduler_arn: str | None = None,
     expires_at: str | None = None,
     clear_schedule: bool = False,
+    denial_reason: str | None = None,
 ) -> bool:
     return _transition_provider_request(
         request_id,
@@ -2551,6 +2711,7 @@ def transition_processing_request(
         scheduler_arn=scheduler_arn,
         expires_at=expires_at,
         clear_schedule=clear_schedule,
+        denial_reason=denial_reason,
     )
 
 
@@ -2563,6 +2724,7 @@ def transition_grant_pending_request(
     reconciliation_owner: str,
     status: str,
     clear_schedule: bool = False,
+    denial_reason: str | None = None,
 ) -> bool:
     return _transition_provider_request(
         request_id,
@@ -2573,6 +2735,7 @@ def transition_grant_pending_request(
         reconciliation_generation=reconciliation_generation,
         reconciliation_owner=reconciliation_owner,
         clear_schedule=clear_schedule,
+        denial_reason=denial_reason,
     )
 
 
@@ -3541,11 +3704,11 @@ AUDIT_QUERY_MAX_LIMIT = 200
 # Sorts after any ISO-8601 timestamp prefix, so an end-of-range bound includes
 # every "<end_ts>#<event_id>" composite sort key for that instant.
 _AUDIT_SK_HIGH_SENTINEL = "￿"
-# How many days back query_audit_events_for_request sweeps from its date hint.
-# Grants live at most 12h (spec §2) plus reconciliation lag; 3 days is generous
-# and keeps the fan-out bounded (no scans).
+# The creation-day window query_audit_events_for_request sweeps around its date
+# hint, and how many extra hints (each adds two days) it honours: 6 + 2*5 = 16.
 AUDIT_REQUEST_TIMELINE_LOOKBACK_DAYS = 3
 AUDIT_REQUEST_TIMELINE_LOOKAHEAD_DAYS = 2
+AUDIT_REQUEST_TIMELINE_MAX_EXTRA_HINTS = 5
 
 
 def put_audit_event(event: dict) -> None:
@@ -3597,13 +3760,18 @@ def query_audit_events_for_request(
     request_id: str,
     *,
     date_hint: Optional[str] = None,
+    extra_date_hints: Sequence[str] = (),
     limit: int = 200,
 ) -> list[dict]:
     """Audit timeline for one request: bounded date fan-out, filtered in-process.
 
-    The audit table is keyed by date, so there is no request_id index. A request's
-    lifecycle spans at most a couple of days (12h grants), so sweep a bounded
-    window around date_hint (default: today) and filter. No scans.
+    The audit table is keyed by date, so there is no request_id index. Days read
+    are the window around date_hint (the creation day; default: today) plus the
+    day and the next day of each parseable extra_date_hints entry (the days the
+    request was resolved, granted, expired or revoked, which a long grant puts
+    far from creation). Unparseable hints are ignored and at most
+    AUDIT_REQUEST_TIMELINE_MAX_EXTRA_HINTS are used, so the fan-out stays
+    bounded (16 days) and there are no scans.
     """
     if not isinstance(request_id, str) or not request_id:
         return []
@@ -3613,13 +3781,35 @@ def query_audit_events_for_request(
     except ValueError:
         anchor = _utc_now().date()
 
-    events: list[dict] = []
-    offsets = range(
+    days: set = set()
+
+    def add_day(base, offset: int) -> None:
+        # A date at the calendar's end (9999-12-31) cannot form its neighbours.
+        try:
+            days.add(base + timedelta(days=offset))
+        except OverflowError:
+            pass
+
+    for offset in range(
         -AUDIT_REQUEST_TIMELINE_LOOKBACK_DAYS,
         AUDIT_REQUEST_TIMELINE_LOOKAHEAD_DAYS + 1,
-    )
-    for offset in offsets:
-        day = (anchor + timedelta(days=offset)).isoformat()
+    ):
+        add_day(anchor, offset)
+    used = 0
+    for hint in extra_date_hints:
+        if used >= AUDIT_REQUEST_TIMELINE_MAX_EXTRA_HINTS:
+            break
+        try:
+            hinted = datetime.strptime(str(hint)[:10], "%Y-%m-%d").date()
+        except (ValueError, OverflowError):
+            continue
+        used += 1
+        add_day(hinted, 0)
+        add_day(hinted, 1)
+
+    events: list[dict] = []
+    for day_date in sorted(days):
+        day = day_date.isoformat()
         start_key = None
         while True:
             page, start_key = query_audit_events_for_date(day, limit=AUDIT_QUERY_MAX_LIMIT, start_key=start_key)
@@ -3657,8 +3847,12 @@ def _query_request_index(
     *,
     limit: int,
     start_key: Optional[dict],
+    range_condition=None,
 ) -> tuple[list[AccessRequest], Optional[dict]]:
     """One page of AccessRequests from a GSI, newest first. Never a scan.
+
+    ``range_condition`` (a ``Key(...)`` condition on the index's range key) is
+    ANDed into the key condition so the read is bounded, not post-filtered.
 
     A blank key value short-circuits: DynamoDB rejects an empty partition key,
     and there is nothing an empty key could legitimately match anyway.
@@ -3670,9 +3864,12 @@ def _query_request_index(
     if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
         raise ValueError("limit must be a positive integer")
 
+    key_condition = Key(key_name).eq(key_value)
+    if range_condition is not None:
+        key_condition = key_condition & range_condition
     kwargs = {
         "IndexName": index_name,
-        "KeyConditionExpression": Key(key_name).eq(key_value),
+        "KeyConditionExpression": key_condition,
         "Limit": limit,
         "ScanIndexForward": False,  # newest first
     }
@@ -3699,6 +3896,34 @@ def query_requests_by_status(
 ) -> tuple[list[AccessRequest], Optional[dict]]:
     """Requests in one status, newest first, via the by_status GSI. No scans."""
     return _query_request_index(REQUEST_INDEX_BY_STATUS, "status", status, limit=limit, start_key=start_key)
+
+
+def query_requests_by_status_between(
+    status: str,
+    *,
+    created_from: Optional[str],
+    created_before: Optional[str],
+    limit: int = 25,
+    start_key: Optional[dict] = None,
+) -> tuple[list[AccessRequest], Optional[dict]]:
+    """Requests in one status inside a ``created_at`` window, newest first.
+
+    ``created_from`` is inclusive and ``created_before`` is the bare
+    ``YYYY-MM-DD`` of the day AFTER the last wanted day; no stored ISO
+    timestamp equals a bare date, so BETWEEN's inclusive upper bound is exact.
+    Either bound may be ``None``, not both.
+    """
+    if created_from and created_before:
+        window = Key("created_at").between(created_from, created_before)
+    elif created_from:
+        window = Key("created_at").gte(created_from)
+    elif created_before:
+        window = Key("created_at").lt(created_before)
+    else:
+        raise ValueError("at least one of created_from / created_before is required")
+    return _query_request_index(
+        REQUEST_INDEX_BY_STATUS, "status", status, limit=limit, start_key=start_key, range_condition=window
+    )
 
 
 def query_requests_by_status_created_after(
@@ -3751,12 +3976,81 @@ def query_requests_by_status_created_after(
     return requests, response.get("LastEvaluatedKey")
 
 
+def query_requests_by_status_oldest_first(
+    status: str,
+    *,
+    limit: int = 100,
+    start_key: Optional[dict] = None,
+) -> tuple[list[AccessRequest], Optional[dict]]:
+    """One page of requests in ``status``, oldest ``created_at`` first (the ``by_status`` GSI; never a Scan).
+
+    Malformed rows are skipped as :func:`query_requests_by_status_created_after` does. Eventually consistent: a
+    caller that acts on a hit must make the write conditional on what it read.
+    """
+    if not isinstance(status, str) or not status:
+        return [], None
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+        raise ValueError("limit must be a positive integer")
+
+    kwargs = {
+        "IndexName": REQUEST_INDEX_BY_STATUS,
+        "KeyConditionExpression": Key("status").eq(status),
+        "Limit": limit,
+        "ScanIndexForward": True,  # oldest first
+    }
+    if start_key is not None:
+        kwargs["ExclusiveStartKey"] = start_key
+
+    response = _get_dynamodb().Table(get_table_name("access_requests")).query(**kwargs)
+    requests: list[AccessRequest] = []
+    for item in response.get("Items", []):
+        try:
+            requests.append(AccessRequest.from_item(item))
+        except Exception as error:
+            raw_request_id = item.get("request_id") if isinstance(item, dict) else None
+            logger.warning(
+                "Skipping malformed request row in %s (status=%s, request_id=%s, exception_class=%s)",
+                REQUEST_INDEX_BY_STATUS,
+                status,
+                raw_request_id if isinstance(raw_request_id, str) and raw_request_id else "unknown",
+                type(error).__name__,
+            )
+    return requests, response.get("LastEvaluatedKey")
+
+
+def close_expired_agent_session(request_id: str, *, expires_at: str, closed_at: str) -> bool:
+    """Move an ``approved`` agent_session row to ``expired``. False when the row no longer matches.
+
+    The condition pins status, grant kind and the ``expires_at`` the caller read, so a human row, a row that
+    already left ``approved`` and a row whose expiry moved are all left alone. Any other error re-raises.
+    """
+    try:
+        _get_dynamodb().Table(get_table_name("access_requests")).update_item(
+            Key={"request_id": request_id},
+            UpdateExpression="SET #status = :expired, status_updated_at = :t",
+            ConditionExpression="#status = :approved AND grant_kind = :agent AND expires_at = :e",
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={
+                ":expired": "expired",
+                ":approved": "approved",
+                ":agent": "agent_session",
+                ":e": expires_at,
+                ":t": closed_at,
+            },
+        )
+        return True
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        return False
+
+
 #: Every status an ``agent_session`` request can currently occupy. Task 12's
 #: rolling per-user limits must count a caller's agent requests regardless of
 #: terminal status -- a denied or timed-out request still consumed a DM slot,
 #: and a later-revoked ``approved`` row still consumed one at create time.
-#: Deliberately excludes ``granted``/``finalizing``/``grant_pending``/
-#: ``expired``: those belong to the human-grant reconciliation lifecycle
+#: Deliberately excludes ``granted``/``finalizing``/``grant_pending``:
+#: those belong to the human-grant reconciliation lifecycle
 #: (src/services/grant_reconciliation.py), which agent_session rows never
 #: enter in this phase (``vending_generation="none"`` -- see
 #: src/core/agent_grants.py's module docstring). If a later phase starts
@@ -3777,6 +4071,11 @@ AGENT_REQUEST_COUNTABLE_STATUSES = (
     "denied",
     "owner_confirmation_timeout",
     "revoked",
+    # An agent_session row reaches ``expired`` only through
+    # ``close_expired_agent_session`` (the 6-hourly sync, flag
+    # agent_sessions.close_expired), never through reconciliation. Closing a row
+    # must not drop it from the rolling limits it already counted toward.
+    "expired",
 )
 
 
@@ -4181,6 +4480,29 @@ def revoke_scim_token_item(token_id: str, revoked_at: str) -> bool:
         raise
 
 
+def touch_scim_token_last_used(token_id: str, *, now_iso: str, cutoff_iso: str) -> bool:
+    """Record SCIM token usage, at most once per throttle window.
+
+    No ``ReturnValues``: the boundary's IAM grant requires ``NONE``. Uses the
+    bounded ack-config client (0.5 s connect + 1.0 s read, one attempt: at
+    most ~1.5 s) so a hung write cannot reach the boundary Lambda's 30 s timeout.
+    """
+    try:
+        get_interaction_dynamodb().Table(get_table_name("scim_tokens")).update_item(
+            Key={"token_id": token_id},
+            UpdateExpression="SET last_used = :now",
+            ConditionExpression=(
+                "attribute_exists(token_id) AND (attribute_not_exists(last_used) OR last_used < :cutoff)"
+            ),
+            ExpressionAttributeValues={":now": now_iso, ":cutoff": cutoff_iso},
+        )
+        return True
+    except ClientError as error:
+        if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
 def write_scim_token_bucket_tokens(
     token_id: str,
     *,
@@ -4238,11 +4560,43 @@ def put_scim_user_item(item: dict) -> None:
     )
 
 
+SCIM_TOMBSTONE_PREFIX = "tombstone#"
+
+
+def _scim_tombstone_id(email: str) -> str:
+    import hashlib
+
+    return SCIM_TOMBSTONE_PREFIX + hashlib.sha256(email.strip().casefold().encode()).hexdigest()
+
+
 def get_scim_user_item(scim_id: str) -> Optional[dict]:
+    # A tombstone is never a user: it must not be readable, listed or deleted as one.
+    if isinstance(scim_id, str) and scim_id.startswith(SCIM_TOMBSTONE_PREFIX):
+        return None
     return (
         _get_dynamodb()
         .Table(get_table_name("scim_users"))
         .get_item(Key={"scim_id": scim_id}, ConsistentRead=True)
+        .get("Item")
+    )
+
+
+def put_scim_user_tombstone(email: str, deleted_at: str) -> None:
+    """Record that the user with this email was deleted through SCIM.
+
+    Keyed by a hash of the email and carrying NO ``email`` attribute, so it is
+    absent from the sparse ``email-index`` GSI and never matches a lookup.
+    """
+    _get_dynamodb().Table(get_table_name("scim_users")).put_item(
+        Item={"scim_id": _scim_tombstone_id(email), "deleted_at": deleted_at, "active": False, "tombstone": True}
+    )
+
+
+def get_scim_user_tombstone(email: str) -> Optional[dict]:
+    return (
+        _get_dynamodb()
+        .Table(get_table_name("scim_users"))
+        .get_item(Key={"scim_id": _scim_tombstone_id(email)}, ConsistentRead=True)
         .get("Item")
     )
 
@@ -4274,7 +4628,7 @@ def scan_scim_user_items() -> list[dict]:
     kwargs: dict = {}
     while True:
         response = table.scan(**kwargs)
-        items.extend(response.get("Items", []))
+        items.extend(i for i in response.get("Items", []) if not i.get("tombstone"))
         last_key = response.get("LastEvaluatedKey")
         if not last_key:
             break
@@ -4367,6 +4721,61 @@ def scan_scim_group_items() -> list[dict]:
             break
         kwargs["ExclusiveStartKey"] = last_key
     return items
+
+
+_BATCH_GET_MAX_KEYS = 100
+_BATCH_GET_RETRIES = 5
+_BATCH_GET_BACKOFF_SECONDS = 0.02
+
+
+def batch_get_scim_group_ids(scim_ids) -> set[str]:
+    """The subset of ``scim_ids`` that name an existing group row, by key.
+
+    A keyed ``BatchGetItem`` projecting ``scim_id`` only, so the cost follows the
+    number of groups the rules NAME, never the directory's membership (a Scan
+    reads up to 1 MB per page before any projection or filter). Chunks of 100
+    keys. ``UnprocessedKeys`` are retried up to five times; keys still
+    unprocessed after that RAISE, because a group that was merely not read must
+    never be mistaken for a deleted one.
+
+    Backoff sleeps ONLY when the active resource vouches for it by offering
+    ``wait_fits(seconds)`` (``GatedResource``, the interaction budget): then a
+    backoff that would overrun the budget stops the lookup, fail-closed. A
+    resource without that hook (any path that does not carry a Deadline, such as
+    the boundary) never sleeps, so no ack path can sleep past its budget; the
+    retries there are immediate and still bounded.
+    """
+    wanted = sorted({i for i in scim_ids if isinstance(i, str) and i})
+    if not wanted:
+        return set()
+    table_name = get_table_name("scim_groups")
+    resource = _get_dynamodb()
+    found: set[str] = set()
+    for start in range(0, len(wanted), _BATCH_GET_MAX_KEYS):
+        pending = {
+            table_name: {
+                "Keys": [{"scim_id": i} for i in wanted[start : start + _BATCH_GET_MAX_KEYS]],
+                "ProjectionExpression": "scim_id",
+            }
+        }
+        for attempt in range(_BATCH_GET_RETRIES + 1):
+            response = resource.batch_get_item(RequestItems=pending)
+            found.update(
+                item["scim_id"] for item in response.get("Responses", {}).get(table_name, []) if item.get("scim_id")
+            )
+            pending = response.get("UnprocessedKeys") or {}
+            if not pending:
+                break
+            if attempt < _BATCH_GET_RETRIES:
+                wait_fits = getattr(resource, "wait_fits", None)
+                if wait_fits is not None:
+                    delay = _BATCH_GET_BACKOFF_SECONDS * 2**attempt
+                    if not wait_fits(delay):
+                        raise RuntimeError("scim group lookup incomplete: interaction budget exhausted")
+                    time.sleep(delay)
+        else:
+            raise RuntimeError("scim group lookup incomplete")
+    return found
 
 
 def update_scim_group_member_ids(scim_id: str, member_ids: list, updated_at: str) -> bool:

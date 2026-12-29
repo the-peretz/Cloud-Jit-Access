@@ -58,6 +58,11 @@ ADD_REFUSALS = frozenset(
         "binding_limit",
         "binding_edited",
         "baseline_too_large",
+        "subscription_refused",
+        "user_not_member",
+        "user_disabled",
+        "assignment_exists",
+        "assignment_name_taken",
     }
 )
 LANE_DEFINITE_FAILURES = frozenset(f"lane_{code}" for code in ADD_REFUSALS)

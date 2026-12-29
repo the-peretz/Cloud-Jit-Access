@@ -68,16 +68,12 @@ def get_scim_user_by_email(email: str) -> dict | None:
     return scim_store.get_user_record_by_email(email)
 
 
-def get_scim_group_ids() -> set[str]:
-    """The set of scim_ids of groups that still EXIST.
+def get_scim_group_ids(candidates) -> set[str]:
+    """The subset of ``candidates`` (group ids a rule names) that still EXIST.
 
     Used only to intersect a rule's ``principal.groups`` against reality, so a
-    deleted group can never grant eligibility. The full row is fetched (the
-    shipped ``scan_scim_group_items`` is unprojected) and only ``scim_id`` is
-    kept; the directory is tens of groups, so this stays cheap.
+    deleted group can never grant eligibility. A keyed ``BatchGetItem`` for the
+    NAMED groups only: the cost follows the rules, not the directory. A read
+    failure (or keys left unprocessed) RAISES, so eligibility fails closed.
     """
-    return {
-        record["scim_id"]
-        for record in scim_store.list_group_records()
-        if isinstance(record, dict) and record.get("scim_id")
-    }
+    return scim_store.existing_group_ids(candidates)

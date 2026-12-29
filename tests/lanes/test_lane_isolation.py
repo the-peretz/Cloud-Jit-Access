@@ -7,7 +7,7 @@ from src.core.manifest import ENTRYPOINT_MODULES
 from tests.lanes.walker import SRC_DIR, lane_import_closure
 from tests.terraform import _env_closure
 
-LANE_ENTRYPOINTS = {"src.app_lane_oci", "src.app_lane_gcp"}
+LANE_ENTRYPOINTS = {"src.app_lane_oci", "src.app_lane_gcp", "src.app_lane_azure"}
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
@@ -49,6 +49,13 @@ def test_gcp_lane_entrypoint_reaches_no_other_lane():
     assert others == ["lanes/__init__.py"]  # the shared package marker only
 
 
+def test_azure_lane_entrypoint_reaches_no_other_lane():
+    closure = lane_import_closure("app_lane_azure.py")
+    assert "core/lane_contract.py" in closure and "core/readiness.py" in closure
+    others = [p for p in closure if p.startswith("lanes/") and not p.startswith("lanes/azure/")]
+    assert set(others) <= {"lanes/__init__.py"}
+
+
 def _imported_names(path: Path) -> list[str]:
     names = []
     for node in ast.walk(ast.parse(path.read_text())):
@@ -59,7 +66,7 @@ def _imported_names(path: Path) -> list[str]:
     return names
 
 
-@pytest.mark.parametrize("lane", ["oci", "gcp"])
+@pytest.mark.parametrize("lane", ["oci", "gcp", "azure"])
 def test_only_the_lane_entrypoint_imports_its_lane_package(lane):
     offenders = []
     for path in SRC_DIR.rglob("*.py"):
@@ -86,7 +93,7 @@ def test_no_shared_code_imports_any_lane_but_its_own_entrypoint():
 
 def test_no_lane_imports_another_lane():
     lanes = sorted(p.name for p in (SRC_DIR / "lanes").iterdir() if p.is_dir() and not p.name.startswith("__"))
-    assert {"oci", "gcp"} <= set(lanes)
+    assert {"oci", "gcp", "azure"} <= set(lanes)
     offenders = []
     for lane in lanes:
         for path in (SRC_DIR / "lanes" / lane).rglob("*.py"):
@@ -116,9 +123,10 @@ def test_github_closure_excludes_proxy_and_oci_modules():
                     "services/providers/lane_proxy.py",
                     "services/providers/oci_identity.py",
                     "services/providers/gcp_identity.py",
+                    "services/providers/azure_identity.py",
                 )
             )
-            or (p.startswith(("services/oci_", "services/gcp_")) and p.endswith(".py"))
+            or (p.startswith(("services/oci_", "services/gcp_", "services/azure_")) and p.endswith(".py"))
         ]
         assert bad == [], f"{path.name} reaches {bad}"
 
@@ -128,6 +136,7 @@ def test_only_factory_imports_proxy_and_only_proxy_imports_identity():
         "lane_proxy": {"services/providers/__init__.py"},
         "oci_identity": {"services/providers/lane_proxy.py"},
         "gcp_identity": {"services/providers/lane_proxy.py"},
+        "azure_identity": {"services/providers/lane_proxy.py"},
     }
     offenders = []
     for path in SRC_DIR.rglob("*.py"):

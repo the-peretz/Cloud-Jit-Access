@@ -13,6 +13,7 @@ def _gov_on_oci_off(monkeypatch):
     """Real flag state: aws-gov syncs (PROVIDERS lists it), oci is dark so it never enters the loop."""
     monkeypatch.setenv("FLAG_PROVIDER_AWS_GOV", "true")
     monkeypatch.setenv("FLAG_PROVIDER_OCI", "false")
+    monkeypatch.setenv("FLAG_SLACK_ACCOUNT_SEARCH_PROJECTION", "false")
 
 
 def _provider(accounts):
@@ -58,7 +59,7 @@ def test_299_accounts_logs_count_without_warning(caplog):
     assert not [m for m in messages if m.startswith("sync.account_count_high")]
 
 
-def test_300_accounts_logs_the_high_warning(caplog):
+def test_300_accounts_with_the_projection_off_logs_the_high_warning(caplog):
     providers = {"tencent": _provider(_accounts(300))}
     messages = _run_sync(providers, caplog)
     assert "sync.account_count provider=tencent rows=300" in messages
@@ -112,3 +113,20 @@ def test_count_lines_contain_no_account_ids_or_names(caplog):
     for line in count_lines:
         assert "secretacct" not in line
         assert "Secret" not in line
+
+
+def test_300_accounts_with_the_projection_on_logs_no_high_warning(caplog, monkeypatch):
+    monkeypatch.setenv("FLAG_SLACK_ACCOUNT_SEARCH_PROJECTION", "true")
+    with patch("src.services.sync._publish_picker_projection"):
+        messages = _run_sync({"aws": _provider(_accounts(300))}, caplog)
+    assert "sync.account_count provider=aws rows=300" in messages
+    assert not [m for m in messages if m.startswith("sync.account_count_high")]
+
+
+def test_300_accounts_with_the_projection_killed_logs_the_high_warning(caplog, monkeypatch):
+    from src.core import flags
+
+    monkeypatch.setenv("FLAG_SLACK_ACCOUNT_SEARCH_PROJECTION", "true")
+    monkeypatch.setattr(flags, "_killed", lambda name: name == "slack.account_search_projection")
+    messages = _run_sync({"aws": _provider(_accounts(300))}, caplog)
+    assert "sync.account_count_high provider=aws rows=300 limit=300" in messages

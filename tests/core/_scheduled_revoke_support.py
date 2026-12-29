@@ -68,6 +68,8 @@ def _fire(
     row=None,
     audit=None,
     get_access_request_side_effect=None,
+    origin="schedule",
+    expire_side_effect=None,
 ):
     """Run the scheduled path. ``notify=None`` uses the REAL notifier."""
     slack = slack if slack is not None else MagicMock()
@@ -83,7 +85,13 @@ def _fire(
             stack.enter_context(patch("src.app_revoke.get_provider", side_effect=get_provider_raises))
         else:
             stack.enter_context(patch("src.app_revoke.get_provider", return_value=provider))
-        expire = stack.enter_context(patch("src.app_revoke.expire_request_for_matching_schedule", return_value=True))
+        expire = stack.enter_context(
+            patch(
+                "src.app_revoke.expire_request_for_matching_schedule",
+                return_value=True,
+                side_effect=expire_side_effect,
+            )
+        )
         if slack_raises is not None:
             stack.enter_context(patch("src.app_revoke._get_slack_client", side_effect=slack_raises))
         else:
@@ -103,7 +111,12 @@ def _fire(
             )
         )
         stack.enter_context(patch("src.core.audit.emit") if audit is None else patch("src.core.audit.emit", audit))
-        result = revoke_module.lambda_handler(
+        run = (
+            revoke_module.lambda_handler
+            if origin == "schedule"
+            else lambda e, c: revoke_module.run_scheduled_expiry(e, c, origin=origin)
+        )
+        result = run(
             event if event is not None else _event(),
             context if context is not None else {},
         )

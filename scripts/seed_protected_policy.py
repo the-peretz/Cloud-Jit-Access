@@ -14,7 +14,9 @@ a real state that resolves to nothing, never to the public rows):
     auto_approve        the global toggle
     workflows           the admin workflow rows
 
-A FOURTH, OPTIONAL DOCUMENT: ``github_installation``. Unlike the three above it
+OPTIONAL PER-ORG DOCUMENTS: ``github_installation#<organization_id>``, one per
+``--github-installation`` (repeatable; the bare legacy ``github_installation`` key
+is never written). Unlike the three above it
 has no public-table source at all -- ``src/github_jit/authority.py::resolve_installation``
 documents at length why (an installation id is a GitHub-side fact discovered
 after the App is installed; Terraform cannot verify it, so it does not belong
@@ -30,12 +32,12 @@ the intent's organization specifically to stop one organization's installation
 being aimed at another organization's repository -- a cross-tenant grant with
 a perfectly valid signature on it. So this tool refuses, before writing
 anything, unless the supplied ``organization_id`` matches
-``var.github_organization_id`` as configured in
+one of the ``organization_id`` values of ``var.github_organizations`` as configured in
 ``infrastructure/terraform/terraform.tfvars`` -- read directly rather than
 taken as a second operator-typed argument, because an operator re-typing the
 same number they just typed in ``--github-installation`` is not an independent
-check; comparing against the independently reviewed local file is. It is also the same
-value Terraform stamps into ``GITHUB_ORGANIZATION_ID`` for every GitHub-JIT
+check; comparing against the reviewed local file is. It is also the same
+list Terraform stamps into ``GITHUB_ORGANIZATIONS`` for every GitHub-JIT
 Lambda (see ``infrastructure/terraform/github_jit.tf`` and
 ``trusted_authority.tf``), so the tool refuses against the same fact the
 running system enforces, not a second copy of it that could drift.
@@ -53,7 +55,7 @@ path uses, so a document this tool accepts can never be one the read path
 then refuses. This tool has no second schema for the catalog.
 
     # Seed the GitHub duration catalog:
-    python scripts/seed_protected_policy.py --reviewed-by alexm@acme.example \\
+    python scripts/seed_protected_policy.py --reviewed-by alex@acme.example \\
         --duration-catalog github=github-durations.json --only duration_catalog#github --write
 
 REPLACING A CATALOG. ``seed_baseline`` is create-only, so once a
@@ -68,7 +70,7 @@ only the fields that changed; ``--write`` applies it through
 ``PolicyAuthorityStore.replace_baseline``, which refuses at write time if the
 version moved since the plan. There is no delete path.
 
-    python scripts/seed_protected_policy.py --reviewed-by alexm@acme.example \\
+    python scripts/seed_protected_policy.py --reviewed-by alex@acme.example \\
         --duration-catalog github=github-durations-v2.json \\
         --replace duration_catalog#github --expected-version 1 --write
 
@@ -121,8 +123,8 @@ every configured document, unchanged from before this option existed.
 
     # Seed ONLY the installation document, leaving ruleset/auto_approve/
     # workflows untouched even though they would otherwise be in the plan:
-    python scripts/seed_protected_policy.py --reviewed-by alexm@acme.example \\
-        --github-installation 81000001:820000001 --only github_installation --write
+    python scripts/seed_protected_policy.py --reviewed-by alex@acme.example \\
+        --github-installation 81000001:820000001 --only github_installation#81000001 --write
 
 ``--reproject`` IS A SEPARATE, NARROW REPAIR. It rewrites the PUBLIC ruleset
 row from the PROTECTED document -- the documented recovery for a crash between
@@ -136,19 +138,19 @@ Credentials/region come from the environment as CLAUDE.md documents:
 alone raises NoRegionError).
 
     # See the plan, change nothing:
-    python scripts/seed_protected_policy.py --reviewed-by alexm@acme.example
+    python scripts/seed_protected_policy.py --reviewed-by alex@acme.example
 
     # Actually seed:
-    python scripts/seed_protected_policy.py --reviewed-by alexm@acme.example --write
+    python scripts/seed_protected_policy.py --reviewed-by alex@acme.example --write
 
-    # Also seed the GitHub App installation (organization_id must match
-    # github_organization_id configured in your local terraform.tfvars):
-    python scripts/seed_protected_policy.py --reviewed-by alexm@acme.example \\
+    # Also seed the GitHub App installation (organization_id must be one of the
+    # github_organizations entries configured in terraform.tfvars):
+    python scripts/seed_protected_policy.py --reviewed-by alex@acme.example \\
         --github-installation 81000001:820000001 --write
 
     # Seed ONLY the GitHub duration catalog, leaving ruleset/auto_approve/
     # workflows untouched:
-    python scripts/seed_protected_policy.py --reviewed-by alexm@acme.example \\
+    python scripts/seed_protected_policy.py --reviewed-by alex@acme.example \\
         --duration-catalog github=github-durations.json --only duration_catalog#github --write
 
     # Repair a stale public projection:
@@ -169,7 +171,7 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.core.duration_catalog import PROVIDER_ROLES, DurationCatalogInvalid, validate_document
-from src.github_jit.authority import INSTALLATION_DOCUMENT_KEY
+from src.github_jit.authority import installation_document_key
 from src.security.policy_authority import (
     AUTO_APPROVE_KEY,
     DURATION_CATALOG_PREFIX,
@@ -183,7 +185,7 @@ from src.security.policy_authority import (
     document_digest,
 )
 
-#: Where the reviewed, committed organization id lives. A module-level
+#: Where the reviewed organization list lives. A module-level
 #: constant, not a literal inline at the call site, so a test can point it at
 #: a throwaway fixture file with ``monkeypatch.setattr`` rather than either
 #: reading the real reviewed local tfvars (a "live-state pin" that can never fail)
@@ -198,7 +200,7 @@ TFVARS_PATH = os.path.join(
 
 def _is_ascii_digits(value: str) -> bool:
     """ASCII digits only, matching ``variables.tf``'s own
-    ``can(regex("^[0-9]+$", var.github_organization_id))``.
+    ``organization_id`` regex in ``github_organizations``.
 
     Deliberately NOT ``str.isdigit()``: that also accepts fullwidth and
     superscript digits (``"８１０００００１".isdigit()`` is ``True``), which
@@ -311,22 +313,94 @@ def validate_workflows_source(rows: Any) -> list:
     return rows
 
 
-def _read_reviewed_organization_id() -> str:
-    """The reviewed ``github_organization_id`` from the reviewed local tfvars file.
+def _organization_ids(text: str) -> tuple[str, ...]:
+    """Read one top-level list of literal, flat objects from reviewed tfvars.
+
+    Tokenize strings and comments before looking for the list. Fail closed on
+    constructs whose contents could be mistaken for assignments, including
+    heredocs and interpolated strings. No Terraform expressions are evaluated.
+    """
+    tokens = re.finditer(
+        r'#[^\n]*|//[^\n]*|/\*.*?\*/|/\*|"(?:\\[^\n]|[^"\\\n])*"|"|<<|[\w-]+|\S',
+        text,
+        re.DOTALL,
+    )
+    stack = []
+    closing = {"[": "]", "{": "}", "(": ")"}
+    items = []
+    found = False
+    capture = False
+    list_end = None
+    for match in tokens:
+        token = match.group()
+        if token in ('"', "/*", "<<") or (token.startswith('"') and ("${" in token or "%{" in token)):
+            raise SeedRefused("unsupported or incomplete tfvars syntax")
+        if token.startswith(("#", "//", "/*")):
+            continue
+        if list_end is not None:
+            if "\n" not in text[list_end : match.start()] or not re.fullmatch(r"[a-zA-Z_][\w-]*", token):
+                raise SeedRefused("unexpected expression after github_organizations")
+            list_end = None
+        if not stack and token == "github_organizations":
+            if found:
+                raise SeedRefused("duplicate github_organizations assignment")
+            found = capture = True
+            continue
+        if capture:
+            items.append(token)
+        if token in closing:
+            stack.append(closing[token])
+        elif token in closing.values():
+            if not stack or stack.pop() != token:
+                raise SeedRefused("unbalanced delimiters in tfvars")
+            if capture and not stack:
+                capture = False
+                list_end = match.end()
+    if stack or capture or items[:2] != ["=", "["] or items[-1:] != ["]"]:
+        raise SeedRefused("expected one literal github_organizations list")
+
+    ids = []
+    fields = None
+    index = 2
+    while index < len(items) - 1:
+        token = items[index]
+        if token == "{" and fields is None:
+            fields = {}
+        elif token == "}" and fields is not None:
+            if "organization_id" not in fields or not _is_ascii_digits(fields["organization_id"]):
+                raise SeedRefused("each organization_id must be a non-empty ASCII digit string")
+            ids.append(fields["organization_id"])
+            fields = None
+        elif token != ",":
+            if (
+                fields is None
+                or token in fields
+                or not re.fullmatch(r"[a-zA-Z_][\w-]*", token)
+                or items[index + 1] != "="
+                or index + 2 >= len(items)
+                or not items[index + 2].startswith('"')
+            ):
+                raise SeedRefused("expected unique, literal string fields in github_organizations")
+            fields[token] = items[index + 2][1:-1]
+            index += 2
+        index += 1
+    if not ids:
+        raise SeedRefused("github_organizations lists no organization_id")
+    return tuple(ids)
+
+
+def _read_committed_organization_ids() -> tuple[str, ...]:
+    """The reviewed ``organization_id`` of every entry in ``github_organizations``.
 
     Read from the FILE, not accepted as a second CLI argument the operator
     also types: a value the same person types twice is not an independent
     check against anything. The reviewed local tfvars is what Terraform stamps
-    into ``GITHUB_ORGANIZATION_ID`` for every GitHub-JIT Lambda (see
+    into ``GITHUB_ORGANIZATIONS`` for every GitHub-JIT Lambda (see
     ``infrastructure/terraform/github_jit.tf`` and ``trusted_authority.tf``),
     so comparing against it means comparing against the same fact the running
     system enforces.
 
-    A strict single-line regex, not a Terraform/HCL parser: ``terraform.tfvars``
-    is simple ``key = "value"`` assignments and pulling in an HCL parser for
-    one line would be a large dependency for a small fact. The line may carry
-    a trailing ``# comment`` (the real file does), so the pattern anchors the
-    opening quote and closing quote but not end-of-line.
+    Only literal organization records are accepted, in list order.
     """
     if not os.path.isfile(TFVARS_PATH):
         raise SeedRefused(f"cannot read the reviewed local tfvars at {TFVARS_PATH}; refusing to seed without it")
@@ -336,20 +410,41 @@ def _read_reviewed_organization_id() -> str:
     except OSError as error:
         raise SeedRefused(f"cannot read the reviewed local tfvars at {TFVARS_PATH}: {error}") from error
 
-    matches = re.findall(r'^\s*github_organization_id\s*=\s*"([^"]*)"', text, re.MULTILINE)
-    if len(matches) != 1:
-        raise SeedRefused(
-            f"expected exactly one github_organization_id assignment in {TFVARS_PATH}, found {len(matches)}"
-        )
-    organization_id = matches[0]
+    return _organization_ids(text)
+
+
+def _split_installation(raw: str) -> tuple[str, str]:
+    """Shape-only half of ``--github-installation``: ``(organization_id, installation_id)``."""
+    if not isinstance(raw, str) or raw.count(":") != 1:
+        raise SeedRefused(f"--github-installation must be ORG_ID:INSTALLATION_ID (exactly one colon), got {raw!r}")
+    organization_id, installation_id = raw.split(":", 1)
     if not _is_ascii_digits(organization_id):
         raise SeedRefused(
-            f"github_organization_id in {TFVARS_PATH} is not a non-empty digit string (got {organization_id!r})"
+            f"--github-installation organization_id must be a non-empty digit string, got {organization_id!r}"
         )
-    return organization_id
+    if not _is_ascii_digits(installation_id):
+        raise SeedRefused(
+            f"--github-installation installation_id must be a non-empty digit string, got {installation_id!r}"
+        )
+    return organization_id, installation_id
 
 
-def validate_installation_source(raw: str, *, expected_organization_id: str) -> dict:
+def parse_installation_args(raw_values: list[str] | None) -> dict[str, str]:
+    """``--github-installation`` values -> ``{organization_id: raw}``, in order.
+
+    Shape only, no I/O. A repeated organization in one run is refused rather
+    than letting the last value win silently.
+    """
+    parsed: dict[str, str] = {}
+    for raw in raw_values or []:
+        organization_id, _installation_id = _split_installation(raw)
+        if organization_id in parsed:
+            raise SeedRefused(f"--github-installation names organization {organization_id!r} twice")
+        parsed[organization_id] = raw
+    return parsed
+
+
+def validate_installation_source(raw: str, *, expected_organization_ids: tuple[str, ...]) -> dict:
     """Parse and validate ``--github-installation ORG_ID:INSTALLATION_ID``.
 
     The exact shape ``src/github_jit/authority.py::resolve_installation``
@@ -363,21 +458,11 @@ def validate_installation_source(raw: str, *, expected_organization_id: str) -> 
     A mismatch here is refused before anything is written, never merely
     logged.
     """
-    if not isinstance(raw, str) or raw.count(":") != 1:
-        raise SeedRefused(f"--github-installation must be ORG_ID:INSTALLATION_ID (exactly one colon), got {raw!r}")
-    organization_id, installation_id = raw.split(":", 1)
-    if not _is_ascii_digits(organization_id):
+    organization_id, installation_id = _split_installation(raw)
+    if organization_id not in expected_organization_ids:
         raise SeedRefused(
-            f"--github-installation organization_id must be a non-empty digit string, got {organization_id!r}"
-        )
-    if not _is_ascii_digits(installation_id):
-        raise SeedRefused(
-            f"--github-installation installation_id must be a non-empty digit string, got {installation_id!r}"
-        )
-    if organization_id != expected_organization_id:
-        raise SeedRefused(
-            f"--github-installation organization_id {organization_id!r} does not match "
-            f"github_organization_id {expected_organization_id!r} committed in {TFVARS_PATH}; "
+            f"--github-installation organization_id {organization_id!r} is not in "
+            f"github_organizations {list(expected_organization_ids)!r} configured in {TFVARS_PATH}; "
             "refusing to seed an installation for the wrong organization (cross-tenant grant risk)"
         )
     return {"organization_id": organization_id, "installation_id": installation_id}
@@ -443,7 +528,7 @@ def load_duration_catalog_file(provider: str, path: str) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _candidate_keys(*, github_installation: str | None, duration_catalogs: dict[str, str]) -> list[str]:
+def _candidate_keys(*, github_installation: list[str] | None, duration_catalogs: dict[str, str]) -> list[str]:
     """Every key THIS invocation could plan, before any I/O.
 
     The universe ``--only`` is validated against: it depends on what the
@@ -454,8 +539,7 @@ def _candidate_keys(*, github_installation: str | None, duration_catalogs: dict[
     it) is exactly as unplannable as a typo and must be refused the same way.
     """
     keys = [RULESET_KEY, AUTO_APPROVE_KEY, WORKFLOWS_KEY]
-    if github_installation is not None:
-        keys.append(INSTALLATION_DOCUMENT_KEY)
+    keys.extend(installation_document_key(org) for org in parse_installation_args(github_installation))
     keys.extend(f"{DURATION_CATALOG_PREFIX}{provider}" for provider in duration_catalogs)
     return keys
 
@@ -500,7 +584,7 @@ def resolve_selection(only: str | None, candidate_keys: list[str]) -> set[str] |
 def read_sources(
     *,
     store: PolicyAuthorityStore,
-    github_installation: str | None = None,
+    github_installation: list[str] | None = None,
     duration_catalogs: dict[str, dict] | None = None,
     only: set[str] | None = None,
 ) -> tuple[dict, dict]:
@@ -570,12 +654,16 @@ def read_sources(
     # OPTIONAL FOURTH DOCUMENT. Only touched when the operator asks for it --
     # a run that omits --github-installation must plan and write exactly the
     # original three, unaffected by this document's existence.
-    if github_installation is not None and _wanted(INSTALLATION_DOCUMENT_KEY):
-        expected_organization_id = _read_reviewed_organization_id()
-        sources[INSTALLATION_DOCUMENT_KEY] = validate_installation_source(
-            github_installation, expected_organization_id=expected_organization_id
-        )
-        provenance_sources[INSTALLATION_DOCUMENT_KEY] = "operator_argument"
+    # Each ORG:INST writes ``github_installation#<org>``; the bare legacy key
+    # is never written. Every org is checked against the committed list here,
+    # before the caller writes anything.
+    for organization_id, raw in parse_installation_args(github_installation).items():
+        key = installation_document_key(organization_id)
+        if _wanted(key):
+            sources[key] = validate_installation_source(
+                raw, expected_organization_ids=_read_committed_organization_ids()
+            )
+            provenance_sources[key] = "operator_argument"
 
     # THE PROVIDER DURATION CATALOG, one optional document per provider. Each
     # was already parsed and validated in ``main`` (before any table read);
@@ -763,12 +851,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--github-installation",
+        action="append",
         default=None,
         metavar="ORG_ID:INSTALLATION_ID",
         help=(
-            "Seed the optional github_installation document. organization_id must match "
-            "github_organization_id configured in infrastructure/terraform/terraform.tfvars, "
-            "or the seed is refused (cross-tenant grant risk). Omit to leave this document untouched."
+            "Seed the optional per-org github_installation#<ORG_ID> document. Repeatable, once per "
+            "organization. organization_id must be one of the "
+            "github_organizations configured in infrastructure/terraform/terraform.tfvars, "
+            "or the seed is refused (cross-tenant grant risk). Omit to leave these documents untouched."
         ),
     )
     parser.add_argument(

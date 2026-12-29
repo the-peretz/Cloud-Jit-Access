@@ -25,7 +25,10 @@ read-only sync token.
 
 from __future__ import annotations
 
+import ast
+import re
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import boto3
 import pytest
@@ -36,10 +39,16 @@ from src.github_jit.catalog import (
     CatalogStore,
     CatalogSyncOutcome,
     RepositoryRecord,
+    SnapshotLayout,
+    SnapshotNotPublished,
+    SnapshotOrganizationMismatch,
     _record_from_payload,
     check_repository_fresh,
     enumerate_repositories,
+    existing_snapshot_pointer,
+    layouts_for,
     read_catalog_snapshot,
+    read_current_pointer,
     read_repository_name,
     sync_catalog,
 )
@@ -52,6 +61,8 @@ TABLE_NAME = "CloudAccess-GitHubCatalog"
 ORG_ID = "1234567"
 ORG_LOGIN = "acme-test"
 NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+PER_ORG = SnapshotLayout(ORG_ID)
+LAYOUTS = layouts_for(ORG_ID)
 
 
 @pytest.fixture
@@ -159,6 +170,7 @@ def test_a_five_minute_refresh_includes_a_brand_new_repository(config, store):
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
     assert first.outcome is CatalogSyncOutcome.PUBLISHED
 
@@ -172,11 +184,12 @@ def test_a_five_minute_refresh_includes_a_brand_new_repository(config, store):
         organization_login=ORG_LOGIN,
         config=config,
         now=later,
+        layouts=LAYOUTS,
     )
 
     assert second.outcome is CatalogSyncOutcome.PUBLISHED
     assert second.generation > first.generation
-    snapshot = read_catalog_snapshot(store)
+    snapshot = read_catalog_snapshot(store, organization_id=ORG_ID)
     assert {record.repository_id for record in snapshot.repositories} == {"1", "9"}
 
 
@@ -209,9 +222,12 @@ def test_archived_and_unwritable_repositories_are_marked_explicitly(config, stor
         config=config,
         now=NOW,
         token_can_administer=True,
+        layouts=LAYOUTS,
     )
 
-    by_id = {record.repository_id: record for record in read_catalog_snapshot(store).repositories}
+    by_id = {
+        record.repository_id: record for record in read_catalog_snapshot(store, organization_id=ORG_ID).repositories
+    }
     assert by_id["1"].archived is False
     assert by_id["1"].writable is True
     assert by_id["2"].archived is True
@@ -232,6 +248,7 @@ def test_names_are_stored_alongside_ids_and_a_rename_keeps_the_same_id(config, s
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
     client2, _ = client_for(config, json_response(200, [repo_payload(1, "alpha-renamed")]))
     sync_catalog(
@@ -242,9 +259,10 @@ def test_names_are_stored_alongside_ids_and_a_rename_keeps_the_same_id(config, s
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW + timedelta(seconds=300),
+        layouts=LAYOUTS,
     )
 
-    records = read_catalog_snapshot(store).repositories
+    records = read_catalog_snapshot(store, organization_id=ORG_ID).repositories
     assert [record.repository_id for record in records] == ["1"], "the rename must not fork into a second identity"
     assert records[0].name == "alpha-renamed"
 
@@ -281,6 +299,7 @@ def test_an_interrupted_walk_publishes_nothing_and_keeps_the_last_good_snapshot(
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
     assert first.outcome is CatalogSyncOutcome.PUBLISHED
 
@@ -303,11 +322,12 @@ def test_an_interrupted_walk_publishes_nothing_and_keeps_the_last_good_snapshot(
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW + timedelta(seconds=300),
+        layouts=LAYOUTS,
     )
 
     assert second.outcome is CatalogSyncOutcome.FAILED_INCOMPLETE
     assert second.generation is None
-    snapshot = read_catalog_snapshot(store)
+    snapshot = read_catalog_snapshot(store, organization_id=ORG_ID)
     assert snapshot.generation == first.generation, "the pointer must still name the last GOOD generation"
     assert {record.repository_id for record in snapshot.repositories} == {"1", "2"}, (
         "the last good snapshot must be intact, not replaced by the truncated one"
@@ -325,11 +345,12 @@ def test_a_rate_limited_walk_is_incomplete_not_an_empty_catalog(config, store):
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
 
     assert result.outcome is CatalogSyncOutcome.FAILED_INCOMPLETE
     with pytest.raises(LookupError):
-        read_catalog_snapshot(store)
+        read_catalog_snapshot(store, organization_id=ORG_ID)
 
 
 def test_the_first_ever_sync_failing_publishes_no_pointer_at_all(config, store):
@@ -344,6 +365,7 @@ def test_the_first_ever_sync_failing_publishes_no_pointer_at_all(config, store):
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
 
     assert result.outcome is CatalogSyncOutcome.FAILED_INCOMPLETE
@@ -360,6 +382,7 @@ def test_a_failed_sync_records_an_alertable_status_without_touching_the_pointer(
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
     bad, _ = client_for(config, http_error(500))
     sync_catalog(
@@ -370,12 +393,13 @@ def test_a_failed_sync_records_an_alertable_status_without_touching_the_pointer(
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW + timedelta(seconds=300),
+        layouts=LAYOUTS,
     )
 
-    status = store.read_status("CATALOG")
+    status = store.read_status("CATALOG", layout=PER_ORG)
     assert status is not None
     assert status["last_failure_reason"]
-    assert status["last_success_generation"] == read_catalog_snapshot(store).generation
+    assert status["last_success_generation"] == read_catalog_snapshot(store, organization_id=ORG_ID).generation
 
 
 # ---------------------------------------------------------------------------
@@ -395,19 +419,20 @@ def test_the_pointer_never_moves_backwards(config, store):
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW + timedelta(seconds=600),
+        layouts=LAYOUTS,
     )
     assert newer.outcome is CatalogSyncOutcome.PUBLISHED
 
     published = store.publish_pointer(
+        layout=PER_ORG,
         kind="CATALOG",
         generation=newer.generation - 1,
         item_count=1,
-        organization_id=ORG_ID,
         published_at=NOW,
     )
 
     assert published is False
-    assert read_catalog_snapshot(store).generation == newer.generation
+    assert read_catalog_snapshot(store, organization_id=ORG_ID).generation == newer.generation
 
 
 def test_a_reader_can_prove_completeness_from_the_pointers_item_count(config, store):
@@ -422,9 +447,10 @@ def test_a_reader_can_prove_completeness_from_the_pointers_item_count(config, st
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
 
-    snapshot = read_catalog_snapshot(store)
+    snapshot = read_catalog_snapshot(store, organization_id=ORG_ID)
     assert snapshot.item_count == 2
     assert len(snapshot.repositories) == snapshot.item_count
     assert snapshot.organization_id == ORG_ID
@@ -435,6 +461,7 @@ def test_a_pointer_whose_rows_are_short_is_refused_not_returned_truncated(config
     A short snapshot is an incomplete catalog, not a small one."""
     generation = store.next_generation(now=NOW)
     store.stage_repositories(
+        layout=PER_ORG,
         generation=generation,
         records=[
             RepositoryRecord(
@@ -449,10 +476,10 @@ def test_a_pointer_whose_rows_are_short_is_refused_not_returned_truncated(config
             )
         ],
     )
-    store.publish_pointer(kind="CATALOG", generation=generation, item_count=5, organization_id=ORG_ID, published_at=NOW)
+    store.publish_pointer(layout=PER_ORG, kind="CATALOG", generation=generation, item_count=5, published_at=NOW)
 
     with pytest.raises(LookupError):
-        read_catalog_snapshot(store)
+        read_catalog_snapshot(store, organization_id=ORG_ID)
 
 
 # ---------------------------------------------------------------------------
@@ -470,8 +497,9 @@ def test_a_snapshot_older_than_the_picker_max_age_reads_as_stale(config, store):
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
-    snapshot = read_catalog_snapshot(store)
+    snapshot = read_catalog_snapshot(store, organization_id=ORG_ID)
 
     fresh_enough = NOW + timedelta(seconds=config.picker_cache_max_age_seconds - 1)
     too_old = NOW + timedelta(seconds=config.picker_cache_max_age_seconds + 1)
@@ -576,6 +604,7 @@ def test_a_malformed_repository_row_makes_the_walk_incomplete(config, store):
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
 
     assert result.outcome is CatalogSyncOutcome.FAILED_INCOMPLETE
@@ -707,9 +736,10 @@ def test_a_staging_failure_does_not_flip_the_pointer_or_disturb_the_last_snapsho
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
     assert first.outcome is CatalogSyncOutcome.PUBLISHED
-    good_generation = store.read_pointer(CATALOG_POINTER_SK)["generation"]
+    good_generation = store.read_pointer(CATALOG_POINTER_SK, layout=PER_ORG)["generation"]
 
     calls = _always_unprocessed(store, TABLE_NAME)
     later = NOW + timedelta(minutes=5)
@@ -723,14 +753,16 @@ def test_a_staging_failure_does_not_flip_the_pointer_or_disturb_the_last_snapsho
         organization_login=ORG_LOGIN,
         config=config,
         now=later,
+        layouts=LAYOUTS,
     )
 
     assert result.outcome is CatalogSyncOutcome.FAILED_PUBLICATION
     assert result.reason == "staging_incomplete"
-    assert len(calls) == 5, "the retry budget (_MAX_BATCH_RETRIES) was not spent before abandoning"
+    # Each layout (per-org, then legacy) spends its own retry budget.
+    assert len(calls) == 5 * len(LAYOUTS), "the retry budget (_MAX_BATCH_RETRIES) was not spent before abandoning"
     # The pointer -- and therefore what every reader serves -- is untouched.
-    assert store.read_pointer(CATALOG_POINTER_SK)["generation"] == good_generation
-    snapshot = read_catalog_snapshot(store)
+    assert store.read_pointer(CATALOG_POINTER_SK, layout=PER_ORG)["generation"] == good_generation
+    snapshot = read_catalog_snapshot(store, organization_id=ORG_ID)
     assert sorted(record.repository_id for record in snapshot.repositories) == ["1", "2"]
 
 
@@ -767,12 +799,14 @@ def test_staged_rows_are_invisible_until_the_pointer_flips(config, store):
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
     assert published.outcome is CatalogSyncOutcome.PUBLISHED
 
     later = NOW + timedelta(minutes=5)
     staged_generation = store.next_generation(now=later)
     store.stage_repositories(
+        layout=PER_ORG,
         generation=staged_generation,
         records=[
             RepositoryRecord(
@@ -788,7 +822,7 @@ def test_staged_rows_are_invisible_until_the_pointer_flips(config, store):
         ],
     )
 
-    snapshot = read_catalog_snapshot(store)
+    snapshot = read_catalog_snapshot(store, organization_id=ORG_ID)
 
     served = {record.repository_id for record in snapshot.repositories}
     assert served == {"1"}, "the reader served rows from a generation the pointer never named"
@@ -827,9 +861,10 @@ def test_an_empty_enumeration_does_not_overwrite_a_good_snapshot(config, store):
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
     assert first.outcome is CatalogSyncOutcome.PUBLISHED
-    good_generation = store.read_pointer(CATALOG_POINTER_SK)["generation"]
+    good_generation = store.read_pointer(CATALOG_POINTER_SK, layout=PER_ORG)["generation"]
 
     empty_client, _ = client_for(config, json_response(200, []))
     result = sync_catalog(
@@ -840,16 +875,17 @@ def test_an_empty_enumeration_does_not_overwrite_a_good_snapshot(config, store):
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW + timedelta(minutes=5),
+        layouts=LAYOUTS,
     )
 
     assert result.outcome is CatalogSyncOutcome.FAILED_PUBLICATION
     assert result.reason == "empty_enumeration_would_overwrite"
-    assert store.read_pointer(CATALOG_POINTER_SK)["generation"] == good_generation
-    snapshot = read_catalog_snapshot(store)
+    assert store.read_pointer(CATALOG_POINTER_SK, layout=PER_ORG)["generation"] == good_generation
+    snapshot = read_catalog_snapshot(store, organization_id=ORG_ID)
     assert sorted(record.repository_id for record in snapshot.repositories) == ["1", "2"], (
         "the last good snapshot was overwritten by an empty enumeration"
     )
-    status = store.read_status("CATALOG")
+    status = store.read_status("CATALOG", layout=PER_ORG)
     assert status["last_failure_reason"] == "empty_enumeration_would_overwrite"
 
 
@@ -872,11 +908,12 @@ def test_the_first_ever_sync_of_an_empty_organization_may_publish(config, store)
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
 
     assert result.outcome is CatalogSyncOutcome.PUBLISHED
     assert result.item_count == 0
-    assert read_catalog_snapshot(store).repositories == ()
+    assert read_catalog_snapshot(store, organization_id=ORG_ID).repositories == ()
 
 
 # ---------------------------------------------------------------------------
@@ -917,10 +954,11 @@ def test_the_status_row_carries_how_many_rows_were_writable(config, store):
         config=config,
         now=NOW,
         token_can_administer=False,
+        layouts=LAYOUTS,
     )
 
     assert result.outcome is CatalogSyncOutcome.PUBLISHED
-    status = store.read_status("CATALOG")
+    status = store.read_status("CATALOG", layout=PER_ORG)
     # ``.get()``, not a subscript: an absent key must fail this test on the
     # VALUE ("None != 0") rather than on a KeyError, so a mutation that drops
     # the write is caught by a real assertion about the observable rather than
@@ -960,9 +998,10 @@ def test_the_writable_count_reflects_the_rows_that_actually_are_writable(config,
         config=config,
         now=NOW,
         token_can_administer=True,
+        layouts=LAYOUTS,
     )
 
-    status = store.read_status("CATALOG")
+    status = store.read_status("CATALOG", layout=PER_ORG)
     items, writable = status.get("item_count"), status.get("writable_count")
     assert items is not None and int(items) == 3, f"item_count is {items!r}"
     assert writable is not None and int(writable) == 2, f"writable_count is {writable!r}"
@@ -981,10 +1020,11 @@ def test_a_FAILED_catalog_sync_records_no_writable_count(config, store):
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
 
     assert result.outcome is CatalogSyncOutcome.FAILED_INCOMPLETE
-    status = store.read_status("CATALOG")
+    status = store.read_status("CATALOG", layout=PER_ORG)
     assert status.get("writable_count") is None, "a failed sync attached a writable count"
 
 
@@ -1004,7 +1044,7 @@ def test_a_walk_whose_EVERY_row_is_foreign_is_INCOMPLETE(config, caplog):
     ``str(owner_id) != str(organization_id)`` and drops non-matching rows with
     a per-row ``logger.warning`` -- with no aggregate check anywhere.
 
-    So a misconfigured ``github_organization_id`` drops EVERY repository and
+    So a misconfigured ``organization_id`` in ``github_organizations`` drops EVERY repository and
     the sync returns complete-and-empty: a green deploy with an empty picker.
     And the wrong FORMAT is easy to supply -- GitHub publishes a NUMERIC owner
     id and an ``O_``-prefixed GraphQL node id for the same organization, and
@@ -1096,6 +1136,7 @@ def _sync_n_times(config, store, n: int, *, start=NOW):
             organization_login=ORG_LOGIN,
             config=config,
             now=start + timedelta(minutes=5 * i),
+            layouts=LAYOUTS,
         )
         assert result.outcome is CatalogSyncOutcome.PUBLISHED, result
         results.append(result)
@@ -1112,14 +1153,14 @@ def test_old_generations_are_pruned_after_a_new_snapshot_publishes(config, store
     results = _sync_n_times(config, store, 4)
 
     partitions = _all_snapshot_partitions(table)
-    oldest_partition = f"SNAPSHOT#{results[0].generation}"
+    oldest_partition = f"SNAPSHOT#{ORG_ID}#{results[0].generation}"
     assert oldest_partition not in partitions, (
         f"generation 1 ({results[0].generation}) was not pruned after 3 later publishes: {partitions}"
     )
     # The two generations immediately prior to CURRENT must still be there --
     # retained_generations=3 means CURRENT plus TWO superseded survive.
     for kept in results[1:]:
-        assert f"SNAPSHOT#{kept.generation}" in partitions, (
+        assert f"SNAPSHOT#{ORG_ID}#{kept.generation}" in partitions, (
             f"generation {kept.generation} was pruned too early: {partitions}"
         )
 
@@ -1137,16 +1178,16 @@ def test_the_current_snapshot_and_its_pointer_are_never_pruned(config, store, ta
     current_generation = results[-1].generation
 
     partitions = _all_snapshot_partitions(table)
-    assert f"SNAPSHOT#{current_generation}" in partitions
-    assert f"SNAPSHOT#{results[0].generation}" not in partitions, (
+    assert f"SNAPSHOT#{ORG_ID}#{current_generation}" in partitions
+    assert f"SNAPSHOT#{ORG_ID}#{results[0].generation}" not in partitions, (
         "generation 1 was never pruned -- this test would pass identically with no prune path at all"
     )
 
-    pointer = store.read_pointer(CATALOG_POINTER_SK)
+    pointer = store.read_pointer(CATALOG_POINTER_SK, layout=PER_ORG)
     assert pointer is not None, "the CURRENT pointer itself was removed"
     assert int(pointer["generation"]) == current_generation
 
-    snapshot = read_catalog_snapshot(store)
+    snapshot = read_catalog_snapshot(store, organization_id=ORG_ID)
     assert snapshot.generation == current_generation
     assert [r.repository_id for r in snapshot.repositories] == ["6"]
 
@@ -1164,12 +1205,12 @@ def test_a_reader_sees_a_complete_catalog_immediately_after_publish_and_prune(co
     """
     results = _sync_n_times(config, store, 5)
 
-    snapshot = read_catalog_snapshot(store)
+    snapshot = read_catalog_snapshot(store, organization_id=ORG_ID)
 
     assert snapshot.generation == results[-1].generation
     assert snapshot.item_count == 1
     assert [r.repository_id for r in snapshot.repositories] == ["5"]
-    assert f"SNAPSHOT#{results[0].generation}" not in _all_snapshot_partitions(table), (
+    assert f"SNAPSHOT#{ORG_ID}#{results[0].generation}" not in _all_snapshot_partitions(table), (
         "generation 1 was never pruned -- this test would pass identically with no prune path at all"
     )
 
@@ -1198,10 +1239,13 @@ def test_status_and_identity_rows_sharing_a_generation_number_survive_a_catalog_
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
     assert first.outcome is CatalogSyncOutcome.PUBLISHED
     shared_generation = first.generation
-    table.put_item(Item={"pk": f"SNAPSHOT#{shared_generation}", "sk": "IDENTITY#some-guid", "name_id": "someone"})
+    table.put_item(
+        Item={"pk": f"SNAPSHOT#{ORG_ID}#{shared_generation}", "sk": "IDENTITY#some-guid", "name_id": "someone"}
+    )
 
     # Three more publishes push generation 1 out of the retention window.
     _sync_n_times(config, store, 3, start=NOW + timedelta(minutes=5))
@@ -1210,14 +1254,14 @@ def test_status_and_identity_rows_sharing_a_generation_number_survive_a_catalog_
     partitions_with_repo_rows = {
         item["pk"]
         for item in table.scan()["Items"]
-        if str(item["sk"]).startswith("REPO#") and item["pk"] == f"SNAPSHOT#{shared_generation}"
+        if str(item["sk"]).startswith("REPO#") and item["pk"] == f"SNAPSHOT#{ORG_ID}#{shared_generation}"
     }
     assert not partitions_with_repo_rows, "the superseded generation's REPO# rows were not pruned"
     # ...but the IDENTITY# row planted in the SAME partition must survive.
     surviving_identity_rows = [
         item
         for item in table.scan()["Items"]
-        if item["pk"] == f"SNAPSHOT#{shared_generation}" and str(item["sk"]).startswith("IDENTITY#")
+        if item["pk"] == f"SNAPSHOT#{ORG_ID}#{shared_generation}" and str(item["sk"]).startswith("IDENTITY#")
     ]
     assert len(surviving_identity_rows) == 1, (
         "a catalog prune deleted a sibling IDENTITY# row sharing its generation's partition -- "
@@ -1256,7 +1300,7 @@ def test_a_prune_failure_does_not_fail_the_sync(config, store):
 
     # The sync itself must still be fully healthy: current generation intact
     # and fully readable despite the prune failure.
-    snapshot = read_catalog_snapshot(store)
+    snapshot = read_catalog_snapshot(store, organization_id=ORG_ID)
     assert snapshot.generation == results[-1].generation
     assert [r.repository_id for r in snapshot.repositories] == ["4"]
 
@@ -1289,7 +1333,7 @@ def test_a_prune_client_error_does_not_fail_the_sync_either(config, store):
     assert delete_attempts, "no prune was ever attempted -- this test would pass on unmodified code with no prune path"
     assert results[-1].outcome is CatalogSyncOutcome.PUBLISHED, "a prune ClientError must not fail the sync"
 
-    snapshot = read_catalog_snapshot(store)
+    snapshot = read_catalog_snapshot(store, organization_id=ORG_ID)
     assert snapshot.generation == results[-1].generation
     assert [r.repository_id for r in snapshot.repositories] == ["4"]
 
@@ -1307,9 +1351,9 @@ def test_retained_generations_is_configurable(config, store):
     partitions = _all_snapshot_partitions(dynamodb.Table(TABLE_NAME))
     # retained_generations=2 means CURRENT + 1 superseded: generation 1 must
     # already be gone after the 3rd publish.
-    assert f"SNAPSHOT#{results[0].generation}" not in partitions
-    assert f"SNAPSHOT#{results[1].generation}" in partitions
-    assert f"SNAPSHOT#{results[2].generation}" in partitions
+    assert f"SNAPSHOT#{ORG_ID}#{results[0].generation}" not in partitions
+    assert f"SNAPSHOT#{ORG_ID}#{results[1].generation}" in partitions
+    assert f"SNAPSHOT#{ORG_ID}#{results[2].generation}" in partitions
 
 
 # ---------------------------------------------------------------------------
@@ -1450,12 +1494,12 @@ def _published_snapshot_with(store, *records: RepositoryRecord, now=NOW) -> int:
     so a point-read test proves it reads what the write path actually wrote,
     not a fixture shaped to make the read pass."""
     generation = store.next_generation(now=now)
-    assert store.stage_repositories(generation=generation, records=list(records))
+    assert store.stage_repositories(layout=PER_ORG, generation=generation, records=list(records))
     assert store.publish_pointer(
+        layout=PER_ORG,
         kind=CATALOG_POINTER_SK,
         generation=generation,
         item_count=len(records),
-        organization_id=ORG_ID,
         published_at=now,
     )
     return generation
@@ -1487,21 +1531,21 @@ class TestReadRepositoryNamePointRead:
     def test_a_published_repositorys_name_is_returned(self, store):
         _published_snapshot_with(store, _repo("1", "alpha"))
 
-        assert read_repository_name(store, repository_id="1") == "alpha"
+        assert read_repository_name(store, organization_id=ORG_ID, repository_id="1") == "alpha"
 
     def test_an_unknown_repository_id_returns_none(self, store):
         """The generation is real and published; the id simply is not a row
         in it -- a different case from no catalog existing at all."""
         _published_snapshot_with(store, _repo("1", "alpha"))
 
-        assert read_repository_name(store, repository_id="999") is None
+        assert read_repository_name(store, organization_id=ORG_ID, repository_id="999") is None
 
     def test_no_catalog_published_yet_returns_none(self, store):
         """No pointer at all -- distinct from a published-but-empty catalog,
         the same distinction ``read_catalog_snapshot`` draws with its own
         ``LookupError``, except this seam degrades instead of raising (see
         its own docstring: the caller treats every absence alike)."""
-        assert read_repository_name(store, repository_id="1") is None
+        assert read_repository_name(store, organization_id=ORG_ID, repository_id="1") is None
 
     def test_a_row_with_an_empty_name_returns_none(self, store):
         """An empty ``name`` is treated as no display name available, not as
@@ -1510,7 +1554,7 @@ class TestReadRepositoryNamePointRead:
         catalog-name-unknown branch."""
         _published_snapshot_with(store, _repo("1", ""))
 
-        assert read_repository_name(store, repository_id="1") is None
+        assert read_repository_name(store, organization_id=ORG_ID, repository_id="1") is None
 
     def test_the_point_read_uses_the_same_key_shape_the_write_path_writes(self, store):
         """MUTATION-PROVING the round trip actually depends on the real key
@@ -1522,14 +1566,14 @@ class TestReadRepositoryNamePointRead:
         ``read_repository_name``) so the assertion is precisely about the key
         shape agreement."""
         generation = store.next_generation(now=NOW)
-        item = _repo("1", "alpha").to_item(generation=generation)
+        item = _repo("1", "alpha").to_item(layout=PER_ORG, generation=generation)
         assert item["sk"] == "REPO#1"
-        assert store.stage_repositories(generation=generation, records=[_repo("1", "alpha")])
+        assert store.stage_repositories(layout=PER_ORG, generation=generation, records=[_repo("1", "alpha")])
         assert store.publish_pointer(
-            kind=CATALOG_POINTER_SK, generation=generation, item_count=1, organization_id=ORG_ID, published_at=NOW
+            layout=PER_ORG, kind=CATALOG_POINTER_SK, generation=generation, item_count=1, published_at=NOW
         )
 
-        found = store.read_repository_item(generation=generation, repository_id="1")
+        found = store.read_repository_item(layout=PER_ORG, generation=generation, repository_id="1")
 
         assert found is not None
         assert found["name"] == "alpha"
@@ -1548,3 +1592,485 @@ def test_catalog_store_accepts_an_injected_resource(monkeypatch):
 
     resource.Table.assert_called_once_with(TABLE_NAME)
     assert injected.table is resource.Table.return_value
+
+
+# ---------------------------------------------------------------------------
+# The walk reports its headroom
+# ---------------------------------------------------------------------------
+
+
+def _walk_client(config, clock, tick, *script):
+    from tests.github_jit.test_client import FakeOpener as _Opener
+
+    opener = _Opener(*script)
+
+    def ticking(request, timeout):
+        clock["now"] += tick
+        return opener(request, timeout)
+
+    return GitHubApiClient(
+        config=config,
+        token="ghs_readonly_sync_token",
+        opener=ticking,
+        monotonic=lambda: clock["now"],
+        sleep=lambda _s: None,
+    )
+
+
+def _walk_logs(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("github_jit.catalog.walk")]
+
+
+def _enumerate(client):
+    return enumerate_repositories(
+        token_can_administer=True, client=client, organization_login=ORG_LOGIN, organization_id=ORG_ID
+    )
+
+
+def test_a_normal_walk_logs_no_headroom_warning(config, caplog):
+    caplog.set_level("INFO", logger="src.github_jit.catalog")
+    client = _walk_client(config, {"now": 0.0}, 1.0, json_response(200, [repo_payload(1, "alpha")]))
+
+    result = _enumerate(client)
+
+    assert result.complete is True
+    lines = _walk_logs(caplog)
+    assert len(lines) == 1
+    assert lines[0].startswith("github_jit.catalog.walk pages=1 max_page_bytes=")
+    assert "seconds=1.0 complete=True" in lines[0]
+    assert not any("walk_headroom_low" in line for line in lines)
+
+
+def test_a_page_over_70_percent_of_the_cap_logs_headroom_low(config, caplog):
+    from src.github_jit import catalog as catalog_module
+    from src.github_jit.client import MAX_RESPONSE_BYTES
+
+    caplog.set_level("INFO", logger="src.github_jit.catalog")
+    assert catalog_module.WALK_HEADROOM_FRACTION == 0.7
+    big = repo_payload(1, "alpha")
+    big["description"] = "x" * int(0.7 * MAX_RESPONSE_BYTES)
+    client = _walk_client(config, {"now": 0.0}, 1.0, json_response(200, [big]))
+
+    _enumerate(client)
+
+    low = [line for line in _walk_logs(caplog) if line.startswith("github_jit.catalog.walk_headroom_low")]
+    assert len(low) == 1
+    assert "pages=1" in low[0] and "seconds=1.0" in low[0]
+    assert any(r.levelname == "WARNING" and "walk_headroom_low" in r.getMessage() for r in caplog.records)
+
+
+def test_a_walk_over_70_percent_of_the_budget_logs_headroom_low(config, caplog):
+    caplog.set_level("INFO", logger="src.github_jit.catalog")
+    tick = 0.7 * config.worker_timeout_seconds
+    client = _walk_client(config, {"now": 0.0}, tick, json_response(200, [repo_payload(1, "alpha")]))
+
+    _enumerate(client)
+
+    assert any(line.startswith("github_jit.catalog.walk_headroom_low") for line in _walk_logs(caplog))
+
+
+def test_split_retained_generations_keeps_the_newest_and_prunes_the_rest():
+    from src.github_jit.catalog import split_retained_generations
+
+    assert split_retained_generations(None, retained=3) == ([], [])
+    # Pre-change pointer: no previous_generations -> nothing to prune.
+    assert split_retained_generations({"generation": 5}, retained=3) == ([5], [])
+    pointer = {"generation": 5, "previous_generations": [3, 4, 1]}
+    assert split_retained_generations(pointer, retained=3) == ([5, 4], [3, 1])
+    assert split_retained_generations(pointer, retained=2) == ([5], [4, 3, 1])
+    # The window never drops below one superseded-or-current generation.
+    assert split_retained_generations(pointer, retained=1) == ([5], [4, 3, 1])
+
+
+# ---------------------------------------------------------------------------
+# Per-organization keys (second-org task 3)
+# ---------------------------------------------------------------------------
+
+PLAYGROUND_ID = "100000002"
+PLAYGROUND_LOGIN = "acme-playground"
+
+
+def _org_payload(repo_id: int, name: str, *, org_id: str, org_login: str) -> dict:
+    payload = repo_payload(repo_id, name)
+    payload["owner"] = {"id": int(org_id), "login": org_login, "type": "Organization"}
+    return payload
+
+
+def _sync_org(config, store, *, org_id, org_login, repos, now=NOW):
+    client, _ = client_for(
+        config, json_response(200, [_org_payload(i, n, org_id=org_id, org_login=org_login) for i, n in repos])
+    )
+    return sync_catalog(
+        token_can_administer=True,
+        client=client,
+        store=store,
+        organization_id=org_id,
+        organization_login=org_login,
+        config=config,
+        now=now,
+        layouts=layouts_for(org_id),
+    )
+
+
+def _items(table, pk: str) -> list[dict]:
+    from boto3.dynamodb.conditions import Key
+
+    return table.query(KeyConditionExpression=Key("pk").eq(pk), ConsistentRead=True)["Items"]
+
+
+def _put_legacy_pointer(store, *, org_id: str, generation: int, item_count: int, kind="CATALOG"):
+    store.publish_pointer(
+        layout=SnapshotLayout(org_id, legacy=True),
+        kind=kind,
+        generation=generation,
+        item_count=item_count,
+        published_at=NOW,
+    )
+
+
+def test_a_sync_publishes_the_per_org_key_shape(config, store, table):
+    result = _sync_org(config, store, org_id=ORG_ID, org_login=ORG_LOGIN, repos=[(1, "a"), (2, "b")])
+    assert result.outcome is CatalogSyncOutcome.PUBLISHED
+    gen = result.generation
+
+    per_org = table.get_item(Key={"pk": "CURRENT", "sk": f"CATALOG#{ORG_ID}"})["Item"]
+    assert per_org["organization_id"] == ORG_ID
+    assert int(per_org["generation"]) == gen
+    assert len(_items(table, f"SNAPSHOT#{ORG_ID}#{gen}")) == 2
+    assert table.get_item(Key={"pk": "STATUS", "sk": f"CATALOG#{ORG_ID}"}).get("Item")
+
+
+def test_a_non_primary_sync_writes_no_legacy_key(config, store, table):
+    result = _sync_org(config, store, org_id=PLAYGROUND_ID, org_login=PLAYGROUND_LOGIN, repos=[(9, "p")])
+    assert result.outcome is CatalogSyncOutcome.PUBLISHED
+
+    assert table.get_item(Key={"pk": "CURRENT", "sk": "CATALOG"}).get("Item") is None
+    assert table.get_item(Key={"pk": "STATUS", "sk": "CATALOG"}).get("Item") is None
+    assert _items(table, f"SNAPSHOT#{result.generation}") == [], "no legacy-shaped partition"
+    assert table.get_item(Key={"pk": "CURRENT", "sk": f"CATALOG#{PLAYGROUND_ID}"}).get("Item")
+
+
+def test_two_orgs_published_with_the_same_now_do_not_share_a_partition(config, store, table):
+    first = _sync_org(config, store, org_id=ORG_ID, org_login=ORG_LOGIN, repos=[(1, "a"), (2, "b")])
+    second = _sync_org(
+        config,
+        store,
+        org_id=PLAYGROUND_ID,
+        org_login=PLAYGROUND_LOGIN,
+        repos=[(7, "x"), (8, "y"), (9, "z")],
+    )
+    assert first.generation == second.generation
+
+    assert read_catalog_snapshot(store, organization_id=ORG_ID).item_count == 2
+    assert read_catalog_snapshot(store, organization_id=PLAYGROUND_ID).item_count == 3
+
+    # Prune the primary's older generations: enough later runs for the
+    # retention window to drop the first one. The playground rows stay.
+    for step in range(1, 4):
+        _sync_org(
+            config,
+            store,
+            org_id=ORG_ID,
+            org_login=ORG_LOGIN,
+            repos=[(1, "a"), (2, "b")],
+            now=NOW + timedelta(minutes=5 * step),
+        )
+    assert _items(table, f"SNAPSHOT#{ORG_ID}#{first.generation}") == [], "the primary's old rows were not pruned"
+    assert len(_items(table, f"SNAPSHOT#{PLAYGROUND_ID}#{second.generation}")) == 3
+    assert read_catalog_snapshot(store, organization_id=PLAYGROUND_ID).item_count == 3
+
+
+def _legacy_only_catalog(store, *, org_id=ORG_ID) -> int:
+    layout = SnapshotLayout(org_id, legacy=True)
+    generation = store.next_generation(now=NOW)
+    assert store.stage_repositories(layout=layout, generation=generation, records=[_repo("1", "alpha")])
+    _put_legacy_pointer(store, org_id=org_id, generation=generation, item_count=1)
+    return generation
+
+
+def test_the_reader_refuses_a_legacy_pointer_for_another_org(store):
+    _legacy_only_catalog(store)
+
+    with pytest.raises(SnapshotNotPublished):
+        read_catalog_snapshot(store, organization_id=PLAYGROUND_ID)
+    assert read_repository_name(store, organization_id=PLAYGROUND_ID, repository_id="1") is None
+
+
+def test_the_per_org_pointer_wins_over_legacy(config, store):
+    _legacy_only_catalog(store)
+    later = NOW + timedelta(minutes=5)
+    _sync_org(config, store, org_id=ORG_ID, org_login=ORG_LOGIN, repos=[(5, "new")], now=later)
+
+    snapshot = read_catalog_snapshot(store, organization_id=ORG_ID)
+
+    assert [r.repository_id for r in snapshot.repositories] == ["5"]
+
+
+def test_no_pointer_at_all_raises_catalog_not_published(store):
+    with pytest.raises(SnapshotNotPublished):
+        read_catalog_snapshot(store, organization_id=ORG_ID)
+
+
+def test_a_short_per_org_generation_raises_and_does_not_fall_back(store):
+    # A usable legacy snapshot exists for the same org, and must NOT rescue it.
+    _legacy_only_catalog(store)
+    layout = SnapshotLayout(ORG_ID)
+    generation = store.next_generation(now=NOW + timedelta(minutes=5))
+    assert store.stage_repositories(layout=layout, generation=generation, records=[_repo("2", "beta")])
+    assert store.publish_pointer(layout=layout, kind="CATALOG", generation=generation, item_count=5, published_at=NOW)
+
+    with pytest.raises(LookupError) as raised:
+        read_catalog_snapshot(store, organization_id=ORG_ID)
+
+    assert not isinstance(raised.value, SnapshotNotPublished), (
+        "a short generation must stay distinguishable from 'org not yet published'"
+    )
+    assert not isinstance(raised.value, SnapshotOrganizationMismatch)
+
+
+def test_a_per_org_pointer_naming_another_org_raises_mismatch(store):
+    layout = SnapshotLayout(ORG_ID)
+    generation = store.next_generation(now=NOW)
+    assert store.stage_repositories(layout=layout, generation=generation, records=[_repo("1", "alpha")])
+    # Corrupt: the per-org key carries a pointer written for another org.
+    store.table.put_item(
+        Item={
+            "pk": CATALOG_POINTER_PK,
+            "sk": f"CATALOG#{ORG_ID}",
+            "generation": generation,
+            "item_count": 1,
+            "organization_id": PLAYGROUND_ID,
+            "published_at": NOW.isoformat(),
+        }
+    )
+
+    with pytest.raises(SnapshotOrganizationMismatch):
+        read_catalog_snapshot(store, organization_id=ORG_ID)
+
+
+def test_read_repository_name_is_per_org(config, store):
+    _sync_org(config, store, org_id=ORG_ID, org_login=ORG_LOGIN, repos=[(1, "alpha")])
+    _sync_org(config, store, org_id=PLAYGROUND_ID, org_login=PLAYGROUND_LOGIN, repos=[(1, "other")])
+
+    assert read_repository_name(store, organization_id=ORG_ID, repository_id="1") == "alpha"
+    assert read_repository_name(store, organization_id=PLAYGROUND_ID, repository_id="1") == "other"
+
+
+def test_snapshot_layout_key_shapes():
+    per_org = SnapshotLayout("10000001")
+    legacy = SnapshotLayout("10000001", legacy=True)
+    assert (per_org.pointer_sk("CATALOG"), per_org.status_sk("IDENTITY")) == ("CATALOG#10000001", "IDENTITY#10000001")
+    assert (legacy.pointer_sk("CATALOG"), legacy.status_sk("IDENTITY")) == ("CATALOG", "IDENTITY")
+    assert per_org.snapshot_pk(7) == "SNAPSHOT#10000001#7"
+    assert legacy.snapshot_pk(7) == "SNAPSHOT#7"
+    assert layouts_for("1") == (SnapshotLayout("1"),)
+
+
+def test_a_layout_for_another_org_is_refused_by_the_sync(config, store):
+    client, _ = client_for(config, json_response(200, [repo_payload(1, "a")]))
+    with pytest.raises(AssertionError):
+        sync_catalog(
+            token_can_administer=True,
+            client=client,
+            store=store,
+            organization_id=ORG_ID,
+            organization_login=ORG_LOGIN,
+            config=config,
+            now=NOW,
+            layouts=layouts_for(PLAYGROUND_ID),
+        )
+
+
+def _empty_sync(config, store, org_id=ORG_ID, org_login=ORG_LOGIN):
+    client, _ = client_for(config, json_response(200, []))
+    return sync_catalog(
+        token_can_administer=True,
+        client=client,
+        store=store,
+        organization_id=org_id,
+        organization_login=org_login,
+        config=config,
+        now=NOW + timedelta(minutes=5),
+        layouts=layouts_for(org_id),
+    )
+
+
+def test_a_legacy_pointer_naming_another_org_does_not_guard_an_empty_sync(config, store):
+    _legacy_only_catalog(store, org_id=PLAYGROUND_ID)
+
+    result = _empty_sync(config, store)
+
+    assert result.outcome is CatalogSyncOutcome.PUBLISHED
+    assert read_catalog_snapshot(store, organization_id=ORG_ID).item_count == 0
+
+
+class TestTheSubmitPathsRepositoryMembershipReader:
+    """``handlers.github_jit._catalog_membership_reader`` bound to a REAL store: the
+    cross-tenant check of the Slack submit. Same moto DynamoDB as every test here."""
+
+    @staticmethod
+    def _reader(store):
+        from src.handlers import github_jit
+
+        return github_jit._catalog_membership_reader(store)
+
+    def _two_orgs(self, config, store):
+        _sync_org(config, store, org_id=ORG_ID, org_login=ORG_LOGIN, repos=[(1, "a"), (2, "b")])
+        _sync_org(config, store, org_id=PLAYGROUND_ID, org_login=PLAYGROUND_LOGIN, repos=[(7, "x"), (8, "y")])
+
+    def test_a_repository_is_a_member_of_its_own_orgs_catalog_only(self, config, store):
+        self._two_orgs(config, store)
+        member = self._reader(store)
+
+        assert member(organization_id=ORG_ID, repository_id="1") is True
+        assert member(organization_id=PLAYGROUND_ID, repository_id="7") is True
+        assert member(organization_id=ORG_ID, repository_id="7") is False, "org B's repo under org A's MAC"
+        assert member(organization_id=PLAYGROUND_ID, repository_id="1") is False
+
+    def test_an_unpublished_org_is_never_a_member(self, config, store):
+        _sync_org(config, store, org_id=ORG_ID, org_login=ORG_LOGIN, repos=[(1, "a")])
+
+        assert self._reader(store)(organization_id=PLAYGROUND_ID, repository_id="1") is False
+
+    def test_a_legacy_only_catalog_no_longer_answers_for_the_primary(self, config, store, table):
+        _sync_org(config, store, org_id=ORG_ID, org_login=ORG_LOGIN, repos=[(1, "a")])
+        table.delete_item(Key={"pk": "CURRENT", "sk": f"CATALOG#{ORG_ID}"})
+        _legacy_only_catalog(store)
+        member = self._reader(store)
+
+        assert member(organization_id=ORG_ID, repository_id="1") is False
+        assert member(organization_id=PLAYGROUND_ID, repository_id="1") is False
+
+    def test_membership_is_about_the_catalog_not_writability(self, store):
+        unwritable = _repo("5", "frozen")
+        unwritable = RepositoryRecord(**{**unwritable.__dict__, "writable": False})
+        _published_snapshot_with(store, _repo("1", "alpha"), unwritable)
+        member = self._reader(store)
+
+        assert member(organization_id=ORG_ID, repository_id="1") is True
+        assert member(organization_id=ORG_ID, repository_id="5") is True, "the web surface lists unwritable rows too"
+        assert member(organization_id=ORG_ID, repository_id="6") is False
+
+    def test_a_malformed_pointer_raises_and_writes_nothing(self, config, store, table):
+        _sync_org(config, store, org_id=ORG_ID, org_login=ORG_LOGIN, repos=[(1, "a")])
+        pointer_key = {"pk": "CURRENT", "sk": f"CATALOG#{ORG_ID}"}
+        corrupt = {k: v for k, v in table.get_item(Key=pointer_key)["Item"].items() if k != "generation"}
+        table.put_item(Item=corrupt)
+        before = table.scan()["Items"]
+
+        with pytest.raises(KeyError):
+            self._reader(store)(organization_id=ORG_ID, repository_id="1")
+
+        assert table.scan()["Items"] == before
+
+
+# ---------------------------------------------------------------------------
+# Contract release 1: the single-org layout is frozen, never written or read
+# ---------------------------------------------------------------------------
+
+
+def test_a_primary_sync_writes_no_legacy_key(config, store, table):
+    result = _sync_org(config, store, org_id=ORG_ID, org_login=ORG_LOGIN, repos=[(1, "a"), (2, "b")])
+    assert result.outcome is CatalogSyncOutcome.PUBLISHED
+
+    items = table.scan(ConsistentRead=True)["Items"]
+    assert [i for i in items if i["pk"] == "CURRENT" and i["sk"] == "CATALOG"] == []
+    assert [i["pk"] for i in items if re.fullmatch(r"SNAPSHOT#\d+", i["pk"])] == []
+    assert [i for i in items if i["pk"] == "STATUS" and i["sk"] == "CATALOG"] == []
+    assert table.get_item(Key={"pk": "CURRENT", "sk": f"CATALOG#{ORG_ID}"}).get("Item")
+
+
+def test_a_seeded_legacy_pointer_and_generation_are_untouched_by_a_primary_sync(config, store, table):
+    layout = SnapshotLayout(ORG_ID, legacy=True)
+    seeded = [store.next_generation(now=NOW - timedelta(minutes=m)) for m in (30, 20, 10)]
+    for generation in seeded:
+        assert store.stage_repositories(layout=layout, generation=generation, records=[_repo("1", "alpha")])
+    assert store.publish_pointer(
+        layout=layout,
+        kind="CATALOG",
+        generation=seeded[-1],
+        item_count=1,
+        published_at=NOW,
+        previous_generations=seeded[:-1],
+    )
+    before = sorted(
+        (
+            i
+            for i in table.scan(ConsistentRead=True)["Items"]
+            if i["pk"] == "CURRENT" or i["pk"].startswith("SNAPSHOT#")
+        ),
+        key=lambda i: (i["pk"], i["sk"]),
+    )
+    assert len(before) == 4
+
+    for step in range(1, 5):
+        _sync_org(
+            config,
+            store,
+            org_id=ORG_ID,
+            org_login=ORG_LOGIN,
+            repos=[(1, "a"), (2, "b")],
+            now=NOW + timedelta(minutes=5 * step),
+        )
+
+    after = sorted(
+        (
+            i
+            for i in table.scan(ConsistentRead=True)["Items"]
+            if i["pk"] == "CURRENT" and i["sk"] == "CATALOG" or re.fullmatch(r"SNAPSHOT#\d+", i["pk"])
+        ),
+        key=lambda i: (i["pk"], i["sk"]),
+    )
+    assert after == before
+
+
+def test_a_legacy_only_pointer_is_not_served_to_any_reader(store):
+    _legacy_only_catalog(store)
+
+    with pytest.raises(SnapshotNotPublished):
+        read_current_pointer(store, CATALOG_POINTER_SK, organization_id=ORG_ID)
+    with pytest.raises(SnapshotNotPublished):
+        read_catalog_snapshot(store, organization_id=ORG_ID)
+    assert read_repository_name(store, organization_id=ORG_ID, repository_id="1") is None
+
+
+def test_a_first_empty_sync_publishes_over_a_same_org_legacy_only_pointer(config, store, table):
+    _legacy_only_catalog(store)
+    assert existing_snapshot_pointer(store, "CATALOG", layout=PER_ORG) is None
+
+    result = _empty_sync(config, store)
+
+    assert result.outcome is CatalogSyncOutcome.PUBLISHED
+    assert read_catalog_snapshot(store, organization_id=ORG_ID).item_count == 0
+
+
+def test_the_empty_guard_still_refuses_over_an_existing_per_org_pointer(config, store):
+    _sync_org(config, store, org_id=ORG_ID, org_login=ORG_LOGIN, repos=[(1, "a")])
+
+    result = _empty_sync(config, store)
+
+    assert result.outcome is CatalogSyncOutcome.FAILED_PUBLICATION
+    assert result.reason == "empty_enumeration_would_overwrite"
+
+
+def test_layouts_for_returns_only_the_per_org_layout():
+    layouts = layouts_for(ORG_ID)
+
+    assert layouts == (SnapshotLayout(ORG_ID),)
+    assert not layouts[0].legacy
+
+
+def test_no_production_module_constructs_the_legacy_layout():
+    offenders = []
+    for path in sorted(Path("src").rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (
+                isinstance(node, ast.Call)
+                and getattr(node.func, "id", getattr(node.func, "attr", None)) == "SnapshotLayout"
+                and any(
+                    kw.arg == "legacy" and not (isinstance(kw.value, ast.Constant) and not kw.value.value)
+                    for kw in node.keywords
+                )
+            ):
+                offenders.append(f"{path}:{node.lineno}")
+    assert offenders == []

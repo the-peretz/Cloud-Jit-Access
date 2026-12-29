@@ -39,6 +39,7 @@ import pytest
 from moto import mock_aws
 from src.github_jit.authority_store import AuthorityStore, IntentCancelled
 from src.github_jit.models import GrantIntent, VerifiedGitHubIdentity
+from src.github_jit.requester_ids import mcp_actor_id, web_actor_id
 from src.security.policy_authority import PolicyAuthorityStore
 
 AUTHORITY_TABLE = "test-github-authority"
@@ -129,6 +130,7 @@ class _Inputs:
         self.duration_catalog = duration_catalog
         self.group_ids: set[str] = set()
         self.live_group_ids: set[str] = set()
+        self.approver_slack_ids: frozenset[str] = frozenset()
 
 
 @pytest.fixture
@@ -406,7 +408,7 @@ class TestImmutableRequestCreation:
 
 class TestCreateRequestFailsClosedOnAMissingEmail:
     """PRODUCTION BUG, live 2026-09-27: neither Slack call site
-    (``_create_and_confirm``) nor the web one (``create_from_web_boundary``)
+    (``_create_and_confirm``) nor the web one (``create_from_email_boundary``)
     passed ``requester_email`` to ``create_request`` at all, so the authority
     stored ``requester_email=""`` on every evaluation row -- a request that
     passed CREATE (whose ruleset happened to be everyone-scoped) and then
@@ -583,7 +585,15 @@ def test_the_audit_record_names_the_duration_provider_and_catalog_version():
     from src.github_jit.authority import _evaluate, _versions
 
     inputs = _Inputs(duration_catalog=SimpleNamespace(value=_catalog(), version=6))
-    evaluation = _evaluate(inputs, email=REQUESTER, repository_id=REPO_ID, role="write", requested_duration_hours=None)
+    evaluation = _evaluate(
+        inputs,
+        actor_id=ACTOR,
+        requester_slack_user_id=None,
+        email=REQUESTER,
+        repository_id=REPO_ID,
+        role="write",
+        requested_duration_hours=None,
+    )
     assert evaluation["duration_provider"] == "github"
     assert evaluation["duration_catalog_version"] == 6
     assert "reference_permission" not in evaluation and "reference_account_id" not in evaluation
@@ -659,6 +669,201 @@ class TestAutomaticApproval:
             requester_email=REQUESTER,
         )
         assert record.evaluation["approved_duration_hours"] == 4
+
+
+class TestMcpManualFloor:
+    """The MCP floor, applied inside ``_evaluate`` at all three call sites."""
+
+    def _create(self, harness, *, actor_id, slack_id=None, inputs=None, intent_id=None):
+        from src.github_jit.authority import create_request
+
+        return create_request(
+            store=harness.store,
+            verified_actor_id=actor_id,
+            identity=_identity(actor_id),
+            organization_id=ORG_ID,
+            repository_id=REPO_ID,
+            role="write",
+            requested_duration_hours=4,
+            justification="investigating incident 4821",
+            inputs=inputs if inputs is not None else harness.inputs(auto_approve=True),
+            replay_store=harness.replay,
+            now=NOW,
+            requester_email=REQUESTER,
+            requester_slack_user_id=slack_id,
+            intent_id=intent_id,
+        )
+
+    def _decision_rows(self, harness, intent_id):
+        return harness.store.read_evidence(intent_id, "decision")
+
+    def test_an_mcp_intent_is_created_manual_with_auto_approve_on(self, harness):
+        record = self._create(harness, actor_id=mcp_actor_id(REQUESTER))
+        assert record.evaluation["requires_human"] is True
+        assert record.evaluation["approval_mode"] == "manual"
+        assert record.evaluation["approval_floor"] == "mcp"
+        assert self._decision_rows(harness, record.intent.intent_id) is None
+
+    def test_a_require_approval_rule_records_no_floor(self, harness):
+        inputs = harness.inputs(ruleset=_ruleset([_rule("r_ra", action="require_approval")]), auto_approve=True)
+        record = self._create(harness, actor_id=mcp_actor_id(REQUESTER), inputs=inputs)
+        assert record.evaluation["requires_human"] is True
+        assert "approval_floor" not in record.evaluation
+
+    def test_an_approvers_mcp_request_auto_approves(self, harness):
+        inputs = harness.inputs(auto_approve=True)
+        inputs.approver_slack_ids = frozenset({"U_ALEX"})
+        record = self._create(harness, actor_id=mcp_actor_id(REQUESTER), slack_id="U_ALEX", inputs=inputs)
+        assert record.evaluation["requires_human"] is False
+        assert record.evaluation["approval_mode"] == "global"
+        assert record.evaluation["approval_floor"] == "skipped_approver"
+        decision = self._decision_rows(harness, record.intent.intent_id)
+        assert decision is not None and decision["approver_id"] == "authority:auto"
+
+    def test_a_non_approvers_mcp_request_goes_to_approval(self, harness):
+        inputs = harness.inputs(auto_approve=True)
+        inputs.approver_slack_ids = frozenset({"U_ALEX"})
+        record = self._create(harness, actor_id=mcp_actor_id(REQUESTER), slack_id="U_OTHER", inputs=inputs)
+        assert record.evaluation["requires_human"] is True
+        assert record.evaluation["approval_floor"] == "mcp"
+
+    def test_an_approver_under_require_approval_still_needs_approval(self, harness):
+        inputs = harness.inputs(ruleset=_ruleset([_rule("r_ra", action="require_approval")]), auto_approve=True)
+        inputs.approver_slack_ids = frozenset({"U_ALEX"})
+        record = self._create(harness, actor_id=mcp_actor_id(REQUESTER), slack_id="U_ALEX", inputs=inputs)
+        assert record.evaluation["requires_human"] is True
+        assert "approval_floor" not in record.evaluation
+
+    @pytest.mark.parametrize("requester_id", ["U_ALEX", " U_ALEX ", "u_alex"])
+    def test_a_stripped_or_case_different_slack_id_still_matches_the_admin_entry(self, harness, requester_id):
+        inputs = harness.inputs(auto_approve=True)
+        inputs.approver_slack_ids = frozenset({"U_ALEX"})
+        record = self._create(harness, actor_id=mcp_actor_id(REQUESTER), slack_id=requester_id, inputs=inputs)
+        assert record.evaluation["approval_floor"] == "skipped_approver"
+
+    @pytest.mark.parametrize("requester_id", ["U_DUD", "U_ALEX2", "", "   "])
+    def test_normalising_the_slack_id_never_widens_who_is_an_approver(self, harness, requester_id):
+        inputs = harness.inputs(auto_approve=True)
+        inputs.approver_slack_ids = frozenset({"U_ALEX"})
+        record = self._create(harness, actor_id=mcp_actor_id(REQUESTER), slack_id=requester_id, inputs=inputs)
+        assert record.evaluation["approval_floor"] == "mcp"
+
+    def test_a_padded_admin_entry_matches_a_clean_slack_id(self, harness):
+        inputs = harness.inputs(auto_approve=True)
+        inputs.approver_slack_ids = frozenset({" U_ALEX "})
+        record = self._create(harness, actor_id=mcp_actor_id(REQUESTER), slack_id="U_ALEX", inputs=inputs)
+        assert record.evaluation["approval_floor"] == "skipped_approver"
+
+    def test_an_unknown_requester_slack_id_fails_closed_to_the_floor(self, harness):
+        inputs = harness.inputs(auto_approve=True)
+        inputs.approver_slack_ids = frozenset({"U_ALEX"})
+        record = self._create(harness, actor_id=mcp_actor_id(REQUESTER), slack_id=None, inputs=inputs)
+        assert record.evaluation["requires_human"] is True
+        assert record.evaluation["approval_floor"] == "mcp"
+
+    def test_a_web_intent_still_auto_approves(self, harness):
+        record = self._create(harness, actor_id=web_actor_id(REQUESTER))
+        assert record.evaluation["requires_human"] is False
+        assert "approval_floor" not in record.evaluation
+        decision = self._decision_rows(harness, record.intent.intent_id)
+        assert decision is not None and decision["approver_id"] == "authority:auto"
+
+    def test_the_evaluation_always_carries_the_requester_slack_id(self, harness):
+        record = self._create(harness, actor_id=web_actor_id(REQUESTER), slack_id="U_X")
+        assert record.evaluation["requester_slack_user_id"] == "U_X"
+
+    def test_an_approver_removed_before_execution_is_routing_tightened(self, harness):
+        from src.github_jit.authority import reevaluate_before_execution
+
+        approvers = harness.inputs(auto_approve=True)
+        approvers.approver_slack_ids = frozenset({"U_ALEX"})
+        record = self._create(harness, actor_id=mcp_actor_id(REQUESTER), slack_id="U_ALEX", inputs=approvers)
+        assert record.evaluation["approval_floor"] == "skipped_approver"
+
+        verdict = reevaluate_before_execution(
+            store=harness.store,
+            intent=record.intent,
+            approved_duration_hours=4,
+            stored_evaluation=record.evaluation,
+            inputs=harness.inputs(auto_approve=True),  # approver_slack_ids now empty
+            now=NOW,
+        )
+        assert verdict.outcome == "requires_reapproval"
+        assert verdict.reason == "routing_tightened"
+
+    def test_a_still_listed_approver_proceeds_at_execution(self, harness):
+        """The exemption is carried through the execution re-check: a regression that read the wrong
+        key would send every approver's MCP request back to manual approval."""
+        from src.github_jit.authority import reevaluate_before_execution
+
+        approvers = harness.inputs(auto_approve=True)
+        approvers.approver_slack_ids = frozenset({"U_ALEX"})
+        record = self._create(harness, actor_id=mcp_actor_id(REQUESTER), slack_id="U_ALEX", inputs=approvers)
+        assert record.evaluation["approval_floor"] == "skipped_approver"
+
+        verdict = reevaluate_before_execution(
+            store=harness.store,
+            intent=record.intent,
+            approved_duration_hours=4,
+            stored_evaluation=record.evaluation,
+            inputs=approvers,
+            now=NOW,
+        )
+        assert verdict.outcome == "proceed"
+        assert verdict.reason is None
+
+    def test_the_approval_recheck_exempts_a_listed_approver_and_tightens_when_unlisted(self, harness):
+        from src.github_jit.authority import GitHubRequestPolicy
+
+        approvers = harness.inputs(auto_approve=True)
+        approvers.approver_slack_ids = frozenset({"U_ALEX"})
+        record = self._create(harness, actor_id=mcp_actor_id(REQUESTER), slack_id="U_ALEX", inputs=approvers)
+        assert record.evaluation["approval_floor"] == "skipped_approver"
+
+        listed = GitHubRequestPolicy(store=harness.store, inputs=approvers)
+        authorized, detail = listed.authorize_request(record.intent)
+        assert authorized is True
+        assert detail["requires_human"] is False
+
+        emptied = GitHubRequestPolicy(store=harness.store, inputs=harness.inputs(auto_approve=True))
+        authorized, detail = emptied.authorize_request(record.intent)
+        assert authorized is True
+        assert detail["requires_human"] is True
+
+    @pytest.mark.parametrize("lookalike", ["U_\u0131", "\u017f_ALEX", "U_DUD\u0131"])
+    def test_non_ascii_lookalikes_never_match_an_ascii_approver(self, lookalike):
+        """Unicode upper() maps dotless i and long s onto ASCII I and S; the match must stay ASCII-only."""
+        from src.github_jit.authority import _is_listed_approver
+
+        assert lookalike.upper().isascii(), "the fixture must actually fold to ASCII under upper()"
+        ascii_twin = lookalike.upper()
+        assert _is_listed_approver(lookalike, {ascii_twin}) is False
+        assert _is_listed_approver(ascii_twin, {lookalike}) is False
+
+    def test_the_approval_recheck_applies_the_floor(self, harness):
+        from src.github_jit.authority import GitHubRequestPolicy
+
+        record = self._create(harness, actor_id=mcp_actor_id(REQUESTER))
+        policy = GitHubRequestPolicy(store=harness.store, inputs=harness.inputs(auto_approve=True))
+        authorized, detail = policy.authorize_request(record.intent)
+        assert authorized is True
+        assert detail["requires_human"] is True
+
+    def test_execution_reevaluation_applies_the_floor_from_the_intent_actor(self, harness):
+        from src.github_jit.authority import reevaluate_before_execution
+
+        intent = _intent(actor_id=mcp_actor_id(REQUESTER))
+        harness.store.save_intent(intent, now=NOW)
+        verdict = reevaluate_before_execution(
+            store=harness.store,
+            intent=intent,
+            approved_duration_hours=4,
+            stored_evaluation={"requester_email": REQUESTER, "requires_human": False},
+            inputs=harness.inputs(auto_approve=True),
+            now=NOW,
+        )
+        assert verdict.outcome == "requires_reapproval"
+        assert verdict.reason == "routing_tightened"
 
 
 # ---------------------------------------------------------------------------
@@ -1216,3 +1421,150 @@ def test_an_unknown_reason_is_refused_by_both_paths(harness):
     with pytest.raises(AuthorityRefused):
         record_cancellation(store=harness.store, intent_id=INTENT_ID, reason="because", actor_id="x", now=NOW)
     assert harness.store.read_evidence(INTENT_ID, "cancellation") is None
+
+
+# ---------------------------------------------------------------------------
+# resolve_installation: per-org document and allow-list (no bare-document fallback)
+# ---------------------------------------------------------------------------
+
+_PRIMARY = "10000001"
+_SECOND = "100000002"
+
+
+class _KeyedPolicyStore:
+    """Returns a document only for the exact key asked, unlike a fake that
+    answers every key with one value (which cannot tell a per-org read from a
+    legacy one)."""
+
+    def __init__(self, documents):
+        self._documents = documents
+        self.reads = []
+
+    def read(self, key):
+        from src.security.policy_authority import BaselineMissing, ProtectedDocument
+
+        self.reads.append(key)
+        if key not in self._documents:
+            raise BaselineMissing(f"no document {key}")
+        return ProtectedDocument(key=key, value=self._documents[key], version=1, updated_at=None, updated_by="admin")
+
+
+def test_the_installation_document_key_is_per_org():
+    from src.github_jit.authority import INSTALLATION_DOCUMENT_PREFIX, installation_document_key
+
+    assert INSTALLATION_DOCUMENT_PREFIX == "github_installation#"
+    assert installation_document_key(_PRIMARY) == "github_installation#10000001"
+
+
+def test_the_bare_legacy_document_is_never_read():
+    from src.github_jit.authority import AuthorityRefused, resolve_installation
+
+    store = _KeyedPolicyStore({"github_installation": {"organization_id": _PRIMARY, "installation_id": "999"}})
+    with pytest.raises(AuthorityRefused) as refused:
+        resolve_installation(store, organization_id=_PRIMARY, configured_organizations=[_PRIMARY, _SECOND])
+    assert refused.value.reason == "installation_unconfigured"
+    assert "github_installation" not in store.reads
+    assert store.reads == ["github_installation#10000001"]
+
+
+def test_a_policy_authority_error_reading_the_per_org_document_is_unconfigured():
+    from src.github_jit.authority import AuthorityRefused, resolve_installation
+    from src.security.policy_authority import PolicyAuthorityError
+
+    class _Broken:
+        def read(self, key):
+            raise PolicyAuthorityError("boom")
+
+    with pytest.raises(AuthorityRefused) as refused:
+        resolve_installation(_Broken(), organization_id=_PRIMARY, configured_organizations=[_PRIMARY])
+    assert refused.value.reason == "installation_unconfigured"
+
+
+def test_resolve_installations_reason_set_is_exactly_the_dispatch_allowlist():
+    import ast
+    import inspect
+
+    from src.github_jit import authority
+    from src.github_jit.reconcile import _DISPATCH_CONFIGURATION_REFUSAL_REASONS
+
+    tree = ast.parse(inspect.getsource(authority.resolve_installation).lstrip())
+    reasons = {
+        node.args[0].value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", None) == "AuthorityRefused"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+    }
+    assert reasons == set(_DISPATCH_CONFIGURATION_REFUSAL_REASONS)
+
+
+def test_a_per_org_document_naming_another_org_is_a_mismatch():
+    from src.github_jit.authority import AuthorityRefused, resolve_installation
+
+    store = _KeyedPolicyStore({"github_installation#10000001": {"organization_id": _SECOND, "installation_id": "111"}})
+    with pytest.raises(AuthorityRefused) as refused:
+        resolve_installation(store, organization_id=_PRIMARY, configured_organizations=[_PRIMARY, _SECOND])
+    assert refused.value.reason == "installation_organization_mismatch"
+
+
+def test_neither_document_or_an_empty_installation_id_is_unconfigured():
+    from src.github_jit.authority import AuthorityRefused, resolve_installation
+
+    for documents in (
+        {},
+        {"github_installation#10000001": {"organization_id": _PRIMARY, "installation_id": ""}},
+    ):
+        with pytest.raises(AuthorityRefused) as refused:
+            resolve_installation(
+                _KeyedPolicyStore(documents), organization_id=_PRIMARY, configured_organizations=[_PRIMARY]
+            )
+        assert refused.value.reason == "installation_unconfigured"
+
+
+def test_an_org_outside_the_configured_list_refuses_before_any_read():
+    from src.github_jit.authority import AuthorityRefused, resolve_installation
+
+    class _Explodes:
+        def read(self, key):
+            raise AssertionError("must not read")
+
+    with pytest.raises(AuthorityRefused) as refused:
+        resolve_installation(_Explodes(), organization_id=_SECOND, configured_organizations=[_PRIMARY])
+    assert refused.value.reason == "organization_not_configured"
+
+
+class _ReadSpy:
+    def __init__(self):
+        self.reads = []
+
+    def read(self, key):
+        self.reads.append(key)
+        raise AssertionError("must not read")
+
+
+@pytest.mark.parametrize("allow_list", ["10000001", b"10000001"])
+def test_a_string_allow_list_is_rejected_not_substring_matched(allow_list):
+    from src.github_jit.authority import resolve_installation
+
+    store = _ReadSpy()
+    with pytest.raises(TypeError):
+        resolve_installation(store, organization_id="6262", configured_organizations=allow_list)
+    assert store.reads == []
+
+
+def test_a_tuple_allow_list_is_unchanged():
+    from src.github_jit.authority import resolve_installation
+
+    store = _KeyedPolicyStore({"github_installation#10000001": {"organization_id": _PRIMARY, "installation_id": "111"}})
+    assert resolve_installation(store, organization_id=_PRIMARY, configured_organizations=(_PRIMARY,)) == "111"
+
+
+def test_an_empty_organization_id_is_not_configured():
+    from src.github_jit.authority import AuthorityRefused, resolve_installation
+
+    store = _ReadSpy()
+    with pytest.raises(AuthorityRefused) as refused:
+        resolve_installation(store, organization_id="", configured_organizations=(_PRIMARY,))
+    assert refused.value.reason == "organization_not_configured"
+    assert store.reads == []

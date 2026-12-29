@@ -35,11 +35,15 @@ from __future__ import annotations
 
 import dataclasses
 from datetime import datetime
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from src.github_jit.cancellation_reasons import CANCELLATION_REASONS
 from src.github_jit.models import OperationLifecycleState as _State
 from src.github_jit.models import ProviderOutcome as _Outcome
+
+if TYPE_CHECKING:
+    # Type only: that module imports boto3, and this one stays pure.
+    from src.github_jit.team_entitlement_store import TeamGrant
 
 Classification = Literal["success", "no_change", "definitive_failure", "unknown", "not_this_grant"]
 
@@ -276,9 +280,13 @@ def derive_status(snapshot: DecisionSnapshot) -> Status:
         # operation for this intent, exactly as if snapshot.operation were
         # None.
 
-    if snapshot.cancellation is not None:
-        reason = snapshot.cancellation.get("reason")
-        return _cancellation_status(reason)
+    return _status_before_grant(snapshot.submitted, snapshot.decision, snapshot.cancellation)
+
+
+def _status_before_grant(submitted: bool, decision: dict | None, cancellation: dict | None) -> Status:
+    """The status of a request nothing has been granted for yet."""
+    if cancellation is not None:
+        return _cancellation_status(cancellation.get("reason"))
 
     # M1 (final wave, group A): checked BEFORE the decision row. The
     # auto-approve route commits EVIDENCE#decision=approve at create_request
@@ -291,10 +299,56 @@ def derive_status(snapshot: DecisionSnapshot) -> Status:
     # already decided while it is still the live message a human must click.
     # LEGACY (submit-on-create): only click-path intents and orphans can be
     # unsubmitted; delete this rung in the contract release.
-    if not snapshot.submitted:
+    if not submitted:
         return ("awaiting_submit", None)
 
-    if snapshot.decision is not None and snapshot.decision.get("decision") == "approve":
+    if decision is not None and decision.get("decision") == "approve":
         return ("approved_dispatching", None)
 
     return ("awaiting_approval", None)
+
+
+@dataclasses.dataclass(frozen=True)
+class TeamDecisionSnapshot:
+    """``DecisionSnapshot`` for a team request. ``grant`` is this intent's own
+    grant row, or ``None``.
+    """
+
+    submitted: bool
+    decision: dict | None
+    cancellation: dict | None
+    grant: TeamGrant | None
+
+
+def derive_team_status(snapshot: TeamDecisionSnapshot) -> Status:
+    """The one status of a team request. The grant row, once there is one,
+    outranks the evidence: it records what was done on GitHub.
+
+    As above, every state is named and an unknown one raises.
+    """
+    grant = snapshot.grant
+    # A reservation has sent nothing to GitHub, so a cancellation still stands.
+    if grant is None or (grant.state == "reserved" and snapshot.cancellation is not None):
+        return _status_before_grant(snapshot.submitted, snapshot.decision, snapshot.cancellation)
+    state = grant.state
+    if state == "reserved":
+        return ("approved_dispatching", None)
+    if state == "adding":
+        return ("unconfirmed", None)
+    if state == "unclear":
+        # Nothing will settle it: a person has to.
+        return ("unconfirmed", "unclear")
+    if state == "superseded":
+        # A permanent grant took over: the access itself did not end.
+        return ("access_ended", "superseded")
+    if state == "active":
+        return ("granted", None)
+    if state == "removing":
+        # Without ``granted_at`` the add got no answer and is being undone; the
+        # person may still be in the team.
+        return ("granted", None) if grant.granted_at else ("unconfirmed", None)
+    if state == "ended":
+        return ("access_ended", None) if grant.granted_at else ("not_granted", grant.reason)
+    if state == "failed":
+        return ("not_granted", grant.reason)
+    raise ValueError(f"derive_team_status: unmapped grant state: {state!r}")

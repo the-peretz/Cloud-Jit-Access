@@ -36,7 +36,41 @@ def test_registry_rows_match_spec_table():
         ),
         ("oci", "oci", "Oracle Cloud", "oci", None, None, "static_key", "provider.oci", True),
         ("gcp", "gcp", "Google Cloud", "gcp", None, None, "workload_identity", "provider.gcp", True),
+        (
+            "azure-primary",
+            "azure_primary",
+            "Azure · Primary",
+            "azure",
+            None,
+            None,
+            "web_identity_federation",
+            "provider.azure_primary",
+            True,
+        ),
+        (
+            "azure-dev",
+            "azure_dev",
+            "Azure · Dev",
+            "azure",
+            None,
+            None,
+            "web_identity_federation",
+            "provider.azure_dev",
+            True,
+        ),
+        (
+            "azure-research",
+            "azure_research",
+            "Azure · Research",
+            "azure",
+            None,
+            None,
+            "web_identity_federation",
+            "provider.azure_research",
+            True,
+        ),
     ]
+    assert all((p.group, p.group_label) == (None, None) for p in registry.all_providers() if p.family != "azure")
     with pytest.raises(FrozenInstanceError):
         registry.get("aws").key = "changed"
 
@@ -181,6 +215,16 @@ def test_enabled_list_is_computed_per_call(monkeypatch):
 
 def test_aws_gov_name_helpers_and_access_key_entries():
     gov = registry.get("aws-gov")
-    assert registry.registered_ids() == ("tencent", "alicloud", "aws", "aws-gov", "oci", "gcp")
+    assert registry.registered_ids() == (
+        "tencent",
+        "alicloud",
+        "aws",
+        "aws-gov",
+        "oci",
+        "gcp",
+        "azure-primary",
+        "azure-dev",
+        "azure-research",
+    )
     assert registry.access_key_entries() == (gov,)
     assert registry.ssm_env_name(gov, "SECRET_ACCESS_KEY") == "SSM_AWS_GOV_SECRET_ACCESS_KEY"

@@ -1,6 +1,6 @@
 """Lane-neutral mechanism shared by every isolated cloud lane.
 
-A lane is a catalog entry with a ``lane`` value. What is shared (the timing lookup, the provider-dispatched
+Catalog entries may share a ``lane`` value. What is shared (the timing lookup, the provider-dispatched
 operation-id build and parse, the live-status set) lives here and is keyed by the provider id; the VALUES and the
 id formats belong to each lane's own pure constants module (``core/oci.py`` for Oracle Cloud). This module imports
 each such module statically and builds ``_REGISTRY`` from it, so the edge is visible to every closure walk. A lane
@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from src.core import gcp, oci
+from src.core import azure, gcp, oci
 from src.core.provider_catalog import UnknownProvider, all_providers, get as _get_entry
 
 #: A row in one of these statuses with ``expires_at > now`` still holds (or is about to hold) access.
@@ -40,6 +40,7 @@ class _LaneRegistration:
     build_operation_id: Callable[..., str]
     parse_operation_id: Callable[[str], dict | None]
     short_name: str | None = None
+    keyed_by_provider: bool = False
 
 
 #: Catalog ``lane`` value -> that lane's values (which are also its operation-id prefix).
@@ -67,6 +68,19 @@ _REGISTRY: dict[str, _LaneRegistration] = {
         build_operation_id=gcp.build_lane_operation_id,
         parse_operation_id=gcp.parse_lane_operation_parts,
         short_name=gcp.LANE_SHORT_NAME,
+    ),
+    "azure": _LaneRegistration(
+        timing=LaneTiming(
+            add_window_seconds=azure.ADD_WINDOW_SECONDS,
+            stamp_margin_seconds=azure.STAMP_MARGIN_SECONDS,
+            followup_delay_seconds=azure.FOLLOWUP_DELAY_SECONDS,
+            second_pass_delay_seconds=azure.SECOND_PASS_DELAY_SECONDS,
+            confirmed_grant_min_age_seconds=azure.CONFIRMED_GRANT_MIN_AGE_SECONDS,
+        ),
+        build_operation_id=azure.build_lane_operation_id,
+        parse_operation_id=azure.parse_lane_operation_parts,
+        short_name=azure.LANE_SHORT_NAME,
+        keyed_by_provider=True,
     ),
 }
 
@@ -101,7 +115,10 @@ def lane_timing(provider_id: str) -> LaneTiming:
 
 def lane_operation_id(provider_id: str, *, request_id: str | None = None, **parts) -> str:
     """The reconciliation key a lane add is tracked by; the format is the lane's own."""
-    return _registration(provider_id).build_operation_id(request_id=request_id, **parts)
+    registration = _registration(provider_id)
+    if registration.keyed_by_provider:
+        parts["provider_id"] = provider_id
+    return registration.build_operation_id(request_id=request_id, **parts)
 
 
 def parse_lane_operation_id(op: str) -> tuple[str, dict] | None:
@@ -112,19 +129,25 @@ def parse_lane_operation_id(op: str) -> tuple[str, dict] | None:
     if not isinstance(op, str):
         return None
     prefix = op.split(":", 1)[0]
-    for provider_id in lane_provider_ids():
-        try:
-            lane = _get_entry(provider_id).lane
-        except UnknownProvider:
-            continue
-        if lane != prefix:
-            continue
-        try:
-            registration = _registration(provider_id)
-        except UnknownLane:
+    registration = _REGISTRY.get(prefix)
+    if registration is None:
+        return None
+    parts = registration.parse_operation_id(op)
+    if parts is None:
+        return None
+    if registration.keyed_by_provider:
+        parts = parts.copy()
+        provider_id = parts.pop("provider_id", None)
+        if not isinstance(provider_id, str):
             return None
-        parts = registration.parse_operation_id(op)
-        return (provider_id, parts) if parts is not None else None
+        try:
+            entry = _get_entry(provider_id)
+        except UnknownProvider:
+            return None
+        return (provider_id, parts) if entry.lane == prefix else None
+    for entry in all_providers():
+        if entry.lane == prefix:
+            return entry.id, parts
     return None
 
 

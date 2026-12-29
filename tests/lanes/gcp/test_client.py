@@ -519,3 +519,78 @@ def test_a_visible_project_without_a_parent_is_skipped_not_a_listing_failure():
     body = {"projects": [{"projectId": "orphan", "name": "projects/5", "state": "ACTIVE"}]}
     client, _ = make(FakeResp(json.dumps(body).encode()))
     assert client.list_projects() == []
+
+
+# --- unclassified refusals ---------------------------------------------------------------------------
+
+
+def _google_error(message, status_text="INVALID_ARGUMENT"):
+    return json.dumps({"error": {"code": 400, "message": message, "status": status_text}}).encode()
+
+
+def _set_policy_outcome(outcome):
+    client, _ = make(outcome)
+    with pytest.raises(GcpApiError) as ei:
+        client.set_policy("proj-a", POLICY)
+    return ei.value
+
+
+def test_an_unrecognised_400_is_logged_with_status_and_reason_only(caplog):
+    caplog.set_level(logging.WARNING)
+    error = _set_policy_outcome((400, _google_error("Something new about user x@y"), None))
+    assert error.refusal is None
+    assert "lane.gcp.unclassified_refusal status=400 reason=INVALID_ARGUMENT method=POST" in caplog.text
+    assert "x@y" not in caplog.text and "Something new" not in caplog.text and "proj-a" not in caplog.text
+
+
+def test_the_logged_reason_is_sanitised_and_capped(caplog):
+    caplog.set_level(logging.WARNING)
+    _set_policy_outcome((400, _google_error("odd", "bad reason@x" + "z" * 100), None))
+    line = next(r.getMessage() for r in caplog.records if "unclassified_refusal" in r.getMessage())
+    assert "reason=bad?reason?x" + "z" * 52 + " method=POST" in line
+
+
+def test_an_unclassified_refusal_without_a_reason_logs_none(caplog):
+    caplog.set_level(logging.WARNING)
+    _set_policy_outcome((400, b"not json", None))
+    assert "lane.gcp.unclassified_refusal status=400 reason=none method=POST" in caplog.text
+
+
+def test_a_recognised_refusal_is_not_logged_as_unclassified(caplog):
+    caplog.set_level(logging.WARNING)
+    assert refused("error_user_not_found.json").refusal is not None
+    assert "unclassified_refusal" not in caplog.text
+
+
+def test_a_500_and_a_409_are_not_logged_as_unclassified(caplog):
+    caplog.set_level(logging.WARNING)
+    _set_policy_outcome((500, _google_error("boom", "INTERNAL"), None))
+    client, _ = make((409, _google_error("etag", "ABORTED"), None), auth=False)
+    with pytest.raises(GcpApiError):
+        client.set_policy("proj-a", POLICY)
+    assert "unclassified_refusal" not in caplog.text
+
+
+def test_a_401_recovered_by_call_is_not_logged_as_unclassified(caplog):
+    caplog.set_level(logging.WARNING)
+    client, _ = make(
+        (401, _google_error("expired", "UNAUTHENTICATED"), None),
+        *auth_outcomes(),
+        FakeResp(body_of("policy_get.json")),
+    )
+    client.get_policy("proj-a")
+    assert "unclassified_refusal" not in caplog.text
+
+
+def test_a_token_exchange_400_is_not_logged_as_unclassified(caplog):
+    caplog.set_level(logging.WARNING)
+    client, _ = make(auth=False, *[(400, _google_error("bad grant", "invalid_grant"), None)])
+    with pytest.raises(GcpApiError):
+        client.get_policy("proj-a")
+    assert "unclassified_refusal" not in caplog.text
+
+
+def test_a_403_is_not_logged_as_unclassified(caplog):
+    caplog.set_level(logging.WARNING)
+    _set_policy_outcome((403, _google_error("gone", "PERMISSION_DENIED"), None))
+    assert "unclassified_refusal" not in caplog.text

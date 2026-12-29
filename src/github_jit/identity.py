@@ -67,10 +67,16 @@ import logging
 from datetime import UTC, datetime
 
 from src.github_jit.catalog import (
-    _SNAPSHOT_PK_PREFIX,
     CATALOG_POINTER_PK,
     IDENTITY_POINTER_SK,
     CatalogStore,
+    SnapshotIncomplete,
+    SnapshotLayout,
+    assert_layouts,
+    existing_snapshot_pointer,
+    prune_generations,
+    read_current_pointer,
+    split_retained_generations,
 )
 from src.github_jit.client import CallOutcome, GitHubApiClient, GraphQLPage
 from src.github_jit.config import GitHubJitConfig
@@ -121,9 +127,9 @@ class VerifiedIdentity:
     github_login: str | None
     active: bool
 
-    def to_item(self, *, generation: int) -> dict:
+    def to_item(self, *, layout: SnapshotLayout, generation: int) -> dict:
         return {
-            "pk": f"{_SNAPSHOT_PK_PREFIX}{generation}",
+            "pk": layout.snapshot_pk(generation),
             "sk": f"IDENTITY#{self.guid}",
             "name_id": self.name_id,
             "guid": self.guid,
@@ -211,8 +217,8 @@ class IdentitySyncResult:
 
 #: The refusal a response describing an organization other than the configured
 #: one produces. Distinct from every enumeration failure, because the operator
-#: action is different: reconcile ``GITHUB_ORGANIZATION_LOGIN`` with
-#: ``GITHUB_ORGANIZATION_ID``, rather than retry.
+#: action is different: reconcile the entry's ``login`` with its
+#: ``organization_id`` in ``GITHUB_ORGANIZATIONS``, rather than retry.
 ORGANIZATION_MISMATCH = "organization_login_mismatch"
 
 
@@ -370,7 +376,7 @@ def enumerate_identities(
                 logger.error(
                     "github_jit.identity.organization_mismatch login=%s observed_organization=%s "
                     "configured_organization=%s -- refusing to publish; reconcile "
-                    "GITHUB_ORGANIZATION_LOGIN with GITHUB_ORGANIZATION_ID",
+                    "the login with the organization_id in GITHUB_ORGANIZATIONS",
                     organization_login,
                     extractor.observed_organization_id,
                     organization_id,
@@ -510,6 +516,76 @@ def resolve_identity_fresh(
 # ---------------------------------------------------------------------------
 
 
+def _publish_identity_layout(
+    *,
+    store: CatalogStore,
+    layout: SnapshotLayout,
+    identities: tuple[VerifiedIdentity, ...],
+    config: GitHubJitConfig,
+    now: datetime,
+    generation: int,
+) -> IdentitySyncResult:
+    """The publish sequence for ONE layout: old pointer, empty-overwrite
+    guard, stage, publish, status, prune."""
+    # Read ONCE, before staging: reused by the empty-enumeration guard and as
+    # the basis for the retained-generations history written into the new
+    # pointer. A pre-change pointer has no ``previous_generations`` and so
+    # prunes nothing on its first run.
+    old_pointer = store.read_pointer(IDENTITY_POINTER_SK, layout=layout)
+
+    if not identities and existing_snapshot_pointer(store, IDENTITY_POINTER_SK, layout=layout):
+        # Complete, provider present, and zero identities, over an existing
+        # snapshot. Same reasoning as the catalog's guard: publishing it
+        # records success while erasing every verified mapping, and an empty
+        # identity set blocks EVERY grant with ``identity_not_linked`` -- an
+        # org-wide outage that reports as a healthy sync. Allowed on the
+        # first-ever sync, where there is nothing to overwrite.
+        store.record_status(
+            layout=layout,
+            kind="IDENTITY",
+            now=now,
+            success_generation=None,
+            failure_reason="empty_enumeration_would_overwrite",
+        )
+        logger.error(
+            "github_jit.identity.empty_enumeration_would_overwrite -- refusing to replace a non-empty identity snapshot"
+        )
+        return IdentitySyncResult(IdentitySyncOutcome.FAILED_PUBLICATION, reason="empty_enumeration_would_overwrite")
+
+    items = [identity.to_item(layout=layout, generation=generation) for identity in identities]
+    if not store.stage_items(items=items):
+        store.record_status(
+            layout=layout, kind="IDENTITY", now=now, success_generation=None, failure_reason="staging_incomplete"
+        )
+        return IdentitySyncResult(IdentitySyncOutcome.FAILED_PUBLICATION, reason="staging_incomplete")
+
+    generations_to_keep, generations_to_prune = split_retained_generations(
+        old_pointer, retained=config.catalog_retained_generations
+    )
+    if not store.publish_pointer(
+        layout=layout,
+        kind=IDENTITY_POINTER_SK,
+        generation=generation,
+        item_count=len(items),
+        published_at=now,
+        previous_generations=generations_to_keep,
+    ):
+        store.record_status(
+            layout=layout, kind="IDENTITY", now=now, success_generation=None, failure_reason="pointer_not_advanced"
+        )
+        return IdentitySyncResult(IdentitySyncOutcome.FAILED_PUBLICATION, reason="pointer_not_advanced")
+
+    store.record_status(layout=layout, kind="IDENTITY", now=now, success_generation=generation, failure_reason=None)
+    logger.info(
+        "github_jit.identity.published organization=%s generation=%s identities=%s",
+        layout.organization_id,
+        generation,
+        len(items),
+    )
+    prune_generations(store, generations_to_prune, layout=layout, sk_prefix="IDENTITY#", kind="identity")
+    return IdentitySyncResult(IdentitySyncOutcome.PUBLISHED, generation=generation, item_count=len(items))
+
+
 def sync_identities(
     *,
     client: GitHubApiClient,
@@ -518,71 +594,77 @@ def sync_identities(
     organization_login: str,
     config: GitHubJitConfig,
     now: datetime,
+    layouts: tuple[SnapshotLayout, ...],
 ) -> IdentitySyncResult:
-    """One identity sync run. Publishes only a complete enumeration."""
-    del config
+    """One identity sync run. Publishes only a complete enumeration.
+
+    Enumerates once, then publishes once per layout (see ``sync_catalog``);
+    returns the result for ``layouts[0]``. A failure on a later layout logs
+    the ``sync_failed`` token.
+    """
+    assert_layouts(layouts, organization_id)
     enumeration = enumerate_identities(
         client=client, organization_login=organization_login, organization_id=organization_id
     )
     if not enumeration.complete:
         if not enumeration.saml_provider_present:
-            store.record_status(kind="IDENTITY", now=now, success_generation=None, failure_reason="no_saml_provider")
+            for layout in layouts:
+                store.record_status(
+                    layout=layout,
+                    kind="IDENTITY",
+                    now=now,
+                    success_generation=None,
+                    failure_reason="no_saml_provider",
+                )
             logger.error("github_jit.identity.no_saml_provider -- SSO is not configured; grants stay blocked")
             return IdentitySyncResult(IdentitySyncOutcome.NO_SAML_PROVIDER, reason="no_saml_provider")
-        store.record_status(kind="IDENTITY", now=now, success_generation=None, failure_reason=enumeration.reason)
-        logger.error("github_jit.identity.sync_failed reason=%s -- last good snapshot retained", enumeration.reason)
+        for layout in layouts:
+            store.record_status(
+                layout=layout, kind="IDENTITY", now=now, success_generation=None, failure_reason=enumeration.reason
+            )
+        logger.error(
+            "github_jit.identity.sync_failed organization=%s reason=%s -- last good snapshot retained",
+            organization_id,
+            enumeration.reason,
+        )
         return IdentitySyncResult(IdentitySyncOutcome.FAILED_INCOMPLETE, reason=enumeration.reason)
 
-    if not enumeration.identities and store.read_pointer(IDENTITY_POINTER_SK):
-        # Complete, provider present, and zero identities, over an existing
-        # snapshot. Same reasoning as the catalog's guard: publishing it
-        # records success while erasing every verified mapping, and an empty
-        # identity set blocks EVERY grant with ``identity_not_linked`` -- an
-        # org-wide outage that reports as a healthy sync. Allowed on the
-        # first-ever sync, where there is nothing to overwrite.
-        store.record_status(
-            kind="IDENTITY", now=now, success_generation=None, failure_reason="empty_enumeration_would_overwrite"
-        )
-        logger.error(
-            "github_jit.identity.empty_enumeration_would_overwrite -- refusing to replace a non-empty identity snapshot"
-        )
-        return IdentitySyncResult(IdentitySyncOutcome.FAILED_PUBLICATION, reason="empty_enumeration_would_overwrite")
-
     generation = store.next_generation(now=now)
-    items = [identity.to_item(generation=generation) for identity in enumeration.identities]
-    if not store.stage_items(items=items):
-        store.record_status(kind="IDENTITY", now=now, success_generation=None, failure_reason="staging_incomplete")
-        return IdentitySyncResult(IdentitySyncOutcome.FAILED_PUBLICATION, reason="staging_incomplete")
+    results: list[IdentitySyncResult] = []
+    for index, layout in enumerate(layouts):
+        result = _publish_identity_layout(
+            store=store,
+            layout=layout,
+            identities=enumeration.identities,
+            config=config,
+            now=now,
+            generation=generation,
+        )
+        if index > 0 and result.outcome is not IdentitySyncOutcome.PUBLISHED:
+            logger.error(
+                "github_jit.identity.sync_failed organization=%s reason=%s layout=%s -- last good snapshot retained",
+                organization_id,
+                result.reason,
+                "legacy" if layout.legacy else "per_org",
+            )
+        results.append(result)
+    return results[0]
 
-    if not store.publish_pointer(
-        kind=IDENTITY_POINTER_SK,
-        generation=generation,
-        item_count=len(items),
-        organization_id=organization_id,
-        published_at=now,
-    ):
-        store.record_status(kind="IDENTITY", now=now, success_generation=None, failure_reason="pointer_not_advanced")
-        return IdentitySyncResult(IdentitySyncOutcome.FAILED_PUBLICATION, reason="pointer_not_advanced")
 
-    store.record_status(kind="IDENTITY", now=now, success_generation=generation, failure_reason=None)
-    logger.info("github_jit.identity.published generation=%s identities=%s", generation, len(items))
-    return IdentitySyncResult(IdentitySyncOutcome.PUBLISHED, generation=generation, item_count=len(items))
+def read_identity_snapshot(store: CatalogStore, *, organization_id: str) -> IdentitySnapshot:
+    """The current published identity snapshot for ONE organization, or
+    ``LookupError``.
 
-
-def read_identity_snapshot(store: CatalogStore) -> IdentitySnapshot:
-    """The current published identity snapshot, or ``LookupError``.
-
-    Completeness re-proven from the pointer's ``item_count``, exactly as the
-    catalog's reader does.
+    Pointer selection is the catalog's (``read_current_pointer``, per-org
+    only); completeness is re-proven from the pointer's ``item_count``. A short
+    generation raises ``SnapshotIncomplete``.
     """
-    pointer = store.read_pointer(IDENTITY_POINTER_SK)
-    if not pointer:
-        raise LookupError("no identity snapshot has been published")
+    pointer, layout = read_current_pointer(store, IDENTITY_POINTER_SK, organization_id=organization_id)
     generation = int(pointer["generation"])
     item_count = int(pointer["item_count"])
-    items = store.query_generation(generation=generation, sk_prefix="IDENTITY#")
+    items = store.query_generation(layout=layout, generation=generation, sk_prefix="IDENTITY#")
     if len(items) != item_count:
-        raise LookupError(
+        raise SnapshotIncomplete(
             f"identity generation {generation} holds {len(items)} rows but the pointer claims {item_count}"
         )
     return IdentitySnapshot(

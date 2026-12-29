@@ -1,5 +1,7 @@
 import logging
 import time
+from collections.abc import Callable
+from datetime import datetime, timezone
 from decimal import Decimal
 from src.services.providers import get_provider
 from src.services.dynamo import (
@@ -15,12 +17,15 @@ from src.services.dynamo import (
 )
 from src.config import get_table_name
 from src.core.flags import is_enabled
+from src.core.azure import clamp_azure_role
+from src.core.azure_config import azure_role_config
 from src.core.gcp import clamp_gcp_role
 from src.core.oci import OCI_ROLE_DURATION_HOURS, OCI_ROLES, OCI_TENANCIES
-from src.core.slack_identity import refresh_slack_user_cache
+from src.core.slack_identity import refresh_slack_user_cache, walk_slack_members
 from src.services import sandbox_lease_store
 from src.services.picker_projection import note_publication_skipped, publish_picker_projection
 from src.services.ops_notify import notify_operators, post_ops_text
+from src.services.ops_recipients import check_admin_destinations
 from src.services.providers.errors import ProviderOperationFailed
 from src.services.slack_client import get_slack_client
 from src.core.provider_registry import (
@@ -35,7 +40,9 @@ logger = logging.getLogger(__name__)
 
 AWS_ROLE_DURATION_HOURS = 12
 # Slack's account picker pages the accounts table 100 rows at a time; past this many rows
-# of one provider, pages get lost.
+# of one provider, pages get lost. That only matters while the picker is on the paged path,
+# i.e. the projection flag is off, reverted or killed; while the projection serves, its own
+# size and refusal alarms cover growth, so the warning is gated on the flag.
 ACCOUNT_COUNT_WARN_ROWS = 300
 # Literal, not imported from account_picker: the flag registry's call-site scan only resolves same-module constants.
 PROJECTION_FLAG = "slack.account_search_projection"
@@ -45,7 +52,16 @@ ROLE_CATALOG_FLAG = "sync.provider_role_catalogs"
 ROLE_CATALOG_DURATION_HOURS = {"tencent": 9, "alicloud": 9}
 # Spec 5.1a: one deadline per lane sync run, shared by every lane list call.
 LANE_SYNC_DEADLINE_SECONDS = 25
-ROLE_CATALOG_LABELS = {"tencent": "Tencent", "alicloud": "Alicloud"}
+ROLE_CATALOG_LABELS = {"tencent": "Tencent", "alicloud": "Alicloud", "aws": "AWS", "aws-gov": "AWS GovCloud"}
+
+# An alert lists at most this many added names (then "and M more"): 15 names of 128 characters stay under 3000.
+ROLE_CATALOG_ALERT_MAX_NAMES = 15
+
+# A provider is not started with less than this left of the Lambda budget: the kill would
+# strand it half-written and Lambda retries the whole run.
+SYNC_PROVIDER_START_RESERVE_MS = 60_000
+# Warn once the run has used 180 s of the 300 s revoke timeout (about 60%).
+SYNC_HEADROOM_WARN_MS = 120_000
 
 
 def _aws_role_entry(name: str) -> dict:
@@ -87,8 +103,20 @@ def sync_aws_permission_sets(provider, entry) -> dict:
     if not permission_sets:
         logger.warning("sync_aws_permission_sets: empty fetch result — skipping config write")
         return {}
-    set_config_value(permission_config_key(entry), permission_sets)
+    config_key = permission_config_key(entry)
+    previous = get_config_value(config_key)
+    set_config_value(config_key, permission_sets)
     logger.info(f"sync_aws_permission_sets: wrote {len(permission_sets)} permission sets")
+    # A missing or empty previous map is the first run: alerting then would list every existing set as new.
+    if isinstance(previous, dict) and previous:
+        try:
+            removed = {name: arn.rsplit("/", 1)[-1] for name, arn in previous.items() if name not in permission_sets}
+            added = sorted(name for name in permission_sets if name not in previous)
+        except Exception as e:
+            logger.error("Role catalog alert exception provider=%s exception_class=%s", entry.id, type(e).__name__)
+        else:
+            if removed or added:
+                _alert_removed_roles(entry.id, {"removed": removed, "added": added})
     return permission_sets
 
 
@@ -270,9 +298,30 @@ def apply_gcp_available_roles(entry, role_ids: dict) -> dict:
     return {"updated": updated}
 
 
+def apply_azure_available_roles(entry, role_ids: dict) -> dict:
+    """Publish the tenant's clamped role catalog to all of its subscriptions."""
+    role_ids, limits = azure_role_config(entry, role_ids=role_ids)
+    catalog = []
+    for name in sorted(role_ids):
+        role = clamp_azure_role({"name": name, "time_limited": True, "duration_hours": float("inf")}, role_ids, limits)
+        if role is not None:
+            catalog.append(role)
+
+    updated = 0
+    for account in get_accounts_by_provider(entry.id):
+        if account.get("available_roles") != catalog:
+            update_account_available_roles(account["account_id"], catalog)
+            updated += 1
+    return {"updated": updated}
+
+
 #: Role-catalog application per lane, keyed by provider id. A lane with no entry here gets no roles written (its sync
 #: reports ``role_catalog`` failed) rather than another lane's catalog.
-LANE_ROLE_CATALOG_APPLIERS = {"oci": apply_oci_available_roles, "gcp": apply_gcp_available_roles}
+LANE_ROLE_CATALOG_APPLIERS = {
+    "oci": apply_oci_available_roles,
+    "gcp": apply_gcp_available_roles,
+    **{entry.id: apply_azure_available_roles for entry in all_providers() if entry.family == "azure"},
+}
 
 
 def sync_provider_role_catalog(provider, entry) -> dict:
@@ -298,6 +347,12 @@ def sync_provider_role_catalog(provider, entry) -> dict:
     if added:
         stored = previous | fetched
         set_config_value(config_key, stored)
+    # The new names are stored now and the next run will not count them as added, so announce them
+    # here, not after the account loop: a failed loop would otherwise lose the alert for good.
+    # With no previous map every role reads as added, which is not news.
+    announced = bool(added and previous)
+    if announced:
+        _alert_removed_roles(entry.id, {"removed": removed, "added": added})
 
     hours = ROLE_CATALOG_DURATION_HOURS[entry.family]
     full_catalog = [{"name": name, "time_limited": True, "duration_hours": hours} for name in sorted(fetched)]
@@ -309,19 +364,31 @@ def sync_provider_role_catalog(provider, entry) -> dict:
     logger.info(
         f"sync_provider_role_catalog: provider={entry.id} updated={updated} added={len(added)} removed={len(removed)}"
     )
-    return {"updated": updated, "removed": removed, "added": added}
+    return {"updated": updated, "removed": removed, "added": added, "announced": announced}
+
+
+def _added_text(added: list[str]) -> str:
+    shown = ", ".join(added[:ROLE_CATALOG_ALERT_MAX_NAMES])
+    extra = len(added) - ROLE_CATALOG_ALERT_MAX_NAMES
+    return f"{shown} and {extra} more" if extra > 0 else shown
 
 
 def format_role_catalog_alert(provider_id: str, removed: dict[str, str], added: list[str]) -> str:
+    if not removed:
+        return (
+            f"{ROLE_CATALOG_LABELS[provider_id]} role catalog changed: added {_added_text(added)}. "
+            "New roles are offered on every synced account at once; "
+            'a rule whose permissions include "*" now covers them. Review the rules in the console.'
+        )
     removed_text = ", ".join(f"{name} ({removed[name]})" for name in sorted(removed))
     text = f"{ROLE_CATALOG_LABELS[provider_id]} role catalog changed: removed {removed_text}"
     if added:
-        text += f"; added {', '.join(added)}"
+        text += f"; added {_added_text(added)}"
     return f"{text}. Rules or workflows naming a removed permission no longer match; update them in the console."
 
 
 def _alert_removed_roles(provider_id: str, catalog_result: dict) -> None:
-    """Best effort: a failed alert is logged and never fails the provider's sync."""
+    """Best effort alert for any catalog change (removed or added); a failure is logged, never fails the sync."""
     try:
         text = format_role_catalog_alert(provider_id, catalog_result["removed"], catalog_result["added"])
         delivered = post_ops_text(get_slack_client(), text)
@@ -399,8 +466,14 @@ def sync_slack_users() -> dict:
     provider-sync explosion can never skip it). Never raises.
     """
     try:
-        result = refresh_slack_user_cache(get_slack_client())
+        client = get_slack_client()
+        members = walk_slack_members(client)
+        result = refresh_slack_user_cache(client, members=members)
         logger.info(f"Slack user sync complete: upserted={result['upserted']} deleted={result['deleted']}")
+        try:
+            check_admin_destinations(members, client=client, now=datetime.now(timezone.utc))
+        except Exception as e:
+            logger.error("Admin destination check failed (exception_class=%s)", type(e).__name__)
         return result
     except Exception as e:
         logger.error(f"Slack user sync failed: {e}", exc_info=True)
@@ -492,20 +565,36 @@ def _sync_lane_provider(entry, provider, failures: list) -> tuple[list, dict | N
     return accounts, account_result, user_result, True
 
 
-def sync_accounts_for_all_providers() -> None:
+def sync_accounts_for_all_providers(remaining_ms: Callable[[], int] | None = None) -> None:
     """Fetch accounts and users from each cloud provider and sync to DynamoDB.
 
     Each provider is handled independently — an exception in one does not
     abort the others. Account sync and user sync are also independent per
     provider. Results are logged at INFO level. Exactly one audit event
     (sync.completed or sync.failed) is emitted per provider per run.
+
+    remaining_ms: the Lambda clock; a provider is skipped, audited sync.failed stage=deadline,
+    when fewer than 60 s remain at its start.
     """
+    run_started = time.monotonic()
+    listing_failed_providers = 0
     # Lane providers go last so a slow or failing lane never delays the shared providers' sync.
     for entry in sorted(all_providers(), key=lambda e: e.lane is not None):
         provider_name = entry.id
         if not is_enabled_entry(entry):
             logger.info("sync.skipped provider=%s reason=provider_disabled", provider_name)
             continue
+        if remaining_ms is not None:
+            left_ms = remaining_ms()
+            if left_ms < SYNC_PROVIDER_START_RESERVE_MS:
+                logger.error("sync.deadline_skipped provider=%s remaining_ms=%d", provider_name, left_ms)
+                _emit_sync_audit(
+                    "sync.failed",
+                    provider_name,
+                    {"stage": "deadline", "error_class": None, "error_code": None, "failed_stages": ["deadline"]},
+                )
+                continue
+        provider_started = time.monotonic()
         try:
             provider = get_provider(provider_name)
         except Exception as e:
@@ -546,7 +635,7 @@ def sync_accounts_for_all_providers() -> None:
                 if accounts:
                     rows = len(accounts)
                     logger.info("sync.account_count provider=%s rows=%d", provider_name, rows)
-                    if rows >= ACCOUNT_COUNT_WARN_ROWS:
+                    if rows >= ACCOUNT_COUNT_WARN_ROWS and not is_enabled(PROJECTION_FLAG):
                         logger.warning(
                             "sync.account_count_high provider=%s rows=%d limit=%d",
                             provider_name,
@@ -614,12 +703,15 @@ def sync_accounts_for_all_providers() -> None:
                 logger.error("Role catalog sync failed provider=%s error_class=%s", provider_name, type(e).__name__)
                 failures.append(("role_catalog", e))
                 permission_stage_ok = False
-            if catalog_result and catalog_result["removed"]:
+            # Added names are announced inside sync_provider_role_catalog; this covers a removal alone.
+            if catalog_result and catalog_result["removed"] and not catalog_result["announced"]:
                 _alert_removed_roles(provider_name, catalog_result)
 
         if is_enabled(PROJECTION_FLAG):
             _publish_picker_projection(provider_name, accounts, accounts_ok, permission_stage_ok)
 
+        if any(name in ("accounts", "users") for name, _ in failures):
+            listing_failed_providers += 1
         if failures:
             stage, error = failures[0]
             _emit_sync_audit(
@@ -641,3 +733,15 @@ def sync_accounts_for_all_providers() -> None:
                     "users": user_result or {},
                 },
             )
+        logger.info(
+            "sync.provider_duration provider=%s duration_ms=%d",
+            provider_name,
+            (time.monotonic() - provider_started) * 1000,
+        )
+    if listing_failed_providers:
+        # One line per run: the sync-listing-failed alarm counts runs, not failing providers or log lines.
+        logger.error("sync.run_listing_failed providers=%d", listing_failed_providers)
+    duration_ms = (time.monotonic() - run_started) * 1000
+    logger.info("sync.run_duration duration_ms=%d", duration_ms)
+    if remaining_ms is not None and remaining_ms() < SYNC_HEADROOM_WARN_MS:
+        logger.warning("sync.run_slow duration_ms=%d remaining_ms=%d", duration_ms, remaining_ms())

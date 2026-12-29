@@ -85,6 +85,44 @@ def failure_keeps_schedule(request) -> bool:
 
 RECONCILE_RETRY_DELAY_SECONDS = 60
 
+#: Bounded in-invocation poll for generation 1's (the first, immediate) check
+#: only. AWS IAM Identity Center's CreateAccountAssignment is asynchronous:
+#: DescribeAccountAssignmentCreationStatus typically needs ~1-2s to flip from
+#: IN_PROGRESS to a terminal status, but the immediate self-invoke checks
+#: ~0.4s after create -- so it almost always sees "pending" and falls back to
+#: the 60s scheduled retry (plus 4-46s of EventBridge Scheduler jitter). This
+#: window lets a fast-but-not-instant confirmation resolve inline instead.
+#:
+#: 15s total, well under BOTH the main and API Lambda's ~29-30s ceiling
+#: (lambda.tf / api_v1.tf) even after the grant-worker invoke's own latency
+#: and the finalize tail -- and the SAME 15s budget is shared across both the
+#: status-check stage below and the listing-check (verify) stage further
+#: down, never a fresh budget per stage (see _new_fast_poll_deadline).
+#:
+#: Throttling (verified 2026-09-27 against
+#: https://docs.aws.amazon.com/singlesignon/latest/userguide/limits.html#ssothrottlelimits):
+#: IAM Identity Center (SSO Admin) APIs -- which is what
+#: DescribeAccountAssignmentCreationStatus and ListAccountAssignments both
+#: are -- share a COLLECTIVE 20 TPS throttle limit across the whole IAM
+#: Identity Center instance (not a higher per-API limit, and not per-account).
+#: CreateAccountAssignment separately caps at 15 outstanding async calls,
+#: unrelated to this poll. At most one request's reconciliation is fast-
+#: polling at claimed_generation==1 at a time per request (every later
+#: generation is scheduler-spaced, not fast-polled), each making at most one
+#: retry call per _FAST_POLL_INTERVAL_SECONDS (~0.5 calls/s per polling
+#: request) -- so this loop alone would need ~40 AWS requests concurrently
+#: fast-polling to approach the 20 TPS ceiling by itself, before counting any
+#: of the rest of the fleet's SSO Admin traffic. That is a real shared
+#: resource to keep an eye on under high concurrent AWS grant volume, but is
+#: not tight enough to justify a slower interval for the common case.
+#:
+#: Concurrency cost: for as long as this poll runs (up to ~15s), the
+#: invocation holds one concurrency slot on whichever Lambda called it --
+#: main (reserved_concurrent_executions=50, lambda.tf) or API (60,
+#: api_v1.tf) -- instead of returning in well under a second. A burst of
+#: concurrent AWS grants each fast-polling at once eats into that headroom
+#: faster than the pre-fix instant-return check did; this is a real cost
+#: traded for the latency win, not a free one.
 _FAST_POLL_TOTAL_SECONDS = 15.0
 _FAST_POLL_INTERVAL_SECONDS = 2.0
 #: Independent hard cap so a frozen or misbehaving clock (real or mocked)
@@ -396,8 +434,11 @@ def _transition_reconciled(
     clear_schedule: bool = False,
     email_unverified: bool = False,
     lane_member: str | None = None,
+    denial_reason: str | None = None,
 ) -> bool:
     transition_kwargs = {}
+    if denial_reason is not None:
+        transition_kwargs["denial_reason"] = denial_reason
     if clear_schedule:
         transition_kwargs["clear_schedule"] = True
     try:
@@ -698,8 +739,11 @@ def _expire_reconciled_grant(request, provider, client, *, presenter=NULL_PRESEN
     if not expired:
         return {"statusCode": 200, "result": "stale"}
 
-    # Function-local: core.grants imports notify_reconciliation_operators from
-    # this module, so a module-level import here would be circular.
+    # Do not hoist: this must stay function-local so tests that patch
+    # src.core.grants.emit_access_ended keep reaching this call site
+    # (tests/services/test_reconciliation_copy_sync_gaps.py,
+    # test_grant_reconciliation_coverage.py, test_reconciliation_oci.py). A
+    # module-level import would bind the real function at import time.
     from src.core.grants import emit_access_ended
 
     if covering is None:
@@ -1174,7 +1218,11 @@ def _fail_definitively(request, result, client, *, presenter_factory) -> dict:
             return _manual_review(client, request)
         if cancelled is not True:
             return _manual_review(client, request)
-    if not _transition_reconciled(request, "failed", clear_schedule=not keep_schedule):
+    lane_refusal = provider_error in LANE_DEFINITE_FAILURES and is_lane_provider(request.cloud_provider)
+    reason = lane_notices.requester_refusal_text(request, provider_error) if lane_refusal else None
+    if not _transition_reconciled(
+        request, "failed", clear_schedule=not keep_schedule, **({"denial_reason": reason} if reason else {})
+    ):
         return {"statusCode": 200, "result": "stale"}
     ops_text = "A cloud access assignment finished with a definitive failure."
     if provider_error:
@@ -1190,7 +1238,7 @@ def _fail_definitively(request, result, client, *, presenter_factory) -> dict:
         request.expires_at = None
         request.grant_expiry_due_at = None
     _render_terminal(_terminal_presenter(request, presenter_factory), request)
-    if provider_error in LANE_DEFINITE_FAILURES and is_lane_provider(request.cloud_provider):
+    if lane_refusal:
         lane_notices.notify_add_refusal(request, provider_error, client=client)
     return {"statusCode": 200, "result": "failed"}
 
@@ -1300,8 +1348,7 @@ def adopt_lapsed_lane_processing(*, client) -> dict:
     on; a row without them is refused with one alert. With no Slack client the rows are still adopted and alerts
     are skipped with an ERROR log.
     """
-    # Function-local: core.approvals imports this module.
-    from src.core.approvals import PROCESSING_LEASE_SECONDS
+    from src.core.processing_lease import PROCESSING_LEASE_SECONDS
 
     now = _utc_now()
     stale_before = (now - timedelta(seconds=PROCESSING_LEASE_SECONDS)).isoformat()

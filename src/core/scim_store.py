@@ -45,6 +45,15 @@ def get_user_record_by_email(email: str) -> dict | None:
     return dynamo.query_scim_user_item_by_email(email)
 
 
+def put_user_tombstone(email: str, deleted_at: str) -> None:
+    """Mark a SCIM-deleted user (read only by the API-key mint check)."""
+    dynamo.put_scim_user_tombstone(email, deleted_at)
+
+
+def get_user_tombstone(email: str) -> dict | None:
+    return dynamo.get_scim_user_tombstone(email)
+
+
 def list_user_records() -> list[dict]:
     """Every user row. The SCIM list route pages over this in memory."""
     return dynamo.scan_scim_user_items()
@@ -81,6 +90,11 @@ def get_group_record(scim_id: str) -> dict | None:
 def list_group_records() -> list[dict]:
     """Every group row."""
     return dynamo.scan_scim_group_items()
+
+
+def existing_group_ids(candidates) -> set[str]:
+    """The subset of ``candidates`` that name an existing group (keyed read, not a Scan)."""
+    return dynamo.batch_get_scim_group_ids(candidates)
 
 
 def write_group_member_ids(scim_id: str, member_ids: list, updated_at: str) -> bool:

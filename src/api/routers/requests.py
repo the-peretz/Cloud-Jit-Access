@@ -38,11 +38,13 @@ by ``test_empty_page_with_a_token_is_normal_and_must_not_end_iteration``.
 """
 
 import logging
+from datetime import date, timedelta
 from typing import Literal, Optional
 
 from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, Query
 
+from src.api.auth import is_admin_or_role
 from src.api.deps import CurrentPrincipal
 from src.api.errors import ApiError
 from src.api.pagination import DEFAULT_LIMIT, MAX_LIMIT, decode_token, encode_token
@@ -64,6 +66,7 @@ from src.services.dynamo import (
     get_access_request,
     query_audit_events_for_request,
     query_requests_by_status,
+    query_requests_by_status_between,
 )
 
 logger = logging.getLogger(__name__)
@@ -137,7 +140,7 @@ def _filter_fingerprint(
     claims, and has no representation here.
 
     ``requester`` IS recorded here, unlike the authorization scope: since the
-    admin-only substring narrowing below, it is a genuine post-filter -- the
+    admin-or-viewer substring narrowing below, it is a genuine post-filter -- the
     same argument that puts ``account`` in this fingerprint applies to it.
     Changing it mid-pagination would silently omit rows the OLD filter already
     discarded from an earlier page, the same failure mode ``account`` guards
@@ -173,7 +176,7 @@ def _decode_cursor(next_token: Optional[str], *, statuses: tuple[str, ...], filt
     both the status set (``"statuses"``) and the post-filter set
     (``"filters"``, see :func:`_filter_fingerprint`) it was minted under, and
     replaying it under a different ``?status=`` -- or a different
-    ``?provider=``/``?account=``/``?requester=`` (admin substring
+    ``?provider=``/``?account=``/``?requester=`` (substring
     filter)/date range -- is a 400. Comparing against the cursor's *keys*
     alone is not enough: a fan-out cursor whose other statuses all exhausted
     holds one key, which is indistinguishable from a single-status cursor. Left
@@ -233,14 +236,35 @@ def _within_dates(created_at: str, from_date: Optional[str], to_date: Optional[s
     return True
 
 
+def _next_day(day: Optional[str]) -> str:
+    """The calendar day after a bare ``YYYY-MM-DD`` ('' for None or an invalid date)."""
+    if not day:
+        return ""
+    try:
+        return (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+    except (ValueError, OverflowError):
+        return ""
+
+
+def _created_window(from_date: Optional[str], to_date: Optional[str]) -> Optional[tuple[Optional[str], Optional[str]]]:
+    """The ``created_at`` key-condition window for the date filters, or None when undated."""
+    created_before = _next_day(to_date) or None
+    if not from_date and created_before is None:
+        # Undated, or a to_date that cannot form a bound (impossible calendar
+        # day, 9999-12-31): the unbounded read with the post-filter deciding.
+        return None
+    return (from_date or None, created_before)
+
+
 def _visible_to(request, scope_email: str) -> bool:
     """THE authorization filter. ``scope_email`` empty means "no restriction".
 
     **SECURITY INVARIANT.** This is an EXACT match (``==``) and must NEVER
-    become a substring test. ``scope_email`` is the non-admin caller's forced
-    authorization scope (see ``list_requests`` below) -- if this were ever
-    loosened to substring matching, "alice@corp.com" (a literal substring of
-    "malice@corp.com") would see a colleague's requests. The admin-only
+    become a substring test. ``scope_email`` is the forced authorization scope
+    of a caller who is neither an admin nor a console ``requests`` viewer (see
+    ``list_requests`` below) -- if this were ever loosened to substring
+    matching, "alice@corp.com" (a literal substring of "malice@corp.com") would
+    see a colleague's requests. The admin-or-viewer
     SUBSTRING narrowing lives in a SEPARATE parameter, ``requester_filter``,
     applied in :func:`_post_filter` via
     :func:`src.core.grants.requester_matches_filter` -- it carries no
@@ -273,15 +297,15 @@ def _post_filter(
     live in ``core.grants.normalize_account_filter`` -- ONE definition of the
     rule, shared with ``list_active_grants``.
 
-    ``requester_filter`` is the admin-only narrowing counterpart of
+    ``requester_filter`` is the admin-or-viewer narrowing counterpart of
     ``scope_email``: it is a SUBSTRING match applied via
     :func:`src.core.grants.requester_matches_filter`, normalized by
     :func:`src.core.grants.normalize_requester_filter` -- the same rule
     ``core.grants.list_active_grants`` applies, ONE definition shared between
     the two routers. It must be ``None`` (its default) whenever the caller is
-    not an admin: see ``list_requests``, which never passes it for a
-    non-admin. Applying BOTH ``scope_email`` (exact) and ``requester_filter``
-    (substring) is safe -- they compose as an AND, and only ``scope_email``
+    neither an admin nor a ``requests`` viewer: see ``list_requests``, which
+    never passes it for anyone else. Applying BOTH ``scope_email`` (exact) and
+    ``requester_filter`` (substring) is safe -- they compose as an AND, and only ``scope_email``
     carries authorization weight.
     """
     wanted_account = normalize_account_filter(account)
@@ -315,7 +339,8 @@ def _collapse_duplicate_created(events: list[dict]) -> list[dict]:
 
 
 _LIST_DESCRIPTION = """\
-List access requests, newest first. Non-admin callers see only their own.
+List access requests, newest first. Admins and holders of the console
+`requests` console role see everyone's; all other callers see only their own.
 
 **Pagination: iterate until `next_token` is `null`. An empty `items` list is
 NOT the end of the results.**
@@ -333,10 +358,14 @@ a partial id narrows the listing instead of returning nothing. A complete
 account id still resolves to exactly that account.
 
 `requester` matches as a case-insensitive **substring** of the requester's
-email, same as `account` -- but ONLY for an admin caller. For a non-admin,
+email, same as `account` -- but ONLY for an admin or a `requests` console role
+caller. For anyone else,
 `requester` is silently discarded and the listing is always scoped to that
-caller's own address by exact match; a non-admin can never widen or narrow
+caller's own address by exact match; such a caller can never widen or narrow
 their own scope through this parameter.
+
+Date filters bound the database read itself, so a date-filtered page is
+rarely empty.
 
 `limit` is a per-status query budget rather than an exact page size: with no
 `status` filter the listing fans out across every status, so a page may hold
@@ -378,6 +407,11 @@ def list_requests(
     ),
     next_token: Optional[str] = None,
 ) -> RequestListResponse:
+    # An inverted range matches nothing; answer before decoding any cursor.
+    if from_date and to_date and from_date > to_date:
+        return RequestListResponse(items=[], next_token=None)
+    window = _created_window(from_date, to_date)
+
     # The status set is decided BEFORE the cursor is decoded, so the cursor can
     # be checked against it: a cursor belongs to the query that minted it.
     statuses = (status,) if status else FAN_STATUSES
@@ -398,8 +432,10 @@ def list_requests(
     # address (`scope_email`), computed below, and the client-supplied
     # `requester` is usable ONLY as `requester_filter`, and ONLY for an admin
     # -- an admin has no forced scope, so `scope_email` stays open ("") for
-    # them and `requester_filter` does the narrowing instead.
-    if principal.is_admin:
+    # them and `requester_filter` does the narrowing instead. A console
+    # `requests` viewer (`sees_all`) reads as an admin does here, and only here.
+    sees_all = is_admin_or_role(principal, "GET /v1/requests?scope=all")
+    if sees_all:
         scope_email = ""
         requester_filter = normalize_requester_filter(requester)
     else:
@@ -421,9 +457,18 @@ def list_requests(
         if resume_keys and fan_status not in resume_keys:
             continue
         try:
-            page, last_key = query_requests_by_status(
-                fan_status, limit=per_status, start_key=resume_keys.get(fan_status)
-            )
+            if window is None:
+                page, last_key = query_requests_by_status(
+                    fan_status, limit=per_status, start_key=resume_keys.get(fan_status)
+                )
+            else:
+                page, last_key = query_requests_by_status_between(
+                    fan_status,
+                    created_from=window[0],
+                    created_before=window[1],
+                    limit=per_status,
+                    start_key=resume_keys.get(fan_status),
+                )
         except ClientError as error:
             # A decoded cursor is well-formed but never validated against the
             # table's key schema (see pagination.py). DynamoDB rejecting it is a
@@ -484,13 +529,28 @@ def get_request(request_id: str, principal: CurrentPrincipal) -> RequestDetail:
     # enumeration oracle. The audit log is not touched on the denied path.
     if request is None:
         raise NotFound(_NOT_FOUND_MESSAGE)
-    if not principal.is_admin:
+    if not is_admin_or_role(principal, "GET /v1/requests/{request_id}?scope=all"):
         caller = _normalize_email(principal.email)
         owner = _normalize_email(request.user_email)
         if not caller or not owner or caller != owner:
             raise NotFound(_NOT_FOUND_MESSAGE)
 
-    events = query_audit_events_for_request(request_id, date_hint=(request.created_at or "")[:10] or None)
+    ended_hints = [
+        v
+        for v in (
+            request.resolved_at,
+            request.granted_at,
+            request.expires_at,
+            request.revoked_at,
+            request.status_updated_at,
+        )
+        if isinstance(v, str) and v
+    ]
+    events = query_audit_events_for_request(
+        request_id,
+        date_hint=(request.created_at or "")[:10] or None,
+        extra_date_hints=ended_hints,
+    )
     return RequestDetail(
         request=request_summary(request),
         audit_timeline=[audit_event(e) for e in _collapse_duplicate_created(events)],

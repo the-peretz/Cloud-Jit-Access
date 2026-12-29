@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 AWS_GOV_FLAG = "provider.aws_gov"
 OCI_FLAG = "provider.oci"
 GCP_FLAG = "provider.gcp"
+AZURE_PRIMARY_FLAG = "provider.azure_primary"
+AZURE_DEV_FLAG = "provider.azure_dev"
+AZURE_RESEARCH_FLAG = "provider.azure_research"
 
 #: The rule-only provider the AWS sandbox lease rule names (spec C6). It is evaluated as
 #: ``evaluate_request(email, "aws-sandbox", "*", "lease")`` and is deliberately NOT a registered provider,
 #: so nothing that enumerates providers (pickers, ``SUPPORTED_CLOUD_PROVIDERS``) ever lists it. The rules
 #: authoring validator accepts exactly these ids in addition to ``*`` and the registered providers.
 SANDBOX_RULE_PROVIDER = "aws-sandbox"
-RULE_ONLY_PROVIDERS = frozenset({SANDBOX_RULE_PROVIDER})
+#: The rule-only provider for GitHub team membership: account is the numeric team id, permission is ``member``.
+GITHUB_TEAM_RULE_PROVIDER = "github-team"
+RULE_ONLY_PROVIDERS = frozenset({SANDBOX_RULE_PROVIDER, GITHUB_TEAM_RULE_PROVIDER})
 
 
 @dataclass(frozen=True)
@@ -31,6 +37,8 @@ class ProviderEntry:
     #: False when each grant is its own cloud object (no twin can cover or hold another's delete).
     shared_membership: bool = True
     users_sync: bool = True
+    group: str | None = None
+    group_label: str | None = None
 
 
 _PROVIDERS = (
@@ -63,6 +71,54 @@ _PROVIDERS = (
         shared_membership=False,
         users_sync=False,
     ),
+    ProviderEntry(
+        "azure-primary",
+        "azure_primary",
+        "Azure · Primary",
+        "azure",
+        None,
+        None,
+        "web_identity_federation",
+        AZURE_PRIMARY_FLAG,
+        True,
+        lane="azure",
+        shared_membership=True,
+        users_sync=False,
+        group="Azure",
+        group_label="Primary",
+    ),
+    ProviderEntry(
+        "azure-dev",
+        "azure_dev",
+        "Azure · Dev",
+        "azure",
+        None,
+        None,
+        "web_identity_federation",
+        AZURE_DEV_FLAG,
+        True,
+        lane="azure",
+        shared_membership=True,
+        users_sync=False,
+        group="Azure",
+        group_label="Dev",
+    ),
+    ProviderEntry(
+        "azure-research",
+        "azure_research",
+        "Azure · Research",
+        "azure",
+        None,
+        None,
+        "web_identity_federation",
+        AZURE_RESEARCH_FLAG,
+        True,
+        lane="azure",
+        shared_membership=True,
+        users_sync=False,
+        group="Azure",
+        group_label="Research",
+    ),
 )
 _BY_ID = {entry.id: entry for entry in _PROVIDERS}
 
@@ -76,6 +132,32 @@ class UnknownProvider(ValueError):
 
 def all_providers() -> tuple[ProviderEntry, ...]:
     return _PROVIDERS
+
+
+GROUP_OPTION_PREFIX = "group:"
+
+
+def group_value(group: str) -> str:
+    return GROUP_OPTION_PREFIX + group.lower()
+
+
+def top_level_choices(entries: Sequence[ProviderEntry]) -> list[tuple[str, str]]:
+    """Show each group once, at its first member's position."""
+    choices = []
+    seen_groups = set()
+    for entry in entries:
+        if entry.group is None:
+            choices.append((entry.id, entry.display_name))
+            continue
+        value = group_value(entry.group)
+        if value not in seen_groups:
+            seen_groups.add(value)
+            choices.append((value, entry.group))
+    return choices
+
+
+def group_members(entries: Sequence[ProviderEntry], value: str) -> tuple[ProviderEntry, ...]:
+    return tuple(entry for entry in entries if entry.group is not None and group_value(entry.group) == value)
 
 
 def get(provider_id: str) -> ProviderEntry:
@@ -122,13 +204,13 @@ def permission_config_key(entry: ProviderEntry) -> str:
         return "alicloud_access_config_ids"
     if entry.family == "oci":
         return "oci_group_ids"
-    if entry.family == "gcp":
-        return "gcp_role_ids"
+    if entry.family in ("gcp", "azure"):
+        return config_key(entry, "role_ids")
     return config_key(entry, "permission_set_ids")
 
 
 def verify_config_key(entry: ProviderEntry) -> str:
-    if entry.family == "aws":
+    if entry.family in ("aws", "azure"):
         return config_key(entry, "verify_assignments")
     if entry.family == "oci":
         # Nothing writes this key: OCI never verifies via the AWS assignment check.

@@ -30,6 +30,18 @@ HANDLER_BUDGET_SECONDS = 2.5
 ACK_CONNECT_TIMEOUT = 0.5
 ACK_READ_TIMEOUT = 1.0
 
+# Email-surface (web console / MCP) DynamoDB clients. These paths run on a 12 s
+# budget, not the 2.5 s Slack ack, so they get their own config: botocore
+# retries are allowed (3 attempts, standard mode) and never share the ack-path
+# clients' one-attempt, sub-second limits.
+EMAIL_SURFACE_CONNECT_TIMEOUT = 1.0
+EMAIL_SURFACE_READ_TIMEOUT = 2.0
+EMAIL_SURFACE_MAX_ATTEMPTS = 3
+
+# The Slack users.lookupByEmail timeout on the email surfaces: far under the
+# boundary's 30 s ceiling so a slow Slack cannot eat the 12 s submit budget.
+SLACK_EMAIL_LOOKUP_TIMEOUT_SECONDS = 3.0
+
 # An app-level retry of an ack-path call is only attempted if its own worst
 # case (connect + read) plus a margin still fits in what's left.
 RETRY_FLOOR_SECONDS = 1.5 + 0.2
@@ -57,6 +69,10 @@ DEADLINE_CONTEXT_KEY = "deadline"
 # The minimum remaining() before authorize_request may start (ruling P3 /
 # PF8): its ~0.3 s estimate, plus the 1.0 s claim floor, plus margin.
 POLICY_FLOOR_SECONDS = 1.5
+
+# The team picker's rule load alone (~0.3 s, plus margin). It makes no claim, so
+# no claim floor is added as in POLICY_FLOOR_SECONDS.
+PICKER_RULES_FLOOR_SECONDS = 0.5
 
 # The self-approval guard's approver-email lookup (R2): one attempt, gated on
 # `deadline.allows(APPROVER_LOOKUP_TIMEOUT_SECONDS + POLICY_FLOOR_SECONDS)` --
@@ -146,6 +162,15 @@ def ack_client_config() -> Config:
         connect_timeout=ACK_CONNECT_TIMEOUT,
         read_timeout=ACK_READ_TIMEOUT,
         retries={"total_max_attempts": 1},
+    )
+
+
+def email_surface_client_config() -> Config:
+    """The botocore Config for the web/MCP email-surface DynamoDB clients."""
+    return Config(
+        connect_timeout=EMAIL_SURFACE_CONNECT_TIMEOUT,
+        read_timeout=EMAIL_SURFACE_READ_TIMEOUT,
+        retries={"total_max_attempts": EMAIL_SURFACE_MAX_ATTEMPTS, "mode": "standard"},
     )
 
 

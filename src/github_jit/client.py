@@ -77,7 +77,9 @@ GITHUB_REST_BASE = f"https://{GITHUB_API_HOST}"
 GITHUB_GRAPHQL_URL = f"https://{GITHUB_API_HOST}/graphql"
 
 #: Kept equal to ``scripts/github_jit_probe.py``'s constant by a drift test.
-GITHUB_API_VERSION = "2022-11-28"
+#: Supported until 24 months after GitHub releases the next version (api-versions
+#: doc); a retired version answers 410, which classifies UNKNOWN.
+GITHUB_API_VERSION = "2026-03-10"
 
 _ACCEPT = "application/vnd.github+json"
 
@@ -258,6 +260,11 @@ class PaginatedResult:
     retry_after_seconds: int | None = None
     rate_limit_remaining: int | None = None
     rate_limit_reset: int | None = None
+    #: What the walk cost, filled on every return path so a caller can see how
+    #: close it ran to the 1 MiB page cap and to the worker budget.
+    pages: int = 0
+    max_page_bytes: int = 0
+    elapsed_seconds: float = 0.0
 
     @property
     def provider_outcome(self) -> ProviderOutcome:
@@ -327,6 +334,26 @@ def _segment(value: str) -> str:
     """Percent-encode one path segment, escaping ``/`` too, so a crafted
     owner/repo/username can never walk out of the intended path."""
     return urllib.parse.quote(str(value), safe="")
+
+
+_PLAIN_ID = re.compile(r"[1-9][0-9]*")
+
+
+def _numeric_id(value: Any) -> int | None:
+    """``value`` as a positive id, or None. A string must be plain ASCII digits:
+    ``int()`` also takes padding, signs, ``_`` and other scripts' digits, which
+    would turn a damaged id into another team's."""
+    if isinstance(value, str):
+        return int(value) if _PLAIN_ID.fullmatch(value) else None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def _is_path_name(value: Any) -> bool:
+    """Whether a login can be one path segment: ``quote`` leaves ``.`` and
+    ``..`` as they are, and ``str()`` would turn ``None`` into a user name."""
+    return isinstance(value, str) and value not in ("", ".", "..")
 
 
 def _parse_next_link(link_header: str | None) -> str | None:
@@ -543,6 +570,11 @@ class GitHubApiClient:
         # operation stopped" hazard (design section 6). Callers needing a
         # fresh budget construct a fresh client.
         self._budget_deadline = self._monotonic() + float(config.worker_timeout_seconds)
+
+    @property
+    def budget_seconds(self) -> float:
+        """The worker budget this client was built with."""
+        return float(self._config.worker_timeout_seconds)
 
     def __repr__(self) -> str:
         return f"GitHubApiClient(host={GITHUB_API_HOST!r}, api_version={GITHUB_API_VERSION!r})"
@@ -819,6 +851,107 @@ class GitHubApiClient:
             deadline=self._new_deadline(),
         )
 
+    # -- teams --------------------------------------------------------------
+
+    def get_team(self, *, organization_id: int | str, team_id: int | str) -> ApiResult:
+        """Read one team by its numeric ids (Members read)."""
+        organization, team = _numeric_id(organization_id), _numeric_id(team_id)
+        if organization is None:
+            return ApiResult(CallOutcome.NOT_ATTEMPTED, reason="invalid_organization_id")
+        if team is None:
+            return ApiResult(CallOutcome.NOT_ATTEMPTED, reason="invalid_team_id")
+        return self._json_call(
+            method="GET",
+            url=f"{GITHUB_REST_BASE}/organizations/{organization:d}/team/{team:d}",
+            body=None,
+            deadline=self._new_deadline(),
+        )
+
+    def get_org_membership(self, *, organization_login: str, username: str) -> ApiResult:
+        """Read a user's organization membership (Members read)."""
+        if not _is_path_name(organization_login):
+            return ApiResult(CallOutcome.NOT_ATTEMPTED, reason="invalid_organization_login")
+        if not _is_path_name(username):
+            return ApiResult(CallOutcome.NOT_ATTEMPTED, reason="invalid_username")
+        return self._json_call(
+            method="GET",
+            url=f"{GITHUB_REST_BASE}/orgs/{_segment(organization_login)}/memberships/{_segment(username)}",
+            body=None,
+            deadline=self._new_deadline(),
+        )
+
+    def get_team_membership(self, *, organization_id: int | str, team_id: int | str, username: str) -> ApiResult:
+        """Read one user's membership of a team (Members read).
+
+        Counts membership through a child team too. A ``404`` is UNKNOWN with
+        status 404; ``team_client.is_direct_member`` says when it means absent.
+        """
+        organization, team = _numeric_id(organization_id), _numeric_id(team_id)
+        if organization is None:
+            return ApiResult(CallOutcome.NOT_ATTEMPTED, reason="invalid_organization_id")
+        if team is None:
+            return ApiResult(CallOutcome.NOT_ATTEMPTED, reason="invalid_team_id")
+        if not _is_path_name(username):
+            return ApiResult(CallOutcome.NOT_ATTEMPTED, reason="invalid_username")
+        return self._json_call(
+            method="GET",
+            url=f"{GITHUB_REST_BASE}/organizations/{organization:d}/team/{team:d}/memberships/{_segment(username)}",
+            body=None,
+            deadline=self._new_deadline(),
+        )
+
+    def add_team_member(self, *, organization_id: int | str, team_id: int | str, username: str) -> ApiResult:
+        """Add a user to a team as a member (Members write), attempted once.
+
+        SUCCESS means only that GitHub answered: a user outside the
+        organization is answered ``pending``. Read the answer with
+        ``team_client.membership_state``.
+        """
+        organization, team = _numeric_id(organization_id), _numeric_id(team_id)
+        if organization is None:
+            return ApiResult(CallOutcome.NOT_ATTEMPTED, reason="invalid_organization_id")
+        if team is None:
+            return ApiResult(CallOutcome.NOT_ATTEMPTED, reason="invalid_team_id")
+        if not _is_path_name(username):
+            return ApiResult(CallOutcome.NOT_ATTEMPTED, reason="invalid_username")
+        return self._json_call(
+            method="PUT",
+            url=f"{GITHUB_REST_BASE}/organizations/{organization:d}/team/{team:d}/memberships/{_segment(username)}",
+            body=b'{"role":"member"}',
+            deadline=self._new_deadline(),
+        )
+
+    def remove_team_member(self, *, organization_id: int | str, team_id: int | str, username: str) -> ApiResult:
+        """Remove a user from a team (Members write), attempted once. A ``404``
+        is UNKNOWN, never a confirmed removal."""
+        organization, team = _numeric_id(organization_id), _numeric_id(team_id)
+        if organization is None:
+            return ApiResult(CallOutcome.NOT_ATTEMPTED, reason="invalid_organization_id")
+        if team is None:
+            return ApiResult(CallOutcome.NOT_ATTEMPTED, reason="invalid_team_id")
+        if not _is_path_name(username):
+            return ApiResult(CallOutcome.NOT_ATTEMPTED, reason="invalid_username")
+        return self._json_call(
+            method="DELETE",
+            url=f"{GITHUB_REST_BASE}/organizations/{organization:d}/team/{team:d}/memberships/{_segment(username)}",
+            body=None,
+            deadline=self._new_deadline(),
+        )
+
+    def cancel_org_invitation(self, *, organization_login: str, invitation_id: int | str) -> ApiResult:
+        """Cancel a pending organization invitation (Members write), attempted once."""
+        if not _is_path_name(organization_login):
+            return ApiResult(CallOutcome.NOT_ATTEMPTED, reason="invalid_organization_login")
+        invitation = _numeric_id(invitation_id)
+        if invitation is None:
+            return ApiResult(CallOutcome.NOT_ATTEMPTED, reason="invalid_invitation_id")
+        return self._json_call(
+            method="DELETE",
+            url=f"{GITHUB_REST_BASE}/orgs/{_segment(organization_login)}/invitations/{invitation:d}",
+            body=None,
+            deadline=self._new_deadline(),
+        )
+
     def create_installation_access_token(
         self,
         *,
@@ -878,20 +1011,34 @@ class GitHubApiClient:
         separator = "&" if "?" in path else "?"
         url: str | None = f"{GITHUB_REST_BASE}{path}{separator}per_page={_REST_PER_PAGE}"
         items: list[Any] = []
+        started = self._monotonic()
+        pages = 0
+        max_page_bytes = 0
+
+        def result(*args: Any, **kwargs: Any) -> PaginatedResult:
+            return PaginatedResult(
+                *args,
+                **kwargs,
+                pages=pages,
+                max_page_bytes=max_page_bytes,
+                elapsed_seconds=self._monotonic() - started,
+            )
 
         for _page in range(MAX_REST_PAGES):
             if url is None:
-                return PaginatedResult(CallOutcome.SUCCESS, complete=True, items=tuple(items))
+                return result(CallOutcome.SUCCESS, complete=True, items=tuple(items))
             if not _require_trusted_url(url):
-                return PaginatedResult(
+                return result(
                     _walk_outcome(CallOutcome.NOT_ATTEMPTED, requests_issued=_page > 0),
                     complete=False,
                     items=tuple(items),
                     reason="untrusted_host",
                 )
             raw = self._attempt_with_safe_retries(method="GET", url=url, body=None, deadline=deadline)
+            pages += 1
+            max_page_bytes = max(max_page_bytes, len(raw.body or b""))
             if raw.outcome is not CallOutcome.SUCCESS:
-                return PaginatedResult(
+                return result(
                     _walk_outcome(raw.outcome, requests_issued=_page > 0),
                     complete=False,
                     items=tuple(items),
@@ -903,21 +1050,15 @@ class GitHubApiClient:
                 )
             payload = self._decode_json(raw.body)
             if payload is _MALFORMED:
-                return PaginatedResult(
-                    CallOutcome.UNKNOWN, complete=False, items=tuple(items), reason="malformed_response"
-                )
+                return result(CallOutcome.UNKNOWN, complete=False, items=tuple(items), reason="malformed_response")
             if not isinstance(payload, list):
-                return PaginatedResult(
-                    CallOutcome.UNKNOWN, complete=False, items=tuple(items), reason="malformed_response"
-                )
+                return result(CallOutcome.UNKNOWN, complete=False, items=tuple(items), reason="malformed_response")
             items.extend(payload)
             url = _parse_next_link(raw.link_header)
             if url is None:
-                return PaginatedResult(CallOutcome.SUCCESS, complete=True, items=tuple(items))
+                return result(CallOutcome.SUCCESS, complete=True, items=tuple(items))
 
-        return PaginatedResult(
-            CallOutcome.UNKNOWN, complete=False, items=tuple(items), reason="pagination_cap_exceeded"
-        )
+        return result(CallOutcome.UNKNOWN, complete=False, items=tuple(items), reason="pagination_cap_exceeded")
 
     def execute_graphql(self, *, query: str, variables: dict) -> ApiResult:
         """POST one GraphQL document.

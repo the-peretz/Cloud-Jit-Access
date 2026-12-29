@@ -44,9 +44,10 @@ membership. ``_require_human_admin`` is what actually stops them here.
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Response, status
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel
 
 from src.api import key_store
+from src.api.api_key_requests import ApiKeyCreateRequest  # noqa: F401  re-exported
 from src.api.auth import Principal, require_principal
 from src.api.errors import ApiError
 from src.api.principal import require_agent_context_allowed
@@ -56,29 +57,13 @@ from src.core.errors import NotAuthorized, NotFound
 router = APIRouter(tags=["api-keys"])
 
 
-class ApiKeyCreateRequest(BaseModel):
-    owner_email: str
-    scopes: list[str]
-
-    @field_validator("owner_email")
-    @classmethod
-    def _looks_like_an_email(cls, value: str) -> str:
-        # email_validator (pydantic.EmailStr's backing library) is not a
-        # project dependency; key_store.create_api_key already enforces
-        # "@" in owner_email server-side, so this is a cheap early check,
-        # not the authoritative one.
-        candidate = value.strip() if isinstance(value, str) else ""
-        if not candidate or "@" not in candidate:
-            raise ValueError("owner_email must be an email address")
-        return candidate
-
-
 class ApiKeyRecord(BaseModel):
     key_id: str
     owner_email: str
     scopes: list[str]
     created_at: str
     last_used: str | None = None
+    expires_at: str | None = None
     revoked: bool
 
 
@@ -91,6 +76,7 @@ class ApiKeyCreateResponse(BaseModel):
     owner_email: str
     scopes: list[str]
     created_at: str
+    expires_at: str | None = None
     api_key: str  # the plaintext credential -- shown exactly once, never recoverable
 
 
@@ -169,6 +155,7 @@ def create_key(
         owner_email=record["owner_email"],
         scopes=record["scopes"],
         created_at=record["created_at"],
+        expires_at=record.get("expires_at"),
         api_key=full_key,
     )
 

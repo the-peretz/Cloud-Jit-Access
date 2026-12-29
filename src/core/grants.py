@@ -41,13 +41,13 @@ from src.services.dynamo import (
 )
 from src.services import lane_cleanup, lane_request_store
 from src.services.grant_execution import execute_revoke_role
-from src.services.grant_reconciliation import notify_reconciliation_operators
 from src.services.notifications import (
     build_access_ended_blocks,
     format_actor_for_slack,
     format_account_label,
     resolve_account_name,
 )
+from src.services.ops_notify import notify_operators as notify_reconciliation_operators
 from src.services.providers import get_provider
 from src.services.scheduler import cancel_revocation_schedule
 from src.services.tombstones import tombstone_grant
@@ -295,8 +295,8 @@ def normalize_requester_filter(requester: str | None) -> str | None:
     every row out, producing an empty page under a non-null cursor that reads
     to a client as "you have reached the end".
 
-    This function is used ONLY for :data:`requester_filter` -- the admin-only
-    SUBSTRING filter. It must never be used to normalize
+    This function is used ONLY for :data:`requester_filter` -- the SUBSTRING
+    filter open to admins and console ``requests`` viewers. It must never be used to normalize
     :data:`requester_scope`, the authorization parameter, which is compared
     with plain ``.lower()`` inline (see the security invariant above).
     """

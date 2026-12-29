@@ -29,6 +29,7 @@ _MRKDWN_ESCAPES = {"&": "&amp;", "<": "&lt;", ">": "&gt;"}
 # Requester copy for lane-backed providers, keyed by the catalog entry's ``lane`` value. A lane with no entry gets
 # no propagation line and no unverified-email line (never another lane's text).
 _LANE_PROPAGATION_LINES = {
+    "azure": "Azure access can take a few minutes to start working.",
     "oci": "Oracle access can take about 2 minutes to start working.",
     "gcp": "Google Cloud access can take a few minutes to start working.",
 }
@@ -767,6 +768,17 @@ def send_request_superseded(client, *, slack_user_id: str, blocking_request_id: 
         ),
         client_msg_id=client_msg_id,
         mrkdwn=False,
+        unfurl_links=False,
+        unfurl_media=False,
+    )
+
+
+def send_lane_refusal_notice(client, *, slack_user_id: str, client_msg_id: str, text: str) -> None:
+    client.chat_postMessage(
+        channel=slack_user_id,
+        text=escape_mrkdwn_text(text),
+        client_msg_id=client_msg_id,
+        mrkdwn=True,
         unfurl_links=False,
         unfurl_media=False,
     )

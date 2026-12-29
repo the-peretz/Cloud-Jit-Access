@@ -83,6 +83,27 @@ def _build_clients():
     from src.github_jit.entitlement_store import EntitlementStore
     from src.github_jit.signing import GRANT_AUDIENCE, AuthorizationVerifier
 
+    from src.github_jit.org_config import parse_organizations
+
+    from src.core.flags import is_enabled
+
+    organizations = parse_organizations(os.environ["GITHUB_ORGANIZATIONS"])
+    organization_logins = {
+        organization.organization_id: organization.login for organization in organizations.organizations
+    }
+    primary_organization_id = organizations.primary.organization_id
+
+    def admit_organization(organization_id: str) -> str | None:
+        """The grant worker's org gate: None admits, a string is the refusal
+        reason. Runs before the claim (authority.consume_authorization). A
+        non-primary org is paused while github_jit.multi_org_picker is off: a
+        pre-claim refusal, ACKed like granting_disabled."""
+        if organization_id not in organization_logins:
+            return "organization_not_configured"
+        if organization_id != primary_organization_id and not is_enabled("github_jit.multi_org_picker"):
+            return "organization_paused"
+        return None
+
     region = os.environ.get("AWS_REGION")
     return {
         "config": GitHubJitConfig(clock_allowance_seconds=5, ambiguous_call_quarantine_seconds=180),
@@ -104,7 +125,8 @@ def _build_clients():
         "lambda_client": boto3.client("lambda", region_name=region),
         "scheduler_client": boto3.client("scheduler", region_name=region),
         "broker_function_name": os.environ["GITHUB_GRANT_BROKER_FUNCTION_NAME"],
-        "organization_login": os.environ["GITHUB_ORGANIZATION_LOGIN"],
+        "organization_logins": organization_logins,
+        "admit_organization": admit_organization,
         "revoke_queue_arn": os.environ["GITHUB_REVOKE_QUEUE_ARN"],
         "scheduler_role_arn": os.environ["GITHUB_EXPIRY_SCHEDULER_ROLE_ARN"],
     }

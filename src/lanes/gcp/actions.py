@@ -31,7 +31,9 @@ from src.lanes.gcp.client import DeadlinePassed, EtagConflict, GcpApiError, GcpC
 from src.lanes.gcp.policy import (
     GuardRefused,
     check_one_binding_change,
+    check_prune_one_leftover,
     entries,
+    expired_leftover_indexes,
     held,
     matches,
     tagged_indexes,
@@ -43,6 +45,11 @@ logger = logging.getLogger(__name__)
 
 # is_enabled's call-site scan resolves only literals and same-file module constants.
 _GCP_FLAG_NAME = "provider.gcp"
+#: ON: an add refused at Google's 20-bindings-per-role-and-member limit first deletes expired bot leftovers.
+_PRUNE_FLAG_NAME = "lanes.gcp_prune_expired_bindings"
+#: Only bindings expired longer ago than this are pruned: by then every removal retry ladder has finished.
+PRUNE_MIN_AGE_SECONDS = 86400
+PRUNE_MAX_PER_ADD = 5
 
 #: Whether a remove that finds nothing first writes the unchanged policy back, so an absent answer is confirmed
 #: against the live etag. Probe P6: reads reflect writes at once (10/10), so no write-back is needed.
@@ -56,9 +63,11 @@ ROLE_RE = re.compile(r"roles/[A-Za-z0-9_.]+")
 
 
 class LaneRefusal(Exception):
-    def __init__(self, error_code: str):
+    def __init__(self, error_code: str, *, pruned: int = 0):
         super().__init__(error_code)
         self.error_code = error_code
+        #: IAM bindings this add deleted before it failed; the caller cannot otherwise see them.
+        self.pruned = pruned
 
 
 class _AddRefused(Exception):
@@ -263,29 +272,81 @@ def add_member(payload: dict, *, deadline: float) -> dict:
 
     client = _client_for(deadline)
     try:
-        while True:
-            _check_deadline(deadline)
-            before = _read(client, project_id, adds=True)
-            tagged = tagged_indexes(before, request_id)
-            if not tagged:
-                after = with_binding(
-                    before, role=role, member=member.lower(), request_id=request_id, expires_epoch=expires_epoch
-                )
-                try:
-                    stored = _guarded_write(client, project_id, before, after, request_id, adds=True)
-                except EtagConflict:
-                    continue
-                stored = _bindings_ok(stored)
-                bindings = stored["bindings"]
-                indexes = tagged_indexes(stored, request_id)
-                if len(indexes) != 1 or not matches(bindings[indexes[0]], role=role, expires_epoch=expires_epoch):
-                    raise LaneRefusal(ERR_CLOUD_REJECTED)
-                return {"added": True, "member": bindings[indexes[0]]["members"][0]}
-            if len(tagged) == 1 and matches(before["bindings"][tagged[0]], role=role, expires_epoch=expires_epoch):
-                return {"added": True, "member": before["bindings"][tagged[0]]["members"][0]}
-            return {"added": False, "refused": "binding_edited"}
+        return _add_once(client, project_id, role, member, request_id, expires_epoch, deadline)
     except _AddRefused as refused:
-        return {"added": False, "refused": refused.code}
+        if refused.code != "binding_limit" or not is_enabled(_PRUNE_FLAG_NAME):
+            return {"added": False, "refused": refused.code}
+    done = [0]
+    try:
+        _prune_expired_leftovers(client, project_id, role, member, deadline, done)
+        if not done[0]:
+            return {"added": False, "refused": "binding_limit"}
+        return {**_add_once(client, project_id, role, member, request_id, expires_epoch, deadline), "pruned": done[0]}
+    except _AddRefused as refused:
+        return {"added": False, "refused": refused.code, "pruned": done[0]}
+    except LaneRefusal as refusal:
+        if done[0] and not refusal.pruned:
+            raise LaneRefusal(refusal.error_code, pruned=done[0]) from None
+        raise
+
+
+def _add_once(
+    client: GcpClient, project_id: str, role: str, member: str, request_id: str, expires_epoch: int, deadline: float
+) -> dict:
+    while True:
+        _check_deadline(deadline)
+        before = _read(client, project_id, adds=True)
+        tagged = tagged_indexes(before, request_id)
+        if not tagged:
+            after = with_binding(
+                before, role=role, member=member.lower(), request_id=request_id, expires_epoch=expires_epoch
+            )
+            try:
+                stored = _guarded_write(client, project_id, before, after, request_id, adds=True)
+            except EtagConflict:
+                continue
+            stored = _bindings_ok(stored)
+            bindings = stored["bindings"]
+            indexes = tagged_indexes(stored, request_id)
+            if len(indexes) != 1 or not matches(bindings[indexes[0]], role=role, expires_epoch=expires_epoch):
+                raise LaneRefusal(ERR_CLOUD_REJECTED)
+            return {"added": True, "member": bindings[indexes[0]]["members"][0]}
+        if len(tagged) == 1 and matches(before["bindings"][tagged[0]], role=role, expires_epoch=expires_epoch):
+            return {"added": True, "member": before["bindings"][tagged[0]]["members"][0]}
+        return {"added": False, "refused": "binding_edited"}
+
+
+def _prune_expired_leftovers(
+    client: GcpClient, project_id: str, role: str, member: str, deadline: float, done: list[int]
+) -> None:
+    """Delete up to PRUNE_MAX_PER_ADD expired bot leftovers for this role and member, one guarded write each.
+
+    Every attempt (a conflict re-read included) spends the bound, re-checks the deadline, and writes with the
+    freshly read etag; ``done[0]`` is the running count of deletions, so a concurrent change aborts the write instead of being overwritten.
+    """
+    for _ in range(PRUNE_MAX_PER_ADD):
+        _check_deadline(deadline)
+        before = _read(client, project_id)
+        now_epoch = int(time.time())
+        found = expired_leftover_indexes(
+            before, role=role, member=member, now_epoch=now_epoch, min_age_seconds=PRUNE_MIN_AGE_SECONDS
+        )
+        if not found:
+            break
+        after = without_binding(before, found[0])
+        after["version"] = REQUIRED_POLICY_VERSION
+        _google_call(
+            lambda: check_prune_one_leftover(
+                before, after, role=role, member=member, now_epoch=now_epoch, min_age_seconds=PRUNE_MIN_AGE_SECONDS
+            )
+        )
+        try:
+            _google_call(lambda: client.set_policy(project_id, after))
+        except EtagConflict:
+            continue
+        done[0] += 1
+        # Logged per write: an abort later in the loop must not hide a deletion that already happened.
+        logger.info("cloud_access.gcp.pruned_expired_binding role=%s count=%d", role, done[0])
 
 
 def remove_member(payload: dict, *, deadline: float) -> dict:

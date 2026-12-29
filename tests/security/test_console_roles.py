@@ -10,6 +10,7 @@ import pytest
 from src.security.admin_gate import AdminWriteRefused
 from src.security.console_roles import (
     ConsoleRolesInvalid,
+    _stored_form,
     diff_roles,
     levels_for,
     roles_from_document,
@@ -59,12 +60,18 @@ def human(email, **overrides):
     return dataclasses.replace(ident, **overrides)
 
 
+NO_VIEWS = {"audit": "none", "workflows": "none", "requests": "none", "sandboxes": "none"}
+ALL_VIEWS = {"audit": "read", "workflows": "read", "requests": "read", "sandboxes": "read"}
+
+
 def test_highest_level_per_area_across_roles():
+    """The map lists every area, so it grew by the four view areas on 2026-12-23."""
     assert levels_for(roles_from_document(DOC), " Dana@Example.COM ") == {
         "api_keys": "edit",
         "rules": "read",
         "scim_tokens": "none",
         "account_sync": "edit",
+        **NO_VIEWS,
     }
 
 
@@ -216,7 +223,7 @@ def test_canonicalises_members_and_drops_none_levels():
         [dict(ROLE, name="x" * 61)],
         [dict(ROLE, name="  ")],
         [dict(ROLE, description="x" * 301)],
-        [dict(ROLE, permissions={"audit": "read"})],
+        [dict(ROLE, permissions={"billing": "read"})],
         [dict(ROLE, permissions={"rules": "write"})],
         [dict(ROLE, members=["not-an-email"])],
         [dict(ROLE, members=[f"u{i}@example.com" for i in range(201)])],
@@ -232,6 +239,7 @@ def test_canonicalises_members_and_drops_none_levels():
     ],
 )
 def test_rejects_invalid(roles):
+    """``audit: read`` became valid on 2026-12-23 (view area); the unknown area example is ``billing``."""
     with pytest.raises(AdminWriteRefused) as e:
         validate_roles_payload(roles)
     assert e.value.code == "invalid_request"
@@ -314,6 +322,7 @@ def test_oversized_document_rejected():
 
 
 def test_validated_payload_round_trips_through_the_reader():
+    """The level map lists every area, so it grew by the four view areas on 2026-12-23."""
     result = validate_roles_payload(
         [
             {
@@ -331,6 +340,7 @@ def test_validated_payload_round_trips_through_the_reader():
         "rules": "none",
         "scim_tokens": "none",
         "account_sync": "none",
+        **NO_VIEWS,
     }
 
 
@@ -339,3 +349,139 @@ def test_diff_changed_id_is_remove_plus_add_and_member_change_is_not_changed():
     assert d["roles_removed"] == ["key-manager"] and d["roles_added"] == ["keys"] and d["roles_changed"] == []
     d = diff_roles([KM], [dict(KM, members=["omer@example.com"])])
     assert d["roles_changed"] == []
+
+
+# --- View-only areas -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("area", list(ALL_VIEWS))
+def test_a_view_area_at_edit_is_accepted_on_save(area):
+    [r] = validate_roles_payload([dict(ROLE, permissions={area: "edit"})])
+    assert r["permissions"] == {area: "edit"}
+
+
+def test_view_areas_at_read_are_accepted_and_none_is_dropped():
+    [r] = validate_roles_payload([dict(ROLE, permissions={**ALL_VIEWS, "audit": "none"})])
+    assert r["permissions"] == {"workflows": "read", "requests": "read", "sandboxes": "read"}
+
+
+def test_view_permissions_is_not_an_accepted_payload_key():
+    with pytest.raises(AdminWriteRefused) as e:
+        validate_roles_payload([dict(ROLE, view_permissions={"audit": "read"})])
+    assert e.value.code == "invalid_request"
+
+
+def test_the_reader_merges_view_permissions_into_permissions():
+    [role] = roles_from_document({"roles": [{**ROLE, "view_permissions": {"audit": "read"}}]})
+    assert role.permissions == {"api_keys": "edit", "audit": "read"}
+    assert levels_for([role], "dana@example.com")["audit"] == "read"
+
+
+def test_a_document_with_no_view_permissions_still_loads():
+    [role] = roles_from_document({"roles": [ROLE]})
+    assert role.permissions == {"api_keys": "edit"}
+
+
+@pytest.mark.parametrize(
+    "view",
+    [{"audit": "edit"}, {"billing": "read"}, {"rules": "read"}, {"audit": "write"}, ["audit"], None],
+)
+def test_malformed_view_permissions_are_rejected(view):
+    with pytest.raises(ConsoleRolesInvalid):
+        roles_from_document({"roles": [{**ROLE, "view_permissions": view}]})
+
+
+def test_diff_reports_a_view_only_change():
+    assert diff_roles([KM], [dict(KM, permissions={**KM["permissions"], "audit": "read"})])["roles_changed"] == [
+        "key-manager"
+    ]
+
+
+@pytest.mark.parametrize("console_roles_flag_state", ["on"], indirect=True)
+def test_a_view_grant_is_signed_as_a_read_scope(protected, console_roles_flag_state):
+    doc = {"roles": [{**ROLE, "permissions": {}, "view_permissions": {"audit": "read"}}]}
+    protected.put("console_roles", doc, expected_version=None, updated_by="admin@example.com", now=NOW)
+    out = with_console_role_scopes(human("dana@example.com"), store=protected)
+    assert {s for s in out.scopes if s.startswith("console:")} == {"console:audit:read"}
+
+
+# --- Edit on the four admin-page areas: the stored form ------------------------
+
+OLD_SETTINGS = ("api_keys", "rules", "scim_tokens", "account_sync")
+OLD_VIEWS = ("audit", "workflows", "requests", "sandboxes")
+
+
+def _released_reader(value):
+    """The stored-document rules of the release at 587fd9f2, frozen. Do not update this with the code."""
+    assert isinstance(value, dict) and isinstance(value.get("roles"), list)
+    out = []
+    for raw in value["roles"]:
+        assert isinstance(raw, dict)
+        permissions = raw.get("permissions")
+        view_permissions = raw.get("view_permissions", {})
+        assert isinstance(permissions, dict) and isinstance(raw.get("members"), list)
+        assert isinstance(view_permissions, dict)
+        for stored, allowed in ((permissions, OLD_SETTINGS), (view_permissions, OLD_VIEWS)):
+            for area, level in stored.items():
+                assert area in allowed, area
+                assert level in (("none", "read") if area in OLD_VIEWS else ("none", "read", "edit")), level
+        out.append({**permissions, **view_permissions})
+    return out
+
+
+def test_edit_on_a_view_area_is_stored_as_read_plus_edit_areas():
+    [role] = validate_roles_payload(
+        [dict(ROLE, permissions={"rules": "edit", "workflows": "edit", "requests": "edit", "audit": "read"})]
+    )
+    stored = _stored_form(role)
+    assert stored["permissions"] == {"rules": "edit"}
+    assert stored["view_permissions"] == {"workflows": "read", "requests": "read", "audit": "read"}
+    assert stored["edit_areas"] == ["requests", "workflows"]
+    [merged] = roles_from_document({"roles": [stored]})
+    assert merged.permissions == role["permissions"]
+
+
+@pytest.mark.parametrize("permissions", [{}, {"audit": "read"}, {"rules": "edit"}])
+def test_edit_areas_is_absent_when_no_view_area_is_at_edit(permissions):
+    [role] = validate_roles_payload([dict(ROLE, permissions=permissions)])
+    assert "edit_areas" not in _stored_form(role)
+
+
+def test_the_released_reader_reads_a_new_document_with_edit_as_read():
+    everything = {**dict.fromkeys(OLD_SETTINGS, "edit"), **dict.fromkeys(OLD_VIEWS, "edit")}
+    roles = validate_roles_payload([dict(ROLE, permissions=everything)])
+    [seen] = _released_reader({"roles": [_stored_form(r) for r in roles]})
+    assert seen == {**dict.fromkeys(OLD_SETTINGS, "edit"), **dict.fromkeys(OLD_VIEWS, "read")}
+
+
+@pytest.mark.parametrize(
+    "view,edit_areas",
+    [
+        ({"audit": "read"}, "audit"),
+        ({"audit": "read"}, None),
+        ({"audit": "read"}, {"audit": "edit"}),
+        ({"audit": "read"}, [1]),
+        ({"audit": "read"}, [["audit"]]),
+        ({"audit": "read"}, [{"a": 1}]),
+        ({"audit": "read"}, ["audit", "audit"]),
+        ({"audit": "read"}, ["billing"]),
+        ({}, ["requests"]),
+        ({"requests": "none"}, ["requests"]),
+        ({}, ["rules"]),
+    ],
+)
+def test_malformed_edit_areas_are_rejected(view, edit_areas):
+    with pytest.raises(ConsoleRolesInvalid):
+        roles_from_document({"roles": [{**ROLE, "view_permissions": view, "edit_areas": edit_areas}]})
+
+
+def test_edit_areas_is_not_an_accepted_payload_key():
+    with pytest.raises(AdminWriteRefused) as e:
+        validate_roles_payload([dict(ROLE, edit_areas=["requests"])])
+    assert e.value.code == "invalid_request"
+
+
+def test_diff_reports_a_read_to_edit_change():
+    before = dict(KM, permissions={"requests": "read"})
+    after = dict(KM, permissions={"requests": "edit"})
+    assert diff_roles([before], [after])["roles_changed"] == ["key-manager"]

@@ -19,6 +19,8 @@ import dataclasses
 import logging
 import os
 
+from src.github_jit.policy import GITHUB_PROVIDER
+
 logger = logging.getLogger(__name__)
 
 
@@ -54,6 +56,7 @@ class PolicyInputs:
         duration_catalog,
         group_ids: set[str] | None,
         live_group_ids: set[str],
+        approver_slack_ids: frozenset[str] = frozenset(),
     ) -> None:
         self.ruleset = ruleset
         self.workflows = workflows
@@ -61,6 +64,9 @@ class PolicyInputs:
         self.duration_catalog = duration_catalog
         self.group_ids = group_ids
         self.live_group_ids = live_group_ids
+        # Slack ids in the protected admin_users document; empty = nobody is
+        # exempt from the MCP floor (fail closed).
+        self.approver_slack_ids = approver_slack_ids
 
 
 def _denormalise(node):
@@ -87,7 +93,7 @@ def _denormalise(node):
     return node
 
 
-def load_policy_inputs(*, role: str, requester_email: str, store=None) -> PolicyInputs:
+def load_policy_inputs(*, role: str, requester_email: str, store=None, provider: str = GITHUB_PROVIDER) -> PolicyInputs:
     """Assemble the inputs for ONE evaluation, ALL from PROTECTED storage.
 
     BLOCKER 1. Until this function was rewritten, only the GitHub role mapping
@@ -129,6 +135,8 @@ def load_policy_inputs(*, role: str, requester_email: str, store=None) -> Policy
 
     ROLLOUT GATE. Three documents must be seeded before the feature is
     enabled: ``ruleset``, ``auto_approve``, and ``duration_catalog#github``.
+    Team requests read ``duration_catalog#github-team`` instead, chosen by
+    ``provider``, with no fallback between the two.
 
     ``workflows`` IS OPTIONAL *TO THIS FUNCTION* AND REQUIRED TO AUTHORING,
     and the split is worth stating precisely because it is easy to misread as
@@ -144,8 +152,9 @@ def load_policy_inputs(*, role: str, requester_email: str, store=None) -> Policy
     from src.core.duration_catalog import DurationCatalogInvalid, validate_document
     from src.core.policies import RulesetSnapshot
     from src.core.workflows import sort_workflow_records
-    from src.github_jit.policy import GITHUB_PROVIDER, PolicyBlocked
+    from src.github_jit.policy import PolicyBlocked
     from src.security.policy_authority import (
+        ADMIN_USERS_KEY,
         AUTO_APPROVE_KEY,
         DURATION_CATALOG_PREFIX,
         RULESET_KEY,
@@ -164,10 +173,10 @@ def load_policy_inputs(*, role: str, requester_email: str, store=None) -> Policy
     # VALIDATED at load, so an invalid stored row blocks here rather than
     # being interpreted differently by two consumers. ``dataclasses.replace``
     # keeps ``version``, which the audit record reports.
-    duration_catalog = store.read_optional(f"{DURATION_CATALOG_PREFIX}{GITHUB_PROVIDER}")
+    duration_catalog = store.read_optional(f"{DURATION_CATALOG_PREFIX}{provider}")
     if duration_catalog is not None:
         try:
-            validated = validate_document(GITHUB_PROVIDER, _denormalise(duration_catalog.value))
+            validated = validate_document(provider, _denormalise(duration_catalog.value))
         except DurationCatalogInvalid as error:
             raise PolicyBlocked("duration_catalog_invalid", str(error)) from error
         duration_catalog = dataclasses.replace(duration_catalog, value=validated)
@@ -225,6 +234,16 @@ def load_policy_inputs(*, role: str, requester_email: str, store=None) -> Policy
     # approval posture, which is the distinction this store exists to keep.
     auto_approve = bool(store.read(AUTO_APPROVE_KEY).value)
 
+    # The same protected document ApproverPolicy.authorize reads. Absent or
+    # not a list -> empty set -> the MCP floor applies to everyone.
+    admin_document = store.read_optional(ADMIN_USERS_KEY)
+    admin_value = admin_document.value if admin_document is not None else None
+    approver_slack_ids = (
+        frozenset(item.strip() for item in admin_value if isinstance(item, str) and item.strip())
+        if isinstance(admin_value, list)
+        else frozenset()
+    )
+
     return PolicyInputs(
         ruleset=snapshot.ruleset,
         workflows=workflows,
@@ -253,4 +272,5 @@ def load_policy_inputs(*, role: str, requester_email: str, store=None) -> Policy
         # exposure in tests/terraform/test_github_jit_deploy.py.
         group_ids=snapshot.group_ids_for(requester_email),
         live_group_ids=live_group_ids,
+        approver_slack_ids=approver_slack_ids,
     )

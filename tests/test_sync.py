@@ -404,18 +404,22 @@ class TestSyncSlackUsers:
     alongside it, and vice versa (see src.app_revoke's sync_accounts branch).
     """
 
+    @patch("src.services.sync.check_admin_destinations")
+    @patch("src.services.sync.walk_slack_members", return_value=[{"id": "U1"}])
     @patch("src.services.sync.refresh_slack_user_cache")
     @patch("src.services.sync.get_slack_client")
-    def test_sync_slack_users_delegates_to_the_resolver(self, mock_client, mock_refresh):
+    def test_sync_slack_users_delegates_to_the_resolver(self, mock_client, mock_refresh, _walk, _check):
         from src.services.sync import sync_slack_users
 
         mock_refresh.return_value = {"upserted": 3, "deleted": 1}
         assert sync_slack_users() == {"upserted": 3, "deleted": 1}
-        mock_refresh.assert_called_once_with(mock_client.return_value)
+        mock_refresh.assert_called_once_with(mock_client.return_value, members=[{"id": "U1"}])
 
+    @patch("src.services.sync.check_admin_destinations")
+    @patch("src.services.sync.walk_slack_members", return_value=[])
     @patch("src.services.sync.refresh_slack_user_cache")
     @patch("src.services.sync.get_slack_client")
-    def test_sync_slack_users_swallows_refresh_failure(self, mock_client, mock_refresh):
+    def test_sync_slack_users_swallows_refresh_failure(self, mock_client, mock_refresh, _walk, _check):
         from src.services.sync import sync_slack_users
 
         mock_refresh.side_effect = RuntimeError("slack down")

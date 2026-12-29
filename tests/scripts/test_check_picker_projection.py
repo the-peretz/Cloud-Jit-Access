@@ -30,7 +30,7 @@ def _row(account_id, name, roles, provider=PROVIDER):
 def rows():
     return [
         _row("111111111111", "Alpha Prod", [READ_ONLY]),
-        _row("222222222222", "Beta Team", [PERMANENT, READ_ONLY]),
+        _row("222222222222", "Beta Team", [PERMANENT]),
         _row("333333333333", "Gamma Missing Roles", []),
         _row("444444444444", "Delta Elsewhere", [READ_ONLY], provider="tencent"),
     ]
@@ -102,6 +102,20 @@ def test_a_permanent_marker_missing_from_the_projection_is_a_mismatch(rows):
 
     assert report.ok is False
     assert report.marker_mismatches == ["222222222222"]
+
+
+def test_a_mixed_account_carries_no_marker_and_one_is_a_mismatch(rows):
+    # Marker = every role permanent: one permanent + one time-limited role stays unmarked.
+    mixed = _row("555555555555", "Epsilon Mixed", [PERMANENT, READ_ONLY])
+    rows = rows + [mixed]
+    projection = _projection(rows)
+    assert not [e for e in projection["entries"] if e["i"] == "555555555555"][0].get("p")
+    assert check_provider(rows, projection, PROVIDER).ok is True
+
+    for entry in projection["entries"]:
+        if entry["i"] == "555555555555":
+            entry["p"] = 1
+    assert check_provider(rows, projection, PROVIDER).marker_mismatches == ["555555555555"]
 
 
 def test_a_permanent_marker_is_checked_against_the_refusal_disabled_validator(rows):

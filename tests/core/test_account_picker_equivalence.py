@@ -32,7 +32,7 @@ NAME_POOL = [
     "x" * 60,
 ]
 GENERATION = 1760169612345678
-ROLE_SHAPES = ("timed", "timed", "timed", "permanent", "missing", "over_long_label")
+ROLE_SHAPES = ("timed", "timed", "timed", "permanent", "all_permanent", "missing", "over_long_label")
 
 
 def _catalogue(count, seed):
@@ -49,6 +49,8 @@ def _catalogue(count, seed):
             roles = [{"name": "ReadAccess", "time_limited": True, "duration_hours": 4}]
             if shape == "permanent":
                 roles.append({"name": "Admin", "time_limited": False})
+            if shape == "all_permanent":
+                roles = [{"name": "Admin", "time_limited": False}]
             row["available_roles"] = roles
             if shape == "over_long_label":
                 row["account_name"] = name + "-" + "y" * 80

@@ -16,8 +16,8 @@ while paused; a NEW request or extension is a 422 with the paused copy.
 
 **The read routes.** ``GET /v1/sandbox/leases/mine`` is also human-only: an api key's
 ``owner_email`` is a registration field, not a verified identity, and keys get no lease
-operation (C3). ``GET /v1/admin/sandbox/leases`` is ``AdminPrincipal``-gated like the
-other admin reads.
+operation (C3). ``GET /v1/admin/sandbox/leases`` admits an admin or the console
+``sandboxes`` console role.
 """
 
 from __future__ import annotations
@@ -28,8 +28,7 @@ from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, Header, Path, status
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.api.auth import Principal, require_principal
-from src.api.deps import AdminPrincipal
+from src.api.auth import Principal, admin_or_role, require_principal
 from src.api.errors import ApiError
 from src.api.pagination import decode_token, encode_token
 from src.api.scopes import require_scope
@@ -227,7 +226,10 @@ def get_my_sandbox(principal: Principal = Depends(_require_sandbox_human)) -> My
     response_model=AdminSandboxLeases,
     summary="Every sandbox lease, newest first, with pool health",
 )
-def get_admin_leases(principal: AdminPrincipal, next_token: Optional[str] = None) -> AdminSandboxLeases:
+def get_admin_leases(
+    principal: Principal = Depends(admin_or_role("GET /v1/admin/sandbox/leases")),
+    next_token: Optional[str] = None,
+) -> AdminSandboxLeases:
     start_key = decode_token(next_token)
     try:
         page = leases.admin_page(start_key)

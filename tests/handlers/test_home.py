@@ -248,3 +248,26 @@ def test_handle_home_request_access_logs_and_swallows_an_unexpected_builder_erro
     client.views_open.assert_called_once()
     client.views_update.assert_not_called()
     mock_logger.exception.assert_called_once()
+
+
+TODAYS_GITHUB_LINE = "• GitHub (repository access, for your own verified GitHub identity)"
+TEAMS_GITHUB_LINE = "• GitHub (repository access or team membership, for your own verified GitHub identity)"
+
+
+def _systems_text(view):
+    return view["blocks"][2]["text"]["text"]
+
+
+def test_the_home_view_without_teams_is_unchanged():
+    assert _systems_text(build_home_view()) == (
+        f"*Supported systems*\n• Tencent Cloud\n• Alicloud\n• AWS\n{TODAYS_GITHUB_LINE}"
+    )
+
+
+def test_the_home_view_with_teams():
+    view = build_home_view(teams=True)
+    assert TEAMS_GITHUB_LINE in _systems_text(view)
+
+    view["blocks"][2]["text"]["text"] = _systems_text(view).replace(TEAMS_GITHUB_LINE, TODAYS_GITHUB_LINE)
+
+    assert view == build_home_view()

@@ -84,7 +84,7 @@ GITHUB_API_BASE = "https://api.github.com"
 GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"
 REQUEST_TIMEOUT_SECONDS = 10
 MAX_COLLABORATOR_PAGES = 50  # safety cap -- see fetch_direct_baseline
-GITHUB_API_VERSION = "2022-11-28"
+GITHUB_API_VERSION = "2026-03-10"
 
 # The project's fixed role -> API permission-string mapping (task brief
 # decision 5). Task 1 only needs this for parsing/labelling; a later task
@@ -178,19 +178,30 @@ def redact(value: str | None) -> str | None:
     return f"{prefix}***REDACTED***"
 
 
-def _get_credential() -> str | None:
+def _get_credential(organization_id: str | None = None) -> str | None:
     """Read the probe's GitHub token from SSM (Lambda-style) or a direct
     env var (local/test), mirroring ``src/config.py::_get_ssm_secret``.
-    Returns ``None`` -- never raises -- when neither is configured, so the
-    caller can produce a clean "unverified" result instead of a crash."""
-    ssm_param_name = os.environ.get("SSM_GITHUB_JIT_PROBE_TOKEN")
-    if ssm_param_name:
-        import boto3  # deferred: only needed in the Lambda/SSM path
 
-        client = boto3.client("ssm", region_name=os.environ.get("AWS_REGION", "us-east-1"))
-        response = client.get_parameter(Name=ssm_param_name, WithDecryption=True)
-        return response["Parameter"]["Value"]
-    return os.environ.get("GITHUB_JIT_PROBE_TOKEN")
+    With an ``organization_id`` the org-suffixed names are tried first
+    (``SSM_GITHUB_JIT_PROBE_TOKEN_<ORG_ID>``, then
+    ``GITHUB_JIT_PROBE_TOKEN_<ORG_ID>``), then the unsuffixed names. The
+    operator mints an installation token by hand per organization; the probe
+    holds no App key. Returns ``None`` -- never raises -- when nothing is
+    configured, so the caller can produce a clean "unverified" result."""
+    suffixes = [f"_{organization_id}"] if organization_id else []
+    suffixes.append("")
+    for suffix in suffixes:
+        ssm_param_name = os.environ.get(f"SSM_GITHUB_JIT_PROBE_TOKEN{suffix}")
+        if ssm_param_name:
+            import boto3  # deferred: only needed in the Lambda/SSM path
+
+            client = boto3.client("ssm", region_name=os.environ.get("AWS_REGION", "us-east-1"))
+            response = client.get_parameter(Name=ssm_param_name, WithDecryption=True)
+            return response["Parameter"]["Value"]
+        direct = os.environ.get(f"GITHUB_JIT_PROBE_TOKEN{suffix}")
+        if direct:
+            return direct
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -585,7 +596,7 @@ def _unverified(reason: str, detail: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(argv)
 
-    token = _get_credential()
+    token = _get_credential(args.organization_id)
     if not token:
         return _unverified(
             "no_credential",

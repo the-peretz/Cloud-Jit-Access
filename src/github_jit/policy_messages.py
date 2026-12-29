@@ -58,6 +58,41 @@ POLICY_BLOCKED_MESSAGES = {
 POLICY_BLOCKED_FALLBACK = "This request was refused ({reason})."
 
 
-def policy_blocked_message(reason: str) -> str:
+#: The team words for ``PolicyBlocked`` reasons: the repository ones speak of
+#: repositories, and their fallback shows the reason code.
+TEAM_POLICY_BLOCKED_MESSAGES = {
+    "requester_inactive": (
+        "Your directory account is no longer active, so team membership cannot be requested or "
+        "granted. If you believe this is wrong, ask an operator to check your account status in "
+        "the identity provider."
+    ),
+    "ineligible_request": (
+        "You are not eligible for membership of this team under the current access rules. "
+        "If you need it, ask an administrator to review the GitHub access rules."
+    ),
+    "duration_catalog_unconfigured": (
+        "Duration limits for GitHub teams have not been configured yet, so membership cannot be "
+        "requested. An operator needs to seed the duration catalog."
+    ),
+    "duration_catalog_invalid": (
+        "The duration catalog for GitHub teams is misconfigured, so membership cannot be "
+        "requested. An operator needs to correct it."
+    ),
+    "unknown_role": (
+        "Team membership cannot be requested just now. An operator needs to check the duration catalog for GitHub teams."
+    ),
+    "invalid_duration": "That duration can't be used. Choose one from the list.",
+    "duration_above_maximum": "That is longer than the policy allows for this team. Choose a shorter duration.",
+    # Also the text of ``TeamRefused``, which reads it from here.
+    "team_blocked": "This team can't be requested through the bot.",
+}
+
+#: The team fallback does not show the reason code.
+TEAM_POLICY_BLOCKED_FALLBACK = "This request was refused."
+
+
+def policy_blocked_message(reason: str, *, target_kind: str = "repository") -> str:
     """The requester-facing text for one ``PolicyBlocked`` reason code."""
+    if target_kind == "team":
+        return TEAM_POLICY_BLOCKED_MESSAGES.get(reason, TEAM_POLICY_BLOCKED_FALLBACK)
     return POLICY_BLOCKED_MESSAGES.get(reason) or POLICY_BLOCKED_FALLBACK.format(reason=reason)

@@ -17,12 +17,17 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from typing import Mapping
 
 from src.services import dynamo
 
 logger = logging.getLogger(__name__)
 
 LAST_USED_THROTTLE_SECONDS = 60
+
+# Every key dies this long after it was minted; a stored expires_at can only
+# shorten that, never extend it.
+API_KEY_MAX_AGE = timedelta(days=90)
 
 # Bounds the read-write race retry below. Losing the ConditionExpression race
 # twice in a row on a single request is treated as contention, not a bug --
@@ -32,6 +37,40 @@ _BUCKET_CONTENTION_RETRIES = 2
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _aware_instant(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else None
+
+
+def api_key_expires_at(record: Mapping) -> datetime | None:
+    """Effective expiry: min(stored expires_at, created_at + max age).
+
+    ``None`` means "cannot be determined" (missing/unparseable/naive
+    ``created_at`` or a present-but-unusable ``expires_at``); callers must treat
+    it as expired.
+    """
+    created = _aware_instant(record.get("created_at"))
+    if created is None:
+        return None
+    expiry = created + API_KEY_MAX_AGE
+    if record.get("expires_at") is not None:
+        stored = _aware_instant(record["expires_at"])
+        if stored is None:
+            return None
+        expiry = min(expiry, stored)
+    return expiry
+
+
+def api_key_is_expired(record: Mapping, now: datetime) -> bool:
+    expiry = api_key_expires_at(record)
+    return expiry is None or now >= expiry
 
 
 def create_api_key_record(item: dict) -> None:

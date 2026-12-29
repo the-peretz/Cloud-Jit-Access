@@ -20,7 +20,7 @@ def test_is_lane_provider():
 
 
 def test_lane_provider_ids_come_from_the_catalog():
-    assert lane_provider_ids() == ("oci", "gcp")
+    assert lane_provider_ids() == ("oci", "gcp", "azure-primary", "azure-dev", "azure-research")
 
 
 def test_lane_timing_for_oci_carries_the_oci_values():
@@ -62,9 +62,9 @@ def test_a_lane_with_no_values_module_is_refused():
     from dataclasses import replace
     from unittest.mock import patch
 
-    other = replace(lanes._get_entry("oci"), id="azure", lane="azure")
+    other = replace(lanes._get_entry("oci"), id="il", lane="il")
     with patch.object(lanes, "_get_entry", return_value=other), pytest.raises(UnknownLane):
-        lane_timing("azure")
+        lane_timing("il")
 
 
 def test_article_and_short_name():
@@ -107,9 +107,11 @@ def test_lane_modules_are_imported_statically():
     assert "importlib" not in imported
     assert "src.core.oci" in imported
     assert "src.core.gcp" in imported
+    assert "src.core.azure" in imported
     assert {m for m in imported if m.startswith("src.")} <= {
         "src.core",
         "src.core.gcp",
+        "src.core.azure",
         "src.core.oci",
         "src.core.provider_catalog",
         "src.core.provider_catalog.UnknownProvider",

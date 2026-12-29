@@ -227,16 +227,106 @@ def test_iter_users_paginates_until_total(creds):
     users = list(make_client(creds, opener).iter_users())
     assert [u["id"] for u in users] == ["user-id-1", "user-id-2", "user-id-3"]
     assert len(opener.requests) == 2
-    assert "count=500" in opener.requests[0].full_url and "startIndex=1" in opener.requests[0].full_url
+    assert "count=100" in opener.requests[0].full_url and "startIndex=1" in opener.requests[0].full_url
     assert "startIndex=3" in opener.requests[1].full_url
     assert opener.requests[0].get_method() == "GET"
     assert opener.requests[0].full_url.startswith(DOMAIN + "/admin/v1/Users?")
 
 
-def test_iter_users_stops_on_empty_page(creds):
-    empty = json.dumps({"totalResults": 9, "startIndex": 1, "Resources": []}).encode()
-    opener = FakeOpener(FakeResp(200, empty))
+def _users_body(**fields):
+    return FakeResp(200, json.dumps(fields).encode())
+
+
+def test_iter_users_requests_100_per_page(creds):
+    opener = FakeOpener(_users_body(totalResults=1, startIndex=1, Resources=[{"id": "u1"}]))
+    list(make_client(creds, opener).iter_users())
+    assert "count=100" in opener.requests[0].full_url
+
+
+def test_iter_users_empty_page_before_total_raises(creds):
+    first = _users_body(totalResults=3, startIndex=1, Resources=[{"id": "u1"}])
+    empty = _users_body(totalResults=3, startIndex=2, Resources=[])
+    with pytest.raises(OciApiError) as ei:
+        list(make_client(creds, FakeOpener(first, empty)).iter_users())
+    assert ei.value.retryable
+
+
+def test_iter_users_empty_first_page_with_nonzero_total_raises(creds):
+    opener = FakeOpener(_users_body(totalResults=9, startIndex=1, Resources=[]))
+    with pytest.raises(OciApiError) as ei:
+        list(make_client(creds, opener).iter_users())
+    assert ei.value.retryable
+
+
+def test_iter_users_missing_total_raises_before_yielding(creds):
+    opener = FakeOpener(_users_body(startIndex=1, Resources=[{"id": "u1"}]))
+    got = []
+    with pytest.raises(OciApiError) as ei:
+        for user in make_client(creds, opener).iter_users():
+            got.append(user)
+    assert ei.value.retryable and got == []
+
+
+def test_iter_users_boolean_total_raises(creds):
+    opener = FakeOpener(_users_body(totalResults=True, startIndex=1, Resources=[{"id": "u1"}]))
+    with pytest.raises(OciApiError) as ei:
+        list(make_client(creds, opener).iter_users())
+    assert ei.value.retryable
+
+
+def test_iter_users_total_shrinks_mid_walk_raises(creds):
+    first = _users_body(totalResults=101, startIndex=1, Resources=[{"id": f"u{i}"} for i in range(100)])
+    second = _users_body(totalResults=100, startIndex=101, Resources=[])
+    with pytest.raises(OciApiError) as ei:
+        list(make_client(creds, FakeOpener(first, second)).iter_users())
+    assert ei.value.retryable
+
+
+def test_iter_users_total_grows_mid_walk_raises(creds):
+    first = _users_body(totalResults=2, startIndex=1, Resources=[{"id": "u1"}])
+    second = _users_body(totalResults=3, startIndex=2, Resources=[{"id": "u2"}])
+    with pytest.raises(OciApiError) as ei:
+        list(make_client(creds, FakeOpener(first, second)).iter_users())
+    assert ei.value.retryable
+
+
+def test_iter_users_more_users_than_total_raises(creds):
+    page = _users_body(totalResults=1, startIndex=1, Resources=[{"id": "u1"}, {"id": "u2"}])
+    with pytest.raises(OciApiError) as ei:
+        list(make_client(creds, FakeOpener(page)).iter_users())
+    assert ei.value.retryable
+
+
+def test_iter_users_page_cap_raises(creds, monkeypatch):
+    from src.lanes.oci import client as client_mod
+
+    monkeypatch.setattr(client_mod, "MAX_PAGES", 2)
+    pages = [_users_body(totalResults=10, startIndex=i + 1, Resources=[{"id": f"u{i}"}]) for i in range(2)]
+    with pytest.raises(OciApiError) as ei:
+        list(make_client(creds, FakeOpener(*pages)).iter_users())
+    assert ei.value.retryable and "page cap" in str(ei.value)
+
+
+def test_iter_users_zero_total_yields_nothing(creds):
+    opener = FakeOpener(_users_body(totalResults=0, Resources=[]))
     assert list(make_client(creds, opener).iter_users()) == []
+
+
+def test_iter_users_deadline_mid_walk_raises_not_short_list(creds):
+    from src.lanes.oci.client import DeadlinePassed
+
+    now = [0.0]
+    first = _users_body(totalResults=3, startIndex=1, Resources=[{"id": "u1"}])
+
+    class Opener(FakeOpener):
+        def open(self, req, timeout=None):
+            out = super().open(req, timeout)
+            now[0] = 2000.0  # past the deadline after page 1
+            return out
+
+    c = make_client(creds, Opener(first), clock=lambda: now[0])
+    with pytest.raises(DeadlinePassed):
+        list(c.iter_users())
 
 
 def test_get_user(creds):

@@ -38,6 +38,11 @@ class TestProviderRegistry:
     def test_github_roles_are_the_five_repository_roles_in_order(self):
         assert dc.PROVIDER_ROLES["github"] == ("read", "triage", "write", "maintain", "admin")
 
+    def test_team_durations_are_a_separate_document(self):
+        value = {"member": {"maximum_hours": 168, "default_hours": 9}}
+        assert dc.validate_document("github-team", value) == value
+        assert "member" not in dc.PROVIDER_ROLES["github"]
+
     def test_an_unknown_provider_is_refused_at_validation(self):
         with pytest.raises(dc.DurationCatalogInvalid, match="unknown_provider") as raised:
             dc.validate_document("bitbucket", _github_value())
@@ -107,6 +112,38 @@ class TestValidateDocument:
     def test_an_entry_that_is_not_an_object_is_refused(self):
         with pytest.raises(dc.DurationCatalogInvalid, match="not_an_object.*read"):
             dc.validate_document("github", _github_value(read=12))
+
+
+class TestTeamDocument:
+    @pytest.mark.parametrize(
+        ("value", "reason"),
+        [
+            ({}, "missing_role"),
+            (["member"], "not_an_object"),
+            ({"member": 168}, "not_an_object"),
+            ({"member": {"maximum_hours": 168}}, "bad_hours"),
+            ({"member": {"maximum_hours": "168", "default_hours": 9}}, "bad_hours"),
+            ({"member": {"maximum_hours": 8, "default_hours": 9}}, "default_above_ceiling"),
+            (
+                {
+                    "member": {"maximum_hours": 168, "default_hours": 9},
+                    "maintainer": {"maximum_hours": 1, "default_hours": 1},
+                },
+                "unknown_role",
+            ),
+        ],
+        ids=["empty", "list", "entry_not_object", "no_default", "string_hours", "default_above", "extra_role"],
+    )
+    def test_a_bad_team_document_blocks_with_its_reason(self, value, reason):
+        with pytest.raises(dc.DurationCatalogInvalid) as raised:
+            dc.validate_document("github-team", value)
+        assert raised.value.reason == reason
+        with pytest.raises(dc.DurationCatalogBlocked, match="duration_catalog_invalid"):
+            dc.resolve("github-team", "member", _Doc(value))
+
+    def test_member_is_refused_in_the_repository_document(self):
+        with pytest.raises(dc.DurationCatalogInvalid, match="unknown_role.*member"):
+            dc.validate_document("github", _github_value(member={"maximum_hours": 168, "default_hours": 9}))
 
 
 class TestResolve:

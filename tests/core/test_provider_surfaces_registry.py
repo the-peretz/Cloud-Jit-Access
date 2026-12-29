@@ -33,7 +33,18 @@ def test_flag_on_request_surfaces_offer_aws_gov(monkeypatch):
 
     assert system_options()[-1] == {"text": {"type": "plain_text", "text": "AWS GovCloud"}, "value": "aws-gov"}
     assert _validated_provider("aws-gov") == "aws-gov"
-    assert SUPPORTED_PROVIDERS == ("tencent", "alicloud", "aws", "aws-gov", "oci", "gcp", "github")
+    assert SUPPORTED_PROVIDERS == (
+        "tencent",
+        "alicloud",
+        "aws",
+        "aws-gov",
+        "oci",
+        "gcp",
+        "azure-primary",
+        "azure-dev",
+        "azure-research",
+        "github",
+    )
     assert (
         "aws-gov" in __import__("src.api.mcp_tools", fromlist=["mcp_requestable_providers"]).mcp_requestable_providers()
     )
@@ -111,6 +122,9 @@ def test_permission_key_map_is_single_sourced():
         "aws_gov_permission_set_ids",
         "oci_group_ids",
         "gcp_role_ids",
+        "azure_primary_role_ids",
+        "azure_dev_role_ids",
+        "azure_research_role_ids",
     ]
     with (
         patch("src.handlers.modals.get_config_value", return_value={"R": True}),

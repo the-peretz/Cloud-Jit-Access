@@ -219,7 +219,21 @@ def test_the_grant_flag_is_read_by_the_authority_and_the_grant_worker():
     (before execute_grant, which also stops a token already queued)."""
     found, _ = _scan_tree()
     readers = {path for path, names in found.items() if "github_jit.grant_enabled" in names}
-    assert readers == {"src/app_github_authority.py", "src/app_github_grant.py"}
+    assert readers == {
+        "src/app_github_authority.py",
+        "src/app_github_grant.py",
+        "src/app_github_team_grant.py",
+    }
+
+
+def test_the_multi_org_flag_is_read_by_the_boundary_the_authority_and_the_grant_worker():
+    """The runtime readers of github_jit.multi_org_picker. The handler module
+    src/handlers/github_jit.py is deliberately NOT one: the boundary decides and
+    passes the answer down. Revoke, expiry, reconcile and sync never read it
+    (tests/terraform/test_multi_org_picker_flag_reach.py pins that)."""
+    found, _ = _scan_tree()
+    readers = {path for path, names in found.items() if "github_jit.multi_org_picker" in names}
+    assert readers == {"src/app_github_authority.py", "src/app_github_grant.py", "src/app_identity_boundary.py"}
 
 
 def test_the_scan_sees_attribute_calls_too():

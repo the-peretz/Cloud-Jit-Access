@@ -7,7 +7,8 @@ from src.handlers.modals import build_error_modal, build_loading_modal, update_o
 logger = logging.getLogger(__name__)
 
 
-def build_home_view() -> dict:
+def build_home_view(*, teams: bool = False) -> dict:
+    github = "repository access or team membership" if teams else "repository access"
     return {
         "type": "home",
         "blocks": [
@@ -36,7 +37,7 @@ def build_home_view() -> dict:
                     "type": "mrkdwn",
                     "text": (
                         "*Supported systems*\n• Tencent Cloud\n• Alicloud\n• AWS\n"
-                        "• GitHub (repository access, for your own verified GitHub identity)"
+                        f"• GitHub ({github}, for your own verified GitHub identity)"
                     ),
                 },
             },

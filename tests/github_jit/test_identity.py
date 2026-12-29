@@ -24,12 +24,19 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import UTC, datetime, timedelta
 
 import boto3
 import pytest
 from moto import mock_aws
-from src.github_jit.catalog import CatalogStore
+from src.github_jit.catalog import (
+    CatalogStore,
+    SnapshotLayout,
+    SnapshotNotPublished,
+    SnapshotOrganizationMismatch,
+    layouts_for,
+)
 from src.github_jit.client import GitHubApiClient
 from src.github_jit.config import GitHubJitConfig
 from src.github_jit.identity import (
@@ -49,6 +56,8 @@ TABLE_NAME = "CloudAccess-GitHubCatalog"
 ORG_ID = "1234567"
 ORG_LOGIN = "acme-test"
 NOW = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+PER_ORG = SnapshotLayout(ORG_ID)
+LAYOUTS = layouts_for(ORG_ID)
 
 
 @pytest.fixture
@@ -186,7 +195,7 @@ def test_the_query_is_scoped_to_the_configured_organization_login(config):
     """Scoped to the CONFIGURED organization by the ``organizationLogin``
     variable.
 
-    The login comes from ``GITHUB_ORGANIZATION_LOGIN`` in the handler's
+    The login comes from the ``GITHUB_ORGANIZATIONS`` entry in the handler's
     environment, NOT from the protected installation document (which supplies
     ``organization_id`` only). The login therefore selects what is asked for
     and cannot by itself prove what came back -- that is the numeric binding
@@ -228,18 +237,30 @@ def test_a_graphql_partial_response_is_not_a_complete_identity_set(config, store
     client, _ = client_for(config, partial)
 
     result = sync_identities(
-        client=client, store=store, organization_id=ORG_ID, organization_login=ORG_LOGIN, config=config, now=NOW
+        client=client,
+        store=store,
+        organization_id=ORG_ID,
+        organization_login=ORG_LOGIN,
+        config=config,
+        now=NOW,
+        layouts=LAYOUTS,
     )
 
     assert result.outcome is IdentitySyncOutcome.FAILED_INCOMPLETE
     with pytest.raises(LookupError):
-        read_identity_snapshot(store)
+        read_identity_snapshot(store, organization_id=ORG_ID)
 
 
 def test_an_interrupted_identity_sync_keeps_the_last_good_snapshot(config, store):
     good, _ = client_for(config, graphql_page([identity_node("a@corp.example", user=user_node(11, "alice"))]))
     first = sync_identities(
-        client=good, store=store, organization_id=ORG_ID, organization_login=ORG_LOGIN, config=config, now=NOW
+        client=good,
+        store=store,
+        organization_id=ORG_ID,
+        organization_login=ORG_LOGIN,
+        config=config,
+        now=NOW,
+        layouts=LAYOUTS,
     )
     assert first.outcome is IdentitySyncOutcome.PUBLISHED
 
@@ -255,10 +276,11 @@ def test_an_interrupted_identity_sync_keeps_the_last_good_snapshot(config, store
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW + timedelta(seconds=300),
+        layouts=LAYOUTS,
     )
 
     assert second.outcome is IdentitySyncOutcome.FAILED_INCOMPLETE
-    snapshot = read_identity_snapshot(store)
+    snapshot = read_identity_snapshot(store, organization_id=ORG_ID)
     assert snapshot.generation == first.generation
     assert {identity.name_id for identity in snapshot.identities} == {"a@corp.example"}
 
@@ -271,11 +293,20 @@ def test_an_interrupted_identity_sync_keeps_the_last_good_snapshot(config, store
 def test_a_mapped_identity_binds_the_corporate_identity_to_an_immutable_user_id(config, store):
     client, _ = client_for(config, graphql_page([identity_node("alice@corp.example", user=user_node(11, "alice"))]))
     sync_identities(
-        client=client, store=store, organization_id=ORG_ID, organization_login=ORG_LOGIN, config=config, now=NOW
+        client=client,
+        store=store,
+        organization_id=ORG_ID,
+        organization_login=ORG_LOGIN,
+        config=config,
+        now=NOW,
+        layouts=LAYOUTS,
     )
 
     resolved = resolve_identity_from_snapshot(
-        read_identity_snapshot(store), corporate_identity="alice@corp.example", now=NOW, config=config
+        read_identity_snapshot(store, organization_id=ORG_ID),
+        corporate_identity="alice@corp.example",
+        now=NOW,
+        config=config,
     )
 
     assert resolved.blocked_reason is None
@@ -287,11 +318,20 @@ def test_a_mapped_identity_binds_the_corporate_identity_to_an_immutable_user_id(
 def test_a_missing_mapping_blocks(config, store):
     client, _ = client_for(config, graphql_page([identity_node("alice@corp.example", user=user_node(11, "alice"))]))
     sync_identities(
-        client=client, store=store, organization_id=ORG_ID, organization_login=ORG_LOGIN, config=config, now=NOW
+        client=client,
+        store=store,
+        organization_id=ORG_ID,
+        organization_login=ORG_LOGIN,
+        config=config,
+        now=NOW,
+        layouts=LAYOUTS,
     )
 
     resolved = resolve_identity_from_snapshot(
-        read_identity_snapshot(store), corporate_identity="nobody@corp.example", now=NOW, config=config
+        read_identity_snapshot(store, organization_id=ORG_ID),
+        corporate_identity="nobody@corp.example",
+        now=NOW,
+        config=config,
     )
 
     assert resolved.blocked_reason == "identity_not_linked"
@@ -311,11 +351,20 @@ def test_a_duplicate_name_id_blocks_both_rather_than_picking_one(config, store):
         ),
     )
     sync_identities(
-        client=client, store=store, organization_id=ORG_ID, organization_login=ORG_LOGIN, config=config, now=NOW
+        client=client,
+        store=store,
+        organization_id=ORG_ID,
+        organization_login=ORG_LOGIN,
+        config=config,
+        now=NOW,
+        layouts=LAYOUTS,
     )
 
     resolved = resolve_identity_from_snapshot(
-        read_identity_snapshot(store), corporate_identity="alice@corp.example", now=NOW, config=config
+        read_identity_snapshot(store, organization_id=ORG_ID),
+        corporate_identity="alice@corp.example",
+        now=NOW,
+        config=config,
     )
 
     assert resolved.blocked_reason == "duplicate_name_id"
@@ -335,11 +384,20 @@ def test_one_user_id_on_two_identities_blocks_as_a_duplicate_user_identity(confi
         ),
     )
     sync_identities(
-        client=client, store=store, organization_id=ORG_ID, organization_login=ORG_LOGIN, config=config, now=NOW
+        client=client,
+        store=store,
+        organization_id=ORG_ID,
+        organization_login=ORG_LOGIN,
+        config=config,
+        now=NOW,
+        layouts=LAYOUTS,
     )
 
     resolved = resolve_identity_from_snapshot(
-        read_identity_snapshot(store), corporate_identity="alice@corp.example", now=NOW, config=config
+        read_identity_snapshot(store, organization_id=ORG_ID),
+        corporate_identity="alice@corp.example",
+        now=NOW,
+        config=config,
     )
 
     assert resolved.blocked_reason == "duplicate_user_identity"
@@ -351,11 +409,20 @@ def test_an_inactive_identity_with_no_linked_user_blocks(config, store):
     silently skipped into "not linked" ambiguity-free absence."""
     client, _ = client_for(config, graphql_page([identity_node("ghost@corp.example", user=None)]))
     sync_identities(
-        client=client, store=store, organization_id=ORG_ID, organization_login=ORG_LOGIN, config=config, now=NOW
+        client=client,
+        store=store,
+        organization_id=ORG_ID,
+        organization_login=ORG_LOGIN,
+        config=config,
+        now=NOW,
+        layouts=LAYOUTS,
     )
 
     resolved = resolve_identity_from_snapshot(
-        read_identity_snapshot(store), corporate_identity="ghost@corp.example", now=NOW, config=config
+        read_identity_snapshot(store, organization_id=ORG_ID),
+        corporate_identity="ghost@corp.example",
+        now=NOW,
+        config=config,
     )
 
     assert resolved.blocked_reason == "identity_inactive"
@@ -365,12 +432,21 @@ def test_an_inactive_identity_with_no_linked_user_blocks(config, store):
 def test_an_identity_with_no_name_id_blocks(config, store):
     client, _ = client_for(config, graphql_page([identity_node(None, user=user_node(11, "alice"))]))
     result = sync_identities(
-        client=client, store=store, organization_id=ORG_ID, organization_login=ORG_LOGIN, config=config, now=NOW
+        client=client,
+        store=store,
+        organization_id=ORG_ID,
+        organization_login=ORG_LOGIN,
+        config=config,
+        now=NOW,
+        layouts=LAYOUTS,
     )
     assert result.outcome is IdentitySyncOutcome.PUBLISHED
 
     resolved = resolve_identity_from_snapshot(
-        read_identity_snapshot(store), corporate_identity="alice@corp.example", now=NOW, config=config
+        read_identity_snapshot(store, organization_id=ORG_ID),
+        corporate_identity="alice@corp.example",
+        now=NOW,
+        config=config,
     )
 
     assert resolved.blocked_reason == "identity_not_linked"
@@ -389,12 +465,18 @@ def test_no_saml_provider_publishes_a_set_that_blocks_everyone_actionably(config
     client, _ = client_for(config, no_provider)
 
     result = sync_identities(
-        client=client, store=store, organization_id=ORG_ID, organization_login=ORG_LOGIN, config=config, now=NOW
+        client=client,
+        store=store,
+        organization_id=ORG_ID,
+        organization_login=ORG_LOGIN,
+        config=config,
+        now=NOW,
+        layouts=LAYOUTS,
     )
 
     assert result.outcome is IdentitySyncOutcome.NO_SAML_PROVIDER
     with pytest.raises(LookupError):
-        read_identity_snapshot(store)
+        read_identity_snapshot(store, organization_id=ORG_ID)
 
 
 def test_a_stale_snapshot_blocks_resolution(config, store):
@@ -402,9 +484,15 @@ def test_a_stale_snapshot_blocks_resolution(config, store):
     ``picker_cache_max_age_seconds``, read from config."""
     client, _ = client_for(config, graphql_page([identity_node("alice@corp.example", user=user_node(11, "alice"))]))
     sync_identities(
-        client=client, store=store, organization_id=ORG_ID, organization_login=ORG_LOGIN, config=config, now=NOW
+        client=client,
+        store=store,
+        organization_id=ORG_ID,
+        organization_login=ORG_LOGIN,
+        config=config,
+        now=NOW,
+        layouts=LAYOUTS,
     )
-    snapshot = read_identity_snapshot(store)
+    snapshot = read_identity_snapshot(store, organization_id=ORG_ID)
 
     too_old = NOW + timedelta(seconds=config.picker_cache_max_age_seconds + 1)
     resolved = resolve_identity_from_snapshot(
@@ -421,11 +509,20 @@ def test_resolution_is_an_exact_name_id_match_with_no_normalization(config, stor
     case or domain difference here would answer that question by assumption."""
     client, _ = client_for(config, graphql_page([identity_node("Alice@Corp.Example", user=user_node(11, "alice"))]))
     sync_identities(
-        client=client, store=store, organization_id=ORG_ID, organization_login=ORG_LOGIN, config=config, now=NOW
+        client=client,
+        store=store,
+        organization_id=ORG_ID,
+        organization_login=ORG_LOGIN,
+        config=config,
+        now=NOW,
+        layouts=LAYOUTS,
     )
 
     resolved = resolve_identity_from_snapshot(
-        read_identity_snapshot(store), corporate_identity="alice@corp.example", now=NOW, config=config
+        read_identity_snapshot(store, organization_id=ORG_ID),
+        corporate_identity="alice@corp.example",
+        now=NOW,
+        config=config,
     )
 
     assert resolved.blocked_reason == "identity_not_linked"
@@ -532,6 +629,7 @@ def test_an_identity_staging_failure_keeps_the_last_good_snapshot(config, store)
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
     assert first.outcome is IdentitySyncOutcome.PUBLISHED
 
@@ -551,12 +649,14 @@ def test_an_identity_staging_failure_keeps_the_last_good_snapshot(config, store)
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW + timedelta(minutes=5),
+        layouts=LAYOUTS,
     )
 
     assert result.outcome is IdentitySyncOutcome.FAILED_PUBLICATION
     assert result.reason == "staging_incomplete"
-    assert len(calls) == 5, "the retry budget was not spent before abandoning the staging"
-    snapshot = read_identity_snapshot(store)
+    # Each layout (per-org, then legacy) spends its own retry budget.
+    assert len(calls) == 5 * len(LAYOUTS), "the retry budget was not spent before abandoning the staging"
+    snapshot = read_identity_snapshot(store, organization_id=ORG_ID)
     assert [identity.name_id for identity in snapshot.identities] == ["alice@corp.example"], (
         "the last good identity snapshot was disturbed by a failed staging"
     )
@@ -580,6 +680,7 @@ def test_an_empty_identity_enumeration_does_not_overwrite_a_good_snapshot(config
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW,
+        layouts=LAYOUTS,
     )
     assert first.outcome is IdentitySyncOutcome.PUBLISHED
 
@@ -591,11 +692,14 @@ def test_an_empty_identity_enumeration_does_not_overwrite_a_good_snapshot(config
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW + timedelta(minutes=5),
+        layouts=LAYOUTS,
     )
 
     assert result.outcome is IdentitySyncOutcome.FAILED_PUBLICATION
     assert result.reason == "empty_enumeration_would_overwrite"
-    assert [identity.name_id for identity in read_identity_snapshot(store).identities] == ["alice@corp.example"]
+    assert [identity.name_id for identity in read_identity_snapshot(store, organization_id=ORG_ID).identities] == [
+        "alice@corp.example"
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -723,10 +827,16 @@ def test_a_mismatched_organization_does_not_publish_and_keeps_the_last_good_snap
     """
     good, _ = client_for(config, graphql_page([identity_node("a@corp.example", user=user_node(11, "alice"))]))
     first = sync_identities(
-        client=good, store=store, organization_id=ORG_ID, organization_login=ORG_LOGIN, config=config, now=NOW
+        client=good,
+        store=store,
+        organization_id=ORG_ID,
+        organization_login=ORG_LOGIN,
+        config=config,
+        now=NOW,
+        layouts=LAYOUTS,
     )
     assert first.outcome is IdentitySyncOutcome.PUBLISHED
-    pointer_before = store.read_pointer("IDENTITY")
+    pointer_before = store.read_pointer("IDENTITY", layout=PER_ORG)
 
     mismatched, _ = client_for(
         config,
@@ -742,14 +852,17 @@ def test_a_mismatched_organization_does_not_publish_and_keeps_the_last_good_snap
         organization_login=ORG_LOGIN,
         config=config,
         now=NOW + timedelta(seconds=300),
+        layouts=LAYOUTS,
     )
 
     assert second.outcome is IdentitySyncOutcome.FAILED_INCOMPLETE
     assert second.reason == "organization_login_mismatch"
-    assert store.read_pointer("IDENTITY") == pointer_before, "the pointer moved on a mismatched organization"
-    snapshot = read_identity_snapshot(store)
+    assert store.read_pointer("IDENTITY", layout=PER_ORG) == pointer_before, (
+        "the pointer moved on a mismatched organization"
+    )
+    snapshot = read_identity_snapshot(store, organization_id=ORG_ID)
     assert {identity.name_id for identity in snapshot.identities} == {"a@corp.example"}
-    status = store.read_status("IDENTITY")
+    status = store.read_status("IDENTITY", layout=PER_ORG)
     assert status["last_failure_reason"] == "organization_login_mismatch"
     assert int(status["last_success_generation"]) == first.generation
 
@@ -785,3 +898,358 @@ def test_the_saml_query_pages_at_100_and_is_read_only():
     assert "first: 100" in doc
     assert "first: 25" not in doc
     assert "mutation" not in doc.lower()
+
+
+# ---------------------------------------------------------------------------
+# Growth fix (2026-12-09): identity snapshots are pruned like catalog ones
+# ---------------------------------------------------------------------------
+
+
+def _identity_sync_n_times(config, store, n: int, *, start=NOW):
+    """``n`` successive successful identity syncs five minutes apart, each with
+    one distinct identity so every generation is individually identifiable."""
+    results = []
+    for i in range(n):
+        client, _ = client_for(
+            config, graphql_page([identity_node(f"user{i + 1}@corp.example", user=user_node(i + 1, f"user{i + 1}"))])
+        )
+        result = sync_identities(
+            client=client,
+            store=store,
+            organization_id=ORG_ID,
+            organization_login=ORG_LOGIN,
+            config=config,
+            now=start + timedelta(minutes=5 * i),
+            layouts=LAYOUTS,
+        )
+        assert result.outcome is IdentitySyncOutcome.PUBLISHED, result
+        results.append(result)
+    return results
+
+
+def _rows_by_prefix(store, generation: int, prefix: str) -> int:
+    return len(store.query_generation(layout=PER_ORG, generation=generation, sk_prefix=prefix))
+
+
+def test_old_identity_generations_are_pruned_after_a_new_snapshot_publishes(config, store):
+    results = _identity_sync_n_times(config, store, 4)
+
+    assert _rows_by_prefix(store, results[0].generation, "IDENTITY#") == 0
+    for kept in results[1:]:
+        assert _rows_by_prefix(store, kept.generation, "IDENTITY#") == 1
+
+
+def test_the_identity_pointer_carries_its_retained_generations(config, store):
+    results = _identity_sync_n_times(config, store, 4)
+
+    pointer = store.read_pointer("IDENTITY", layout=PER_ORG)
+    assert int(pointer["generation"]) == results[3].generation
+    assert [int(g) for g in pointer["previous_generations"]] == [results[2].generation, results[1].generation]
+
+
+def test_identity_prune_leaves_catalog_rows_in_a_shared_generation(config, store):
+    """Both lanes derive the generation from the same ``now``, so they share a
+    ``SNAPSHOT#<gen>`` partition. The identity prune must delete only its own
+    ``IDENTITY#`` sort keys."""
+    from src.github_jit.catalog import CatalogSyncOutcome, sync_catalog
+
+    from tests.github_jit.test_catalog import repo_payload
+
+    generations = []
+    for i in range(4):
+        now = NOW + timedelta(minutes=5 * i)
+        catalog_client, _ = client_for(config, json_response(200, [repo_payload(i + 1, f"repo{i + 1}")]))
+        catalog = sync_catalog(
+            token_can_administer=True,
+            client=catalog_client,
+            store=store,
+            organization_id=ORG_ID,
+            organization_login=ORG_LOGIN,
+            config=config,
+            now=now,
+            layouts=LAYOUTS,
+        )
+        assert catalog.outcome is CatalogSyncOutcome.PUBLISHED
+        identity_client, _ = client_for(
+            config, graphql_page([identity_node(f"u{i}@corp.example", user=user_node(i + 1, f"u{i}"))])
+        )
+        identity = sync_identities(
+            client=identity_client,
+            store=store,
+            organization_id=ORG_ID,
+            organization_login=ORG_LOGIN,
+            config=config,
+            now=now,
+            layouts=LAYOUTS,
+        )
+        assert identity.outcome is IdentitySyncOutcome.PUBLISHED
+        assert identity.generation == catalog.generation
+        generations.append(catalog.generation)
+
+    catalog_pointer = store.read_pointer("CATALOG", layout=PER_ORG)
+    listed = [int(catalog_pointer["generation"])] + [int(g) for g in catalog_pointer["previous_generations"]]
+    assert listed
+    for generation in listed:
+        assert _rows_by_prefix(store, generation, "REPO#") == 1, f"catalog rows of {generation} were deleted"
+
+
+def test_a_reader_sees_a_complete_identity_snapshot_after_publish_and_prune(config, store):
+    results = _identity_sync_n_times(config, store, 5)
+
+    snapshot = read_identity_snapshot(store, organization_id=ORG_ID)
+
+    assert snapshot.generation == results[-1].generation
+    assert [i.name_id for i in snapshot.identities] == ["user5@corp.example"]
+    assert _rows_by_prefix(store, results[0].generation, "IDENTITY#") == 0, "nothing was pruned"
+
+
+def test_an_identity_prune_failure_does_not_fail_the_sync(config, store, caplog, monkeypatch):
+    calls = []
+
+    def boom(*, layout, generation, sk_prefix):
+        calls.append((generation, sk_prefix))
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(store, "delete_generation_rows", boom)
+
+    with caplog.at_level(logging.ERROR):
+        results = _identity_sync_n_times(config, store, 4)
+
+    assert calls, "no prune was attempted -- this test would pass with no prune path"
+    assert results[-1].outcome is IdentitySyncOutcome.PUBLISHED
+    assert "github_jit.identity.prune_failed" in caplog.text
+    assert read_identity_snapshot(store, organization_id=ORG_ID).generation == results[-1].generation
+
+
+def test_a_pointer_written_before_this_change_prunes_nothing_on_its_first_run(config, store, monkeypatch):
+    """Production today: the identity pointer has NO ``previous_generations``.
+    The first run must read that as 'nothing to prune yet', never as 'prune
+    everything but current'."""
+    first = _identity_sync_n_times(config, store, 1)[0]
+    # Strip the new attribute to reproduce the pre-change pointer exactly.
+    store.table.update_item(
+        Key={"pk": "CURRENT", "sk": "IDENTITY#1234567"}, UpdateExpression="REMOVE previous_generations"
+    )
+    assert "previous_generations" not in store.read_pointer("IDENTITY", layout=PER_ORG)
+
+    deleted = []
+    real = store.delete_generation_rows
+    monkeypatch.setattr(store, "delete_generation_rows", lambda **kw: deleted.append(kw["generation"]) or real(**kw))
+    client, _ = client_for(config, graphql_page([identity_node("next@corp.example", user=user_node(9, "next"))]))
+    second = sync_identities(
+        client=client,
+        store=store,
+        organization_id=ORG_ID,
+        organization_login=ORG_LOGIN,
+        config=config,
+        now=NOW + timedelta(minutes=5),
+        layouts=LAYOUTS,
+    )
+
+    assert second.outcome is IdentitySyncOutcome.PUBLISHED
+    assert deleted == []
+    assert _rows_by_prefix(store, first.generation, "IDENTITY#") == 1, "the previous generation was pruned"
+    pointer = store.read_pointer("IDENTITY", layout=PER_ORG)
+    assert [int(g) for g in pointer["previous_generations"]] == [first.generation]
+
+
+# ---------------------------------------------------------------------------
+# Per-organization keys (second-org task 3)
+# ---------------------------------------------------------------------------
+
+OTHER_ID = "100000002"
+OTHER_LOGIN = "acme-playground"
+
+
+def _sync_org_identities(config, store, *, org_id, org_login, nodes, now=NOW):
+    client, _ = client_for(config, graphql_page(nodes, organization_database_id=int(org_id)))
+    return sync_identities(
+        client=client,
+        store=store,
+        organization_id=org_id,
+        organization_login=org_login,
+        config=config,
+        now=now,
+        layouts=layouts_for(org_id),
+    )
+
+
+def _legacy_only_identities(store, org_id=ORG_ID) -> None:
+    layout = SnapshotLayout(org_id, legacy=True)
+    generation = store.next_generation(now=NOW)
+    identity = VerifiedIdentity(
+        name_id="a@corp.example",
+        guid="g1",
+        github_user_id="11",
+        github_node_id="U_n",
+        github_login="alice",
+        active=True,
+    )
+    assert store.stage_items(items=[identity.to_item(layout=layout, generation=generation)])
+    assert store.publish_pointer(layout=layout, kind="IDENTITY", generation=generation, item_count=1, published_at=NOW)
+
+
+def test_an_identity_sync_publishes_the_per_org_key_shape(config, store):
+    result = _sync_org_identities(
+        config,
+        store,
+        org_id=ORG_ID,
+        org_login=ORG_LOGIN,
+        nodes=[identity_node("a@example.test", user=user_node(11, "alice"))],
+    )
+    assert result.outcome is IdentitySyncOutcome.PUBLISHED
+    table = store.table
+
+    pointer = table.get_item(Key={"pk": "CURRENT", "sk": f"IDENTITY#{ORG_ID}"})["Item"]
+    assert pointer["organization_id"] == ORG_ID
+    assert int(pointer["generation"]) == result.generation
+    assert _rows_by_prefix(store, result.generation, "IDENTITY#") == 1
+    assert table.get_item(Key={"pk": "STATUS", "sk": f"IDENTITY#{ORG_ID}"}).get("Item")
+
+
+def test_a_non_primary_identity_sync_writes_no_legacy_key(config, store):
+    result = _sync_org_identities(
+        config,
+        store,
+        org_id=OTHER_ID,
+        org_login=OTHER_LOGIN,
+        nodes=[identity_node("b@corp.example", user=user_node(22, "bob"))],
+    )
+    assert result.outcome is IdentitySyncOutcome.PUBLISHED
+
+    assert store.table.get_item(Key={"pk": "CURRENT", "sk": "IDENTITY"}).get("Item") is None
+    assert store.table.get_item(Key={"pk": "STATUS", "sk": "IDENTITY"}).get("Item") is None
+
+
+def test_a_legacy_only_identity_pointer_names_nobody_for_any_org(store):
+    _legacy_only_identities(store)
+
+    for org_id in (ORG_ID, OTHER_ID):
+        with pytest.raises(SnapshotNotPublished):
+            read_identity_snapshot(store, organization_id=org_id)
+
+
+def test_the_identity_per_org_pointer_wins_over_legacy(config, store):
+    _legacy_only_identities(store)
+    _sync_org_identities(
+        config,
+        store,
+        org_id=ORG_ID,
+        org_login=ORG_LOGIN,
+        nodes=[identity_node("new@corp.example", user=user_node(33, "carol"))],
+        now=NOW + timedelta(minutes=5),
+    )
+
+    snapshot = read_identity_snapshot(store, organization_id=ORG_ID)
+
+    assert [i.name_id for i in snapshot.identities] == ["new@corp.example"]
+
+
+def test_two_orgs_identities_are_never_unioned(config, store):
+    _sync_org_identities(
+        config,
+        store,
+        org_id=ORG_ID,
+        org_login=ORG_LOGIN,
+        nodes=[identity_node("a@corp.example", user=user_node(11, "alice"))],
+    )
+    _sync_org_identities(
+        config,
+        store,
+        org_id=OTHER_ID,
+        org_login=OTHER_LOGIN,
+        nodes=[identity_node("a@corp.example", user=user_node(99, "alice-pg"))],
+    )
+
+    first = read_identity_snapshot(store, organization_id=ORG_ID)
+    second = read_identity_snapshot(store, organization_id=OTHER_ID)
+
+    assert [i.github_user_id for i in first.identities] == ["11"]
+    assert [i.github_user_id for i in second.identities] == ["99"]
+
+
+def test_a_short_per_org_identity_generation_raises_and_does_not_fall_back(store):
+    _legacy_only_identities(store)
+    layout = SnapshotLayout(ORG_ID)
+    generation = store.next_generation(now=NOW + timedelta(minutes=5))
+    assert store.publish_pointer(layout=layout, kind="IDENTITY", generation=generation, item_count=3, published_at=NOW)
+
+    with pytest.raises(LookupError) as raised:
+        read_identity_snapshot(store, organization_id=ORG_ID)
+
+    assert not isinstance(raised.value, SnapshotNotPublished)
+
+
+def test_an_identity_pointer_naming_another_org_raises_mismatch(store):
+    store.table.put_item(
+        Item={
+            "pk": "CURRENT",
+            "sk": f"IDENTITY#{ORG_ID}",
+            "generation": 1,
+            "item_count": 0,
+            "organization_id": OTHER_ID,
+            "published_at": NOW.isoformat(),
+        }
+    )
+
+    with pytest.raises(SnapshotOrganizationMismatch):
+        read_identity_snapshot(store, organization_id=ORG_ID)
+
+
+def _empty_identity_sync(config, store):
+    client, _ = client_for(config, graphql_page([]))
+    return sync_identities(
+        client=client,
+        store=store,
+        organization_id=ORG_ID,
+        organization_login=ORG_LOGIN,
+        config=config,
+        now=NOW + timedelta(minutes=5),
+        layouts=layouts_for(ORG_ID),
+    )
+
+
+def test_a_first_empty_identity_sync_publishes_over_a_same_org_legacy_only_pointer(config, store):
+    _legacy_only_identities(store)
+
+    result = _empty_identity_sync(config, store)
+
+    assert result.outcome is IdentitySyncOutcome.PUBLISHED
+    assert read_identity_snapshot(store, organization_id=ORG_ID).identities == ()
+
+
+def test_a_legacy_identity_pointer_naming_another_org_does_not_guard(config, store):
+    _legacy_only_identities(store, org_id=OTHER_ID)
+
+    result = _empty_identity_sync(config, store)
+
+    assert result.outcome is IdentitySyncOutcome.PUBLISHED
+
+
+# ---------------------------------------------------------------------------
+# Contract release 1: the single-org layout is frozen, never written or read
+# ---------------------------------------------------------------------------
+
+
+def test_a_primary_identity_sync_writes_no_legacy_key(config, store):
+    result = _sync_org_identities(
+        config,
+        store,
+        org_id=ORG_ID,
+        org_login=ORG_LOGIN,
+        nodes=[identity_node("a@corp.example", user=user_node(11, "alice"))],
+    )
+    assert result.outcome is IdentitySyncOutcome.PUBLISHED
+
+    items = store.table.scan(ConsistentRead=True)["Items"]
+    assert [i for i in items if i["pk"] == "CURRENT" and i["sk"] == "IDENTITY"] == []
+    assert [i["pk"] for i in items if re.fullmatch(r"SNAPSHOT#\d+", i["pk"])] == []
+    assert [i for i in items if i["pk"] == "STATUS" and i["sk"] == "IDENTITY"] == []
+    assert store.table.get_item(Key={"pk": "CURRENT", "sk": f"IDENTITY#{ORG_ID}"}).get("Item")
+
+
+def test_a_legacy_only_identity_pointer_is_not_served(store):
+    _legacy_only_identities(store)
+
+    with pytest.raises(SnapshotNotPublished):
+        read_identity_snapshot(store, organization_id=ORG_ID)

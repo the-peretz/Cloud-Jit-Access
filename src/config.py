@@ -1,6 +1,10 @@
 import os
 import logging
+import threading
+import time
+
 import boto3
+from botocore.config import Config
 
 logger = logging.getLogger(__name__)
 
@@ -36,12 +40,13 @@ TABLE_MAP = {
     # under an operator's own credentials.
     "kill_switches": "KILL_SWITCHES_TABLE",
     # GitHub JIT protected storage (infrastructure/terraform/github_jit.tf).
-    # These four are NOT public-writable: only the private GitHub authority,
+    # These are NOT public-writable: only the private GitHub authority,
     # worker and sync roles hold write grants on them (design section 3).
     "github_authority": "GITHUB_AUTHORITY_TABLE",
     "github_authority_audit": "GITHUB_AUTHORITY_AUDIT_TABLE",
     "github_entitlements": "GITHUB_ENTITLEMENTS_TABLE",
     "github_catalog": "GITHUB_CATALOG_TABLE",
+    "github_team_entitlements": "GITHUB_TEAM_ENTITLEMENTS_TABLE",
     # AWS sandbox lease lane (infrastructure/terraform/dynamodb.tf).
     "sandbox_leases": "SANDBOX_LEASES_TABLE",
     # Oracle Cloud de-provision markers (infrastructure/terraform/dynamodb.tf).
@@ -78,10 +83,50 @@ TABLE_DEFAULTS = {
     "github_authority_audit": "CloudAccess-GitHubAuthorityAudit",
     "github_entitlements": "CloudAccess-GitHubEntitlements",
     "github_catalog": "CloudAccess-GitHubCatalog",
+    "github_team_entitlements": "CloudAccess-GitHubTeamEntitlements",
     "sandbox_leases": "CloudAccess-SandboxLeases",
     "deprovision_markers": "CloudAccess-DeprovisionMarkers",
     "lane_baselines": "CloudAccess-LaneBaselines",
 }
+
+
+SSM_SECRET_TTL_SECONDS: int = 300
+CREDENTIAL_REFRESH_MIN_INTERVAL_SECONDS: int = 60
+
+# Only these parameters are cached: the Tencent/Alicloud API credentials and
+# their companion ids. Everything else (OCI, JumpCloud, aws-gov, Slack) is read
+# fresh, as before.
+CACHED_SSM_PARAM_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "SSM_TENCENT_SECRET_ID",
+        "SSM_TENCENT_SECRET_KEY",
+        "SSM_TENCENT_ZONE_ID",
+        "SSM_ALICLOUD_ACCESS_KEY_ID",
+        "SSM_ALICLOUD_ACCESS_KEY_SECRET",
+        "SSM_ALICLOUD_DIRECTORY_ID",
+    }
+)
+
+_SLACK_SECRET_PARAMS = {
+    "SLACK_SIGNING_SECRET": ("SSM_SLACK_SIGNING_SECRET", "SLACK_SIGNING_SECRET"),
+    "SLACK_BOT_TOKEN": ("SSM_SLACK_BOT_TOKEN", "SLACK_BOT_TOKEN"),
+}
+_SLACK_LOG_SOURCE = {"SLACK_SIGNING_SECRET": "slack_signing_secret", "SLACK_BOT_TOKEN": "slack_bot_token"}
+
+# Injected as a module attribute so tests can patch the clock.
+_monotonic = time.monotonic
+
+# param path -> (value, expiry on _monotonic()); gate key -> last grant time.
+# One lock guards both.
+_ssm_cache: dict[str, tuple[str, float]] = {}
+_gate_stamps: dict[str, float] = {}
+_cache_lock = threading.Lock()
+
+
+def _read_ssm_parameter(name: str, client_config: Config) -> str:
+    client = boto3.client("ssm", region_name=os.environ.get("AWS_REGION", "us-east-1"), config=client_config)
+    response = client.get_parameter(Name=name, WithDecryption=True)
+    return response["Parameter"]["Value"]
 
 
 def _get_ssm_secret(param_name_env_var: str, direct_env_var: str) -> str:
@@ -104,19 +149,102 @@ def _get_ssm_secret(param_name_env_var: str, direct_env_var: str) -> str:
     ``total_max_attempts = N + 1`` internally, so ``"max_attempts": 3`` would
     actually mean 4 TOTAL attempts, one more than intended. ``total_max_attempts``
     is the only key that sets an exact total.
-    """
-    from botocore.config import Config
 
+    Names in CACHED_SSM_PARAM_ENV_VARS are cached for SSM_SECRET_TTL_SECONDS so
+    a rotated credential heals without a redeploy; ``invalidate_ssm_secrets``
+    drops them early. A failed read caches nothing.
+    """
     ssm_param_name = os.environ.get(param_name_env_var)
-    if ssm_param_name:
-        client = boto3.client(
-            "ssm",
-            region_name=os.environ.get("AWS_REGION", "us-east-1"),
-            config=Config(connect_timeout=2, read_timeout=5, retries={"mode": "standard", "total_max_attempts": 3}),
+    if not ssm_param_name:
+        return os.environ[direct_env_var]
+
+    cacheable = param_name_env_var in CACHED_SSM_PARAM_ENV_VARS
+    if cacheable:
+        with _cache_lock:
+            hit = _ssm_cache.get(ssm_param_name)
+            if hit is not None and _monotonic() < hit[1]:
+                return hit[0]
+
+    value = _read_ssm_parameter(
+        ssm_param_name,
+        Config(connect_timeout=2, read_timeout=5, retries={"mode": "standard", "total_max_attempts": 3}),
+    )
+    if cacheable:
+        with _cache_lock:
+            _ssm_cache[ssm_param_name] = (value, _monotonic() + SSM_SECRET_TTL_SECONDS)
+    return value
+
+
+def _grant_gate(gate_key: str) -> bool:
+    """Record a grant and return True unless ``gate_key`` was granted too recently. Caller holds the lock."""
+    now = _monotonic()
+    last = _gate_stamps.get(gate_key)
+    if last is not None and now - last < CREDENTIAL_REFRESH_MIN_INTERVAL_SECONDS:
+        return False
+    _gate_stamps[gate_key] = now
+    return True
+
+
+def invalidate_ssm_secrets(gate_key: str, *param_env_vars: str) -> bool:
+    """Drop the cached values of the listed SSM param env vars, at most once per gate window.
+
+    Returns False (dropping nothing) if ``gate_key`` was granted less than
+    CREDENTIAL_REFRESH_MIN_INTERVAL_SECONDS ago, bounding SSM reads under a
+    burst of authentication failures. Names whose env var is unset (direct-env
+    mode) are skipped; the gate still applies.
+    """
+    with _cache_lock:
+        if not _grant_gate(gate_key):
+            return False
+        for env_var in param_env_vars:
+            path = os.environ.get(env_var)
+            if path:
+                _ssm_cache.pop(path, None)
+        return True
+
+
+def refresh_slack_secret(key: str) -> bool:
+    """Re-read ONE Slack secret and replace the process cache with a new dict.
+
+    Returns True when the read succeeded (whether or not the value changed; the
+    caller compares), False when gated or when the read failed (cache kept).
+    """
+    if key not in _SLACK_SECRET_PARAMS:
+        raise ValueError(f"unsupported Slack secret: {key!r}")
+    global _slack_config_cache
+    source = _SLACK_LOG_SOURCE[key]
+    with _cache_lock:
+        allowed = _grant_gate("slack:" + key)
+    if not allowed:
+        logger.warning("credential_refresh source=%s outcome=rate_limited", source)
+        return False
+    if _slack_config_cache is None:
+        get_slack_config()
+    param_env_var, direct_env_var = _SLACK_SECRET_PARAMS[key]
+    try:
+        path = os.environ.get(param_env_var)
+        if path:
+            # Inlined bounded config: src.config must not import src.security.
+            value = _read_ssm_parameter(
+                path,
+                Config(connect_timeout=0.5, read_timeout=1.0, retries={"mode": "standard", "total_max_attempts": 1}),
+            )
+        else:
+            value = os.environ[direct_env_var]
+    except Exception as exc:
+        logger.warning(
+            "credential_refresh source=%s outcome=read_failed exception_class=%s", source, type(exc).__name__
         )
-        response = client.get_parameter(Name=ssm_param_name, WithDecryption=True)
-        return response["Parameter"]["Value"]
-    return os.environ[direct_env_var]
+        return False
+    _slack_config_cache = {**_slack_config_cache, key: value}
+    return True
+
+
+def clear_secret_caches() -> None:
+    """Drop the SSM TTL cache and all gate stamps. Used in tests."""
+    with _cache_lock:
+        _ssm_cache.clear()
+        _gate_stamps.clear()
 
 
 def get_config() -> dict:
@@ -178,3 +306,4 @@ def reset_config():
     global _config_cache, _slack_config_cache
     _config_cache = None
     _slack_config_cache = None
+    clear_secret_caches()

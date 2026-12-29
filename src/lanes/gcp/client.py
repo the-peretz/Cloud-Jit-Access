@@ -160,6 +160,12 @@ def _error_fields(body: bytes) -> tuple[str, str | None]:
     return message if isinstance(message, str) else "", reason
 
 
+def _log_reason(reason: str | None) -> str:
+    if not reason:
+        return "none"
+    return re.sub(r"[^A-Za-z0-9_.-]", "?", reason)[:64]
+
+
 def _check_project(project_id: str) -> str:
     if not isinstance(project_id, str) or _PROJECT_ID.fullmatch(project_id) is None:
         raise ValueError("malformed project id")
@@ -184,7 +190,15 @@ class GcpClient:
         self._sleep = sleep
         self._signer = signer or aws_subject_token
 
-    def _send(self, method: str, url: str, body: dict | None = None, *, token: str | None = None) -> dict:
+    def _send(
+        self,
+        method: str,
+        url: str,
+        body: dict | None = None,
+        *,
+        token: str | None = None,
+        log_unclassified: bool = True,
+    ) -> dict:
         data = json.dumps(body, separators=(",", ":")).encode() if body is not None else None
         headers = {"Content-Type": "application/json"} if data is not None else {}
         if token:
@@ -214,12 +228,21 @@ class GcpClient:
                 message, reason = _error_fields(err_body)
                 if status in (409, 412):
                     raise EtagConflict(f"google returned {status}", status=status, reason=reason) from None
+                refusal = _classify(status, message)
+                if log_unclassified and status == 400 and refusal is None:
+                    # Status, sanitised reason and method only: never the message text or the URL.
+                    logger.warning(
+                        "lane.gcp.unclassified_refusal status=%d reason=%s method=%s",
+                        status,
+                        _log_reason(reason),
+                        method,
+                    )
                 raise GcpApiError(
                     f"google returned {status}",
                     status=status,
                     reason=reason,
                     retryable=status >= 500,
-                    refusal=_classify(status, message),
+                    refusal=refusal,
                 ) from None
             except Exception as exc:  # noqa: BLE001 -- timeouts, URLError, TLS, resets, HTTPException, short reads
                 raise GcpApiError(f"google unreachable ({type(exc).__name__})", retryable=True) from None
@@ -259,6 +282,7 @@ class GcpClient:
                 "subjectToken": subject,
                 "subjectTokenType": "urn:ietf:params:aws:token-type:aws4_request",
             },
+            log_unclassified=False,
         ).get("access_token")
         if not isinstance(federated, str) or not federated:
             raise GcpApiError("token exchange returned no access token")
@@ -267,6 +291,7 @@ class GcpClient:
             f"{_IAMCREDENTIALS}{self.settings.service_account}:generateAccessToken",
             {"lifetime": f"{TOKEN_LIFETIME_SECONDS}s", "scope": [_SCOPE]},
             token=federated,
+            log_unclassified=False,
         )
         access, expire = issued.get("accessToken"), issued.get("expireTime")
         if not isinstance(access, str) or not access or not isinstance(expire, str):

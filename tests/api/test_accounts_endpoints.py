@@ -83,7 +83,7 @@ def denying_role_policy(monkeypatch):
             "group_ids": [GROUP_ALLOWED] if email == "member@acme.example" else [GROUP_ELSEWHERE],
         },
     )
-    monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_ALLOWED, GROUP_ELSEWHERE})
+    monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_ALLOWED, GROUP_ELSEWHERE})
     return ruleset
 
 
@@ -135,9 +135,9 @@ class TestListAccounts:
 
     def test_unknown_provider_is_422(self, make_client):
         client = make_client(email="alice@acme.example")
-        response = client.get("/v1/accounts?provider=azure")
+        response = client.get("/v1/accounts?provider=il")
         assert response.status_code == 422
-        assert response.json()["message"] == "Unknown provider 'azure'; expected one of tencent, alicloud, aws"
+        assert response.json()["message"] == "Unknown provider 'il'; expected one of tencent, alicloud, aws"
 
     @patch("src.api.routers.accounts.get_accounts_by_provider")
     def test_available_to_non_admin(self, mock_get, make_client):
@@ -260,7 +260,7 @@ class TestListRoles:
 
     def test_unknown_provider_is_422(self, make_client):
         client = make_client(email="alice@acme.example")
-        assert client.get("/v1/roles?provider=azure").status_code == 422
+        assert client.get("/v1/roles?provider=il").status_code == 422
 
     @patch("src.api.routers.accounts.get_accounts_by_provider")
     def test_accounts_without_roles_contribute_nothing(self, mock_get, make_client):
@@ -403,7 +403,7 @@ class TestListRolesPickerFiltering:
             "get_scim_user_by_email",
             lambda email: {"email": email, "active": True, "group_ids": []},
         )
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_ALLOWED})
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_ALLOWED})
 
         client = make_client(email="outsider@acme.example")
         without_account = {i["name"] for i in client.get("/v1/roles?provider=aws").json()["items"]}
@@ -505,7 +505,7 @@ class TestRolesScopedToAccount:
             },
         )
         monkeypatch.setattr(policies, "get_scim_user_by_email", lambda email: {"email": email, "active": True})
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: set())
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: set())
         client = make_client(email="alice@acme.example")
 
         items = client.get("/v1/roles?provider=aws&account=A").json()["items"]
@@ -578,7 +578,7 @@ class TestRolesScopedToAccount:
             lambda: {"policy_id": "ruleset", "version": 1, "default_action": "allow", "rules": []},
         )
         monkeypatch.setattr(policies, "get_scim_user_by_email", lambda email: {"email": email, "active": True})
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: set())
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: set())
         client = make_client(email="alice@acme.example")
         response = client.get("/v1/roles?provider=aws&account=A")
         assert [item["name"] for item in response.json()["items"]] == ["alpha", "Beta", "zeta"]
@@ -594,7 +594,7 @@ class TestRolesScopedToAccount:
             lambda: {"policy_id": "ruleset", "version": 1, "default_action": "allow", "rules": []},
         )
         monkeypatch.setattr(policies, "get_scim_user_by_email", lambda email: {"email": email, "active": True})
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: set())
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: set())
         client = make_client(email="alice@acme.example")
         assert client.get("/v1/roles?provider=aws&account=acct-drop-123").json()["items"] == []
         assert any(
@@ -717,7 +717,7 @@ class TestAdminPermissionCatalog:
     @patch("src.api.routers.accounts.configured_permission_names", return_value=set())
     @patch("src.api.routers.accounts.get_accounts_by_provider")
     def test_an_unknown_provider_is_422(self, mock_get, _config, make_client):
-        response = make_client(is_admin=True).get("/v1/admin/permissions?provider=azure")
+        response = make_client(is_admin=True).get("/v1/admin/permissions?provider=il")
         assert response.status_code == 422
         mock_get.assert_not_called()
 

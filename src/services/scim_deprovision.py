@@ -190,6 +190,11 @@ from src.core.scim_store import get_user_record as get_scim_user_by_scim_id
 from src.services import dynamo as dynamo_service
 from src.services import lane_deprovision, lane_request_store
 from src.services import tombstones as tombstones_service
+from src.services.deprovision_identity import (  # noqa: F401 -- re-export; tests and callers read them from here
+    DEPROVISION_ACTOR,
+    DEPROVISION_ACTOR_TYPE,
+    DEPROVISION_SOURCE,
+)
 from src.services.grant_reconciliation import notify_reconciliation_operators
 
 logger = logging.getLogger(__name__)
@@ -203,6 +208,11 @@ SCIM_DEPROVISION_ACTION = "scim_deprovision"
 #: departure and an expiry converge on ONE cleanup implementation rather than
 #: two that can drift.
 GITHUB_DEPROVISION_ACTION = "deprovision_github_grant"
+
+#: The same for a temporary team membership, sent to the team revoke worker
+#: (src/github_jit/team_revoke.py). A literal, so that this module does not
+#: import the worker.
+GITHUB_TEAM_DEPROVISION_ACTION = "deprovision_team_grant"
 
 #: The closed set of reasons a de-provision sweep may be enqueued for. Kept
 #: here rather than in the router so the router cannot invent a fourth reason
@@ -226,17 +236,14 @@ MAX_DEPROVISION_PAGES = 50
 AGENT_MAX_SWEEP_PAGES = 50
 AGENT_SWEEP_PAGE_SIZE = 100
 
-#: Fixed actor for every revoke this worker performs. Not the SCIM token's
-#: ``scim-<token_id>``: the token identified who *told* us, and that is already
-#: on the inbound ``scim.*`` audit row; this row records who *acted*.
-DEPROVISION_ACTOR = "scim-deprovision"
+#: Log token for an offboarding step that did not happen; an alarm matches it.
+DEPROVISION_LOST_EVENT = "cloud_access.scim.deprovision_lost"
 
-#: ``core.grants.revoke`` validates this against ``core.sources.SOURCES``, which
-#: RAISES on an unknown value. ``"scim"`` was added there in Task 4.
-DEPROVISION_SOURCE = "scim"
-
-#: See the module docstring: our machinery acted, downstream of the IdP event.
-DEPROVISION_ACTOR_TYPE = "system"
+#: Marks a record as emitted by a dedicated alarm-token helper so
+#: ``src.security.log_token_guard`` leaves its namespace intact. Spelled here (not
+#: imported) because ``src/api`` may import this module but not ``src.security``;
+#: tests/security/test_log_token_guard.py pins it equal to the guard's own marker.
+ALARM_TOKEN_EXTRA = {"scim_alarm_token": True}
 
 
 def enqueue_scim_deprovision(user_scim_id: str, *, reason: str, email: str | None = None) -> None:
@@ -284,9 +291,9 @@ def enqueue_scim_deprovision(user_scim_id: str, *, reason: str, email: str | Non
     logger.info("scim deprovision queued")
 
 
-def _github_jit_leases_for(email: str) -> list[tuple[str, str]]:
-    """Every live GitHub JIT lease held by ``email``, as
-    ``(entitlement_key, grant_id)`` pairs.
+def _github_jit_leases_for(email: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """Every live GitHub JIT lease held by ``email`` across every configured
+    organization, as ``((entitlement_key, grant_id) pairs, failed_org_ids)``.
 
     THE ENUMERATION PROBLEM, AND WHY THIS SHAPE. Entitlements are keyed
     ``ENT#<org>/<repo>/<user>`` and the table's only GSI is ``due-index``.
@@ -299,7 +306,15 @@ def _github_jit_leases_for(email: str) -> list[tuple[str, str]]:
     ``github_user_id``; the catalog snapshot enumerates the organization's
     repositories. The entitlement key is built from exactly those three
     immutable ids, so the candidate keys are DERIVABLE -- a bounded fan-out of
-    consistent point reads, one per repository (51 at the time of writing).
+    consistent point reads, one per repository.
+
+    PER ORGANIZATION, NEVER MERGED. A person has a different ``github_user_id``
+    in each organization (and may be unlinked in one), so each organization is
+    read against ITS OWN identity and catalog snapshots and its keys are built
+    from them alone. An organization with no usable snapshot is reported in
+    ``failed`` (and logged) while the others still proceed: one unpublished or
+    damaged organization must not leave a departed user's leases live in the
+    rest.
 
     THE BOUND IS THE CATALOG, and that is a real limitation worth naming: a
     lease on a repository missing from the last published snapshot is not
@@ -313,41 +328,48 @@ def _github_jit_leases_for(email: str) -> list[tuple[str, str]]:
     from src.github_jit.catalog import CatalogStore, read_catalog_snapshot
     from src.github_jit.entitlement_store import EntitlementStore
     from src.github_jit.identity import read_identity_snapshot
+    from src.github_jit.org_config import parse_organizations
+
+    # A malformed list raises (OrgConfigError is a ValueError): offboarding
+    # must not guess which organizations to sweep. The caller isolates it and
+    # the lost-token alarm fires.
+    organizations = parse_organizations(os.environ["GITHUB_ORGANIZATIONS"])
 
     region = os.environ.get("AWS_REGION")
     catalog_store = CatalogStore(table_name=get_table_name("github_catalog"), region_name=region)
-
-    try:
-        identities = read_identity_snapshot(catalog_store)
-        catalog = read_catalog_snapshot(catalog_store)
-    except LookupError:
-        # Nothing published yet. NOT an empty answer -- "no snapshot" and "no
-        # leases" are different facts, and the caller must not read this as
-        # "the user held nothing".
-        raise RuntimeError("no published GitHub JIT snapshot; cannot enumerate leases") from None
-
-    # EXACT match on the corporate identity, never a substring: the same
-    # security invariant list_active_grants documents ("alice@corp.com" is a
-    # substring of "malice@corp.com").
-    user_ids = {
-        identity.github_user_id
-        for identity in identities.identities
-        if identity.github_user_id and identity.name_id and identity.name_id.lower() == email.lower()
-    }
-    if not user_ids:
-        return []
-
     entitlements = EntitlementStore(table_name=get_table_name("github_entitlements"), region_name=region)
+
     leases: list[tuple[str, str]] = []
-    for user_id in sorted(user_ids):
-        for repository in catalog.repositories:
-            key = f"{catalog.organization_id}/{repository.repository_id}/{user_id}"
-            for grant in entitlements.read_active_grants_for_action(key):
-                # Already revoked leases are done; the worker would refuse
-                # them as replays anyway, so they are not enqueued.
-                if not grant.revoked:
-                    leases.append((key, grant.grant_id))
-    return leases
+    failed: list[str] = []
+    for organization in organizations.organizations:
+        try:
+            identities = read_identity_snapshot(catalog_store, organization_id=organization.organization_id)
+            catalog = read_catalog_snapshot(catalog_store, organization_id=organization.organization_id)
+        except LookupError:
+            # Nothing usable published for THIS organization. NOT an empty
+            # answer -- "no snapshot" and "no leases" are different facts, and
+            # the caller must not read this as "the user held nothing".
+            logger.error("github_jit.scim.snapshot_unavailable organization=%s", organization.organization_id)
+            failed.append(organization.organization_id)
+            continue
+
+        # EXACT match on the corporate identity, never a substring: the same
+        # security invariant list_active_grants documents ("alice@corp.com" is
+        # a substring of "malice@corp.com").
+        user_ids = {
+            identity.github_user_id
+            for identity in identities.identities
+            if identity.github_user_id and identity.name_id and identity.name_id.lower() == email.lower()
+        }
+        for user_id in sorted(user_ids):
+            for repository in catalog.repositories:
+                key = f"{catalog.organization_id}/{repository.repository_id}/{user_id}"
+                for grant in entitlements.read_active_grants_for_action(key):
+                    # Already revoked leases are done; the worker would refuse
+                    # them as replays anyway, so they are not enqueued.
+                    if not grant.revoked:
+                        leases.append((key, grant.grant_id))
+    return leases, failed
 
 
 def enqueue_github_jit_cleanup(*, email: str) -> int:
@@ -373,6 +395,10 @@ def enqueue_github_jit_cleanup(*, email: str) -> int:
     exactly like the expiry one-shot's payload. The worker re-reads everything
     that decides WHAT happens from durable state.
 
+    Sweeps every configured organization. If any organization has no usable
+    snapshot, the others are still enqueued and THEN a ``RuntimeError`` names
+    the failed organization ids (see ``_github_jit_leases_for``).
+
     Raises ``RuntimeError`` when the queue is unconfigured rather than
     returning 0. A silent skip here is the failure mode ``REVOKE_LAMBDA_NAME``
     has already caused twice in this codebase: nothing reports the missing
@@ -382,11 +408,8 @@ def enqueue_github_jit_cleanup(*, email: str) -> int:
     if not isinstance(queue_url, str) or not queue_url:
         raise RuntimeError("GitHub JIT revoke queue URL is unavailable")
 
-    leases = _github_jit_leases_for(email)
-    if not leases:
-        return 0
-
-    sqs = boto3.client("sqs")
+    leases, failed = _github_jit_leases_for(email)
+    sqs = boto3.client("sqs") if leases else None
     sent = 0
     for entitlement_key, grant_id in leases:
         sqs.send_message(
@@ -400,8 +423,101 @@ def enqueue_github_jit_cleanup(*, email: str) -> int:
             ),
         )
         sent += 1
-    logger.info("Queued GitHub JIT cleanup for a de-provisioned user (leases=%d)", sent)
+    if sent:
+        logger.info("Queued GitHub JIT cleanup for a de-provisioned user (leases=%d)", sent)
+    if failed:
+        # AFTER every lease that could be found was enqueued: the caller's
+        # DEPROVISION_LOST_EVENT alarm fires for the organizations that could
+        # not be swept, without having held back the ones that could.
+        raise RuntimeError(f"no published GitHub JIT snapshot for organization(s) {', '.join(failed)}")
     return sent
+
+
+def enqueue_github_team_cleanup(*, email: str) -> int:
+    """Queue the end of every temporary GitHub team membership ``email`` holds.
+    Returns how many messages were sent. Permanent memberships stay (owner
+    decision, 2026-12-23).
+
+    As for repositories, this only asks: the team revoke worker decides from the
+    stored row. A grant still being added is queued too. The worker reports that
+    message as failed and the queue delivers it again.
+
+    Reads no flag: switching team requests off must not keep a leaver's access.
+
+    This runs before the cloud revokes, so its DynamoDB and SQS calls give up
+    quickly. A send that fails does not stop the others.
+
+    Raises ``RuntimeError`` when the queue is unconfigured, ``LookupError`` when
+    no identity snapshot is published, and ``RuntimeError`` AFTER queueing when a
+    send failed or a grant row had to be skipped, so that this is never reported
+    as complete.
+    """
+    from botocore.config import Config
+
+    from src.github_jit.catalog import CatalogStore
+    from src.github_jit.identity import read_identity_snapshot
+    from src.github_jit.team_entitlement_store import TeamEntitlementStore
+    from src.github_jit.team_policy import TEAM_ORGANIZATION_ID
+
+    queue_url = os.environ.get("GITHUB_TEAM_REVOKE_QUEUE_URL")
+    if not queue_url:
+        raise RuntimeError("GitHub team revoke queue URL is unavailable")
+
+    region = os.environ.get("AWS_REGION")
+    # The limits of the team revoke worker: a call with no answer is given up
+    # after about 17 s. The mode is set because the image sets legacy retries.
+    short = Config(connect_timeout=3, read_timeout=5, retries={"mode": "standard", "total_max_attempts": 2})
+    catalog_store = CatalogStore(
+        table_name=get_table_name("github_catalog"),
+        dynamodb_resource=boto3.resource("dynamodb", region_name=region, config=short),
+    )
+    identities = read_identity_snapshot(catalog_store, organization_id=TEAM_ORGANIZATION_ID)
+    # EXACT match, as for repository leases: one address can be a substring of another.
+    user_ids = {
+        identity.github_user_id
+        for identity in identities.identities
+        if identity.github_user_id and identity.name_id and identity.name_id.lower() == email.lower()
+    }
+
+    store = TeamEntitlementStore(
+        table_name=get_table_name("github_team_entitlements"),
+        dynamodb_client=boto3.client("dynamodb", region_name=region, config=short),
+    )
+    grants, skipped = [], 0
+    for user_id in sorted(user_ids):
+        found, unread = store.read_open_temporary(user_id)
+        grants += found
+        skipped += unread
+
+    sqs = boto3.client("sqs", region_name=region, config=short) if grants else None
+    unsent = 0
+    for grant in grants:
+        try:
+            sqs.send_message(
+                QueueUrl=queue_url,
+                MessageBody=json.dumps(
+                    {
+                        "action": GITHUB_TEAM_DEPROVISION_ACTION,
+                        "entitlement_key": grant.entitlement_key,
+                        "grant_id": grant.grant_id,
+                    }
+                ),
+            )
+        except Exception as error:  # noqa: BLE001 -- the other grants must still be queued
+            # Class only: the text can quote what was sent or returned.
+            logger.error(
+                "GitHub team cleanup message not sent (grant_id=%s, exception_class=%s)",
+                grant.grant_id,
+                type(error).__name__,
+            )
+            unsent += 1
+    if len(grants) > unsent:
+        logger.info("Queued GitHub team cleanup for a de-provisioned user (grants=%d)", len(grants) - unsent)
+    if unsent or skipped:
+        raise RuntimeError(
+            f"{unsent} GitHub team cleanup message(s) not sent, {skipped} grant row(s) could not be read"
+        )
+    return len(grants)
 
 
 def _resolve_email(user_scim_id: str, payload_email) -> str | None:
@@ -495,6 +611,7 @@ def process_scim_deprovision(
         # unconditionally" contract as every key above.
         "github_leases_enqueued": 0,
         "github_cleanup_failed": False,
+        "github_team_cleanup_failed": False,
     }
 
     email = _resolve_email(user_scim_id.strip(), event.get("email"))
@@ -502,9 +619,12 @@ def process_scim_deprovision(
         # Not an exception: a deleted user's row may already be gone, and
         # raising would make Lambda retry a payload that can never resolve.
         logger.error(
-            "Could not resolve an email for de-provisioning; no grants swept (user_scim_id=%s, reason=%s)",
-            user_scim_id,
+            "%s stage=unresolved_email reason=%s; Could not resolve an email for de-provisioning; "
+            "no grants swept (user_scim_id=%s)",
+            DEPROVISION_LOST_EVENT,
             reason,
+            user_scim_id,
+            extra=ALARM_TOKEN_EXTRA,
         )
         result["unresolved"] = True
         return result
@@ -539,9 +659,13 @@ def process_scim_deprovision(
             result["oauth_tokens_revoked"] = revoke_oauth_tokens_for_email(email)
         except Exception as error:
             logger.error(
-                "OAuth token revocation failed during de-provisioning (user_scim_id=%s, exception_class=%s)",
+                "%s stage=oauth_tokens reason=%s; OAuth token revocation failed during de-provisioning "
+                "(user_scim_id=%s, exception_class=%s)",
+                DEPROVISION_LOST_EVENT,
+                reason,
                 user_scim_id,
                 type(error).__name__,
+                extra=ALARM_TOKEN_EXTRA,
             )
             result["oauth_revocation_failed"] = True
 
@@ -577,11 +701,30 @@ def process_scim_deprovision(
             result["github_leases_enqueued"] = enqueue_github_jit_cleanup(email=email)
         except Exception as error:
             logger.error(
-                "GitHub JIT lease cleanup failed during de-provisioning (user_scim_id=%s, exception_class=%s)",
+                "%s stage=github_cleanup reason=%s; GitHub JIT lease cleanup failed during de-provisioning "
+                "(user_scim_id=%s, exception_class=%s)",
+                DEPROVISION_LOST_EVENT,
+                reason,
                 user_scim_id,
                 type(error).__name__,
+                extra=ALARM_TOKEN_EXTRA,
             )
             result["github_cleanup_failed"] = True
+
+        # Temporary GitHub team memberships, isolated from the leases above.
+        try:
+            enqueue_github_team_cleanup(email=email)
+        except Exception as error:
+            logger.error(
+                "%s stage=github_team_cleanup reason=%s; GitHub team cleanup failed during de-provisioning "
+                "(user_scim_id=%s, exception_class=%s)",
+                DEPROVISION_LOST_EVENT,
+                reason,
+                user_scim_id,
+                type(error).__name__,
+                extra=ALARM_TOKEN_EXTRA,
+            )
+            result["github_team_cleanup_failed"] = True
 
     start_key = None
     pages = 0

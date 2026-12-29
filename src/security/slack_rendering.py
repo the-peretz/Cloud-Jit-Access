@@ -45,9 +45,12 @@ after every bound field.
 from __future__ import annotations
 
 import json
+import sys
+import unicodedata
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from src.github_jit.requester_ids import SURFACE_LABELS, email_of, surface_of
 from src.security.evidence import intent_digest
 
 if TYPE_CHECKING:
@@ -101,6 +104,11 @@ class RenderContext:
     approved_duration_hours: int | None
     approval_channel: str | None = None
     requires_human: bool | None = None
+    #: The organization's login, set only when more than one organization is
+    #: configured; ``None`` renders the id-only line this module always rendered.
+    organization_login: str | None = None
+    #: A team request's display name, from GitHub. Unused for a repository.
+    team_name: str | None = None
 
 
 #: Status vocabulary (PF10). Pinned by test; a change here is a deliberate
@@ -137,6 +145,28 @@ REASON_TEXT = {
     "manual_revoke": "revoked by an administrator",
     "baseline_unresolved": "current access could not be determined",
     "entitlement_frozen": "access changes are frozen for this repository",
+    # Team requests.
+    "temporary_active": "You already had temporary access to this team when this request was approved",
+    "team_blocked": "This team can't be requested through the bot",
+    "already_direct_member": "You're already in this team",
+    "not_org_member": "You need to be a member of the GitHub organization first",
+    "invitation_pending": "GitHub offered an organization invitation instead of adding you",
+    "worker_lost": "The bot stopped before anything was changed. Please ask again",
+    "rejected_by_github": "GitHub refused the change. The team may be managed by the company directory",
+    "approval_shortened": (
+        "The approved time was shorter than the prepared access, so nothing was changed. Please ask again"
+    ),
+    **dict.fromkeys(
+        (
+            "github_unavailable",
+            "internal_error",
+            "broker_unreachable",
+            "broker_invoke_refused",
+            "broker_no_answer",
+        ),
+        "GitHub could not be checked, so nothing was changed. Please ask again",
+    ),
+    "schedule_failed": "Nothing was changed. Please ask again",
 }
 
 #: The clicked-message re-render vocabulary in the ack path (Task 18a).
@@ -194,21 +224,54 @@ def _button(text: str, action: str, intent: GrantIntent, style: str | None = Non
     return button
 
 
+def _requested_by_line(actor_id: str) -> str:
+    """A Slack requester is a mention; a web/MCP requester has no Slack id, so
+    ``<@web:...>`` would be a broken mention: show the escaped email and the
+    surface that proved it instead."""
+    # Defence in depth: the constructors already refuse control characters; a forged stored id still
+    # cannot start a new visual line.
+    email = email_of("".join(char for char in actor_id if unicodedata.category(char) != "Cc"))
+    if email is None:
+        return f"*Requested by:* <@{escape_mrkdwn(actor_id)}>"
+    return f"*Requested by:* {escape_mrkdwn(email)} ({SURFACE_LABELS[surface_of(actor_id)]})"
+
+
+def _team_rendering(intent: object):
+    """``team_rendering`` for a team request, else ``None``. Imported here so
+    that a repository request never loads it.
+
+    The renderers pass this module to it, which keeps the import one way.
+    """
+    from src.github_jit.team_models import TeamIntent
+
+    if not isinstance(intent, TeamIntent):
+        return None
+    from src.security import team_rendering
+
+    return team_rendering
+
+
 def _bound_section(intent: GrantIntent, context: RenderContext) -> dict:
     """Every field the digest binds, each value escaped. The catalog NAME is
     display-only; the numeric id beside it is what the digest binds."""
+    team = _team_rendering(intent)
+    if team is not None:
+        return team.bound_section(sys.modules[__name__], intent, context)
     name = escape_mrkdwn(context.repository_name) if context.repository_name else "unknown name"
     approved = context.approved_duration_hours
     duration = f"{intent.requested_duration_hours} h requested"
     if approved is not None:
         duration += f" · up to {int(approved)} h by policy"
+    organization = f"`{escape_mrkdwn(intent.organization_id)}`"
+    if context.organization_login:
+        organization = f"`{escape_mrkdwn(context.organization_login)}` (id `{escape_mrkdwn(intent.organization_id)}`)"
     lines = [
         f"*Repository:* `{name}` (id `{escape_mrkdwn(intent.repository_id)}`)",
-        f"*Organization:* `{escape_mrkdwn(intent.organization_id)}`",
+        f"*Organization:* {organization}",
         f"*Role:* `{escape_mrkdwn(intent.role)}`",
         f"*Duration:* {duration}",
         f"*Subject:* `{escape_mrkdwn(intent.identity.github_login)}` (GitHub id `{escape_mrkdwn(intent.identity.github_user_id)}`)",
-        f"*Requested by:* <@{escape_mrkdwn(intent.actor_id)}>",
+        _requested_by_line(intent.actor_id),
         f"*Requested at:* {escape_mrkdwn(intent.requested_at.isoformat())}",
     ]
     return {"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)}}
@@ -266,10 +329,13 @@ def _justification_section(intent: GrantIntent) -> list[dict]:
     ]
 
 
-def _limits_note() -> dict:
+def _limits_note(intent: GrantIntent | None = None) -> dict:
     """Design section 7 requires these limits be explained "in operator
     documentation and the Admin request/approval details, without
     representing role expiry as a full rollback"."""
+    team = _team_rendering(intent)
+    if team is not None:
+        return team.limits_note(intent)
     return {
         "type": "context",
         "elements": [
@@ -306,13 +372,18 @@ def _approval_line(context: RenderContext) -> dict | None:
 
 def render_github_approval(intent: GrantIntent, context: RenderContext) -> tuple[str, list]:
     """The approval prompt: what is being asked, and the two decisions."""
-    repository_id = escape_mrkdwn(intent.repository_id)
-    text = f"GitHub access request for `{repository_id}` ({escape_mrkdwn(intent.role)})"
+    team = _team_rendering(intent)
+    if team is not None:
+        header = team.APPROVAL_HEADER
+        text = team.approval_text(sys.modules[__name__], context)
+    else:
+        header = "GitHub repository access request"
+        text = f"GitHub access request for `{escape_mrkdwn(intent.repository_id)}` ({escape_mrkdwn(intent.role)})"
     blocks = [
-        {"type": "header", "text": {"type": "plain_text", "text": "GitHub repository access request"}},
+        {"type": "header", "text": {"type": "plain_text", "text": header}},
         _bound_section(intent, context),
         *_justification_section(intent),
-        _limits_note(),
+        _limits_note(intent),
         {
             "type": "actions",
             "elements": [
@@ -335,6 +406,8 @@ def render_github_confirmation(intent: GrantIntent, context: RenderContext) -> t
     because a ``view_submission`` payload names no authority-owned snapshot.
     The snapshot is created first and confirmed here.
     """
+    if _team_rendering(intent) is not None:
+        raise ValueError("a team request has no confirm step")
     repository_id = escape_mrkdwn(intent.repository_id)
     text = f"Confirm your GitHub access request for `{repository_id}`"
     blocks = [
@@ -345,7 +418,7 @@ def render_github_confirmation(intent: GrantIntent, context: RenderContext) -> t
     approval_line = _approval_line(context)
     if approval_line is not None:
         blocks.append(approval_line)
-    blocks.append(_limits_note())
+    blocks.append(_limits_note(intent))
     blocks.append(
         {
             "type": "actions",
@@ -382,7 +455,7 @@ def render_github_receipt(
     approval_line = _approval_line(context)
     if approval_line is not None:
         blocks.append(approval_line)
-    blocks.append(_limits_note())
+    blocks.append(_limits_note(intent))
     return line, blocks
 
 
@@ -393,7 +466,8 @@ def render_github_decision(
     second decision, and leaving them would let a stale message be clicked
     again after the fact."""
     escaped_decision = escape_mrkdwn(decision)
-    text = f"GitHub access request {escaped_decision}"
+    team = _team_rendering(intent)
+    text = f"{team.APPROVAL_HEADER if team else 'GitHub access request'} {escaped_decision}"
     blocks = [
         {
             "type": "section",
@@ -467,7 +541,11 @@ def render_github_status(
         # every OTHER status below does.
         line = format_ack_text(status, actor_id=actor_id)
     else:
-        line = _status_line_text(status=status, reason=reason, until=until)
+        team = _team_rendering(intent)
+        if team is not None:
+            line = team.status_line(sys.modules[__name__], intent, status=status, reason=reason, until=until)
+        else:
+            line = _status_line_text(status=status, reason=reason, until=until)
         if actor_id:
             line = f"{line} (<@{escape_mrkdwn(actor_id)}>)"
     text = line
@@ -485,13 +563,19 @@ def render_github_audit_notice(intent: GrantIntent, context: RenderContext) -> t
     from it), but still built from the same immutable snapshot and still
     quarantines the justification the same way every other renderer does.
     """
-    repository_id = escape_mrkdwn(intent.repository_id)
-    text = f"GitHub access auto-approved for `{repository_id}` ({escape_mrkdwn(intent.role)})"
+    team = _team_rendering(intent)
+    if team is not None:
+        header = team.AUDIT_HEADER
+        text = team.audit_text(sys.modules[__name__], context)
+    else:
+        header = "GitHub access auto-approved"
+        repository_id = escape_mrkdwn(intent.repository_id)
+        text = f"GitHub access auto-approved for `{repository_id}` ({escape_mrkdwn(intent.role)})"
     blocks = [
-        {"type": "header", "text": {"type": "plain_text", "text": "GitHub access auto-approved"}},
+        {"type": "header", "text": {"type": "plain_text", "text": header}},
         _bound_section(intent, context),
         *_justification_section(intent),
-        _limits_note(),
+        _limits_note(intent),
     ]
     return text, blocks
 

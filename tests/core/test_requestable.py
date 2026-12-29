@@ -39,7 +39,7 @@ def _install_policy(monkeypatch, rules, group_ids):
         "get_scim_user_by_email",
         lambda _email: {"email": "user@example.com", "active": True, "group_ids": group_ids},
     )
-    monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_IT_SECURITY, GROUP_FINOPS})
+    monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_IT_SECURITY, GROUP_FINOPS})
 
 
 def _patch_account(monkeypatch, account):

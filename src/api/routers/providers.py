@@ -16,7 +16,7 @@ def list_providers(
     request: Request,
     _principal: CurrentPrincipal,
     scope: str = "enabled",
-) -> dict[str, list[dict[str, str]]]:
+) -> dict[str, list[dict[str, str | None]]]:
     if scope == "all":
         admin_or_role_allows(require_principal(request), "GET /v1/providers?scope=all")
         providers = all_providers()
@@ -26,5 +26,14 @@ def list_providers(
         raise ApiError("invalid_filter", f"Unknown scope '{scope}'", 422)
 
     return {
-        "items": [{"id": entry.id, "display_name": entry.display_name, "family": entry.family} for entry in providers]
+        "items": [
+            {
+                "id": entry.id,
+                "display_name": entry.display_name,
+                "family": entry.family,
+                "group": entry.group,
+                "group_label": entry.group_label,
+            }
+            for entry in providers
+        ]
     }

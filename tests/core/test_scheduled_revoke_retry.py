@@ -755,3 +755,153 @@ def test_attempt_three_never_schedules_even_if_a_fourth_delay_is_configured(monk
         )
 
     schedule.assert_not_called()
+
+
+# --- Follow-up from batch H final re-review: fence the first-fire retry after a failed delete. ---
+
+_STALE_SHAPES = {
+    "schedule_name_moved": ({"schedule_name": "revoke-older-schedule"}, None),
+    "expires_at_moved": ({"expires_at": "2026-09-30T09:00:00+00:00"}, None),
+    "row_gone": ({}, lambda *args, **kwargs: None),
+    "row_unreadable": ({}, RuntimeError("dynamo throttled")),
+}
+
+
+@pytest.mark.parametrize("shape", list(_STALE_SHAPES))
+@pytest.mark.parametrize(
+    "failure",
+    [{"result": {"success": False, "error_code": "temporary"}}, {"raises": RuntimeError("boom")}],
+    ids=["declined", "raised"],
+)
+def test_a_stale_first_fire_whose_delete_fails_pages_instead_of_scheduling_a_silent_retry(
+    caplog, monkeypatch, shape, failure
+):
+    monkeypatch.setenv("FLAG_REVOKE_EXPIRY_RETRY", "true")
+    monkeypatch.setenv("SCHEDULER_ROLE_ARN", SCHEDULER_ROLE)
+    event_overrides, read = _STALE_SHAPES[shape]
+    provider = _provider(failure.get("result"), raises=failure.get("raises"))
+    notify = MagicMock(return_value=True)
+    schedule = MagicMock()
+
+    with (
+        patch("src.app_revoke._covering_grant", return_value=None),
+        patch("src.app_revoke.create_one_shot_schedule", schedule),
+    ):
+        result, expire, _ = _fire(
+            caplog,
+            provider=provider,
+            notify=notify,
+            context=LIVE_CONTEXT,
+            event={**_event(), **event_overrides},
+            get_access_request_side_effect=read,
+        )
+
+    assert result == FAILED
+    provider.revoke_role.assert_called_once()
+    schedule.assert_not_called()
+    expire.assert_not_called()
+    notify.assert_called_once()
+    assert "nothing will retry it" in notify.call_args.kwargs["detail"]
+    assert "cloud_access.revoke.expiry_delete_failed" in caplog.text
+    assert "expiry_delete_retry_scheduled" not in caplog.text
+
+
+@pytest.mark.parametrize("status", ["expired", "revoked"])
+def test_a_first_fire_on_a_closed_row_whose_delete_fails_pages_instead_of_retrying(caplog, monkeypatch, status):
+    monkeypatch.setenv("FLAG_REVOKE_EXPIRY_RETRY", "true")
+    monkeypatch.setenv("SCHEDULER_ROLE_ARN", SCHEDULER_ROLE)
+    row = _row()
+    row.status = status
+    provider = _provider({"success": False, "error_code": "temporary"})
+    notify = MagicMock(return_value=True)
+    schedule = MagicMock()
+
+    with (
+        patch("src.app_revoke._covering_grant", return_value=None),
+        patch("src.app_revoke.create_one_shot_schedule", schedule),
+    ):
+        result, expire, _ = _fire(caplog, provider=provider, notify=notify, context=LIVE_CONTEXT, row=row)
+
+    assert result == FAILED
+    provider.revoke_role.assert_called_once()
+    schedule.assert_not_called()
+    expire.assert_not_called()
+    notify.assert_called_once()
+    assert "nothing will retry it" in notify.call_args.kwargs["detail"]
+    assert row.request_id in repr(notify.call_args)
+    assert "cloud_access.revoke.expiry_delete_failed" in caplog.text
+    assert "expiry_delete_retry_scheduled" not in caplog.text
+
+
+def test_a_stale_first_fire_whose_delete_succeeds_still_deletes_without_paging(caplog, monkeypatch):
+    monkeypatch.setenv("FLAG_REVOKE_EXPIRY_RETRY", "true")
+    monkeypatch.setenv("SCHEDULER_ROLE_ARN", SCHEDULER_ROLE)
+    provider = _provider({"success": True})
+    notify = MagicMock(return_value=True)
+    schedule = MagicMock()
+
+    with (
+        patch("src.app_revoke._covering_grant", return_value=None),
+        patch("src.app_revoke.create_one_shot_schedule", schedule),
+    ):
+        result, expire, _ = _fire(
+            caplog,
+            provider=provider,
+            notify=notify,
+            context=LIVE_CONTEXT,
+            event={**_event(), "schedule_name": "revoke-older-schedule"},
+            # The real fenced write refuses a schedule the row no longer carries.
+            expire_side_effect=lambda *args, **kwargs: False,
+        )
+
+    assert result == {"statusCode": 200, "body": "stale"}
+    provider.revoke_role.assert_called_once()
+    schedule.assert_not_called()
+    notify.assert_not_called()
+
+
+def test_a_stale_first_fire_with_a_pending_deletion_pages_instead_of_re_polling(caplog, monkeypatch):
+    from src.services.providers.aws import DELETION_PENDING
+
+    monkeypatch.setenv("FLAG_REVOKE_EXPIRY_RETRY", "true")
+    monkeypatch.setenv("SCHEDULER_ROLE_ARN", SCHEDULER_ROLE)
+    provider = _provider({"success": False, "error": None, "error_code": DELETION_PENDING, "operation_id": "op-1"})
+    notify = MagicMock(return_value=True)
+    schedule = MagicMock()
+
+    with (
+        patch("src.app_revoke._covering_grant", return_value=None),
+        patch("src.app_revoke.create_one_shot_schedule", schedule),
+    ):
+        result, expire, _ = _fire(
+            caplog,
+            provider=provider,
+            notify=notify,
+            context=LIVE_CONTEXT,
+            event={**_event(), "schedule_name": "revoke-older-schedule"},
+        )
+
+    assert result == FAILED
+    schedule.assert_not_called()
+    expire.assert_not_called()
+    notify.assert_called_once()
+    assert "cloud_access.revoke.expiry_delete_failed" in caplog.text
+    assert DELETION_PENDING in caplog.text
+    assert "expiry_delete_retry_scheduled" not in caplog.text
+
+
+def test_the_claim_condition_and_the_retry_fence_share_one_closed_status_set():
+    from unittest.mock import MagicMock as _MM
+
+    from src.services import dynamo
+
+    table = _MM()
+    with patch.object(dynamo, "_get_dynamodb") as get_db:
+        get_db.return_value.Table.return_value = table
+        table.update_item.return_value = {"Attributes": {"expiry_attempts": 1}}
+        dynamo.claim_expiry_attempt("r1", schedule_name="s", expires_at="e")
+    kwargs = table.update_item.call_args.kwargs
+    values = kwargs["ExpressionAttributeValues"]
+    placeholders = {k for k in values if k.startswith(":closed")}
+    assert {values[k] for k in placeholders} == set(dynamo.EXPIRY_CLOSED_STATUSES)
+    assert all(k in kwargs["ConditionExpression"] for k in placeholders)

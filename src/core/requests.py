@@ -40,6 +40,7 @@ from src.core import audit
 from src.core.errors import IdempotencyConflict, PolicyViolation
 from src.core.flags import is_enabled
 from src.core.github_requests import refuse_github_provider
+from src.core.request_blocking import DUPLICATE_BLOCKING_STATUSES, row_blocks_new_request
 from src.core.request_replacement import replacement_permitted
 from src.core.sandbox_gate import require_sandbox_access_allowed
 from src.core.provider_gate import OP_REQUEST, require_provider_enabled
@@ -91,30 +92,6 @@ _DUPLICATE_SCAN_MAX_PAGES = 10
 
 #: Rows per page of the duplicate scan.
 _DUPLICATE_SCAN_PAGE_SIZE = 100
-
-DUPLICATE_BLOCKING_STATUSES = ("pending", "processing", "grant_pending")
-
-
-def row_blocks_new_request(candidate: AccessRequest) -> bool:
-    """The guard's per-row blocking rule, status only (identity is the walk's job).
-
-    Shared with core.request_replacement, which classifies the row that beat a
-    lost replacement write: the two MUST agree, or a lost race could let a new
-    request through past a row this guard would have refused on.
-    """
-    status = getattr(candidate, "status", None)
-    if status not in DUPLICATE_BLOCKING_STATUSES:
-        return False
-    if status == "processing" and not core_approvals.processing_lease_is_live(candidate):
-        return False
-    # An alerted or manual-review grant_pending row is owned by an operator:
-    # reconciliation no longer re-drives it and deny only accepts
-    # pending/failed, so blocking on it would lock the requester out of the
-    # account with nothing that ever clears it.
-    if status == "grant_pending" and (candidate.reconciliation_alerted_at or candidate.reconciliation_manual_review_at):
-        return False
-    return True
-
 
 def pending_request_for_account(
     requester_email,

@@ -1,11 +1,12 @@
 """Read-only audit endpoint. No business logic (Global Constraints).
 
-**Admin-only, deliberately.** Audit rows key on ``actor``, not on the requester
-a row is *about*, so a non-admin scope has no sound definition: ``actor == me``
-would hide every event an approver performed about the caller, and
-``request_id in my requests`` needs a reverse index that does not exist. The log
-holds every user's activity, so a wrong scope leaks the whole organization's
-history. ``require_admin`` refuses a non-admin with 403 before any query runs.
+**Admins and the console ``audit`` console role only, deliberately.** Audit rows
+key on ``actor``, not on the requester a row is *about*, so a per-user scope has
+no sound definition: ``actor == me`` would hide every event an approver performed
+about the caller, and ``request_id in my requests`` needs a reverse index that
+does not exist. The log holds every user's activity, so a wrong scope leaks the
+whole organization's history. ``_require_audit_reader`` refuses anyone else with
+403 before any query runs.
 
 **Pagination is a date fan-out.** The table's partition key is ``date`` and its
 sort key is the composite ``"{iso}#{event_id}"``, so a range query is a bounded
@@ -58,20 +59,21 @@ from datetime import date, timedelta
 from typing import Optional
 
 from botocore.exceptions import ClientError
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 
-from fastapi import Depends
-
-from src.api.deps import AdminPrincipal
+from src.api.auth import Principal, admin_or_role_allows, require_principal
 from src.api.errors import ApiError
 from src.api.pagination import DEFAULT_LIMIT, MAX_LIMIT, decode_token, encode_token
 from src.api.schemas import AuditListResponse, audit_event
 from src.api.scopes import require_scope
 from src.core.audit import ACTIONS, ACTOR_TYPES
+from src.security.console_permissions import role_allows
 from src.services.dynamo import query_audit_events_for_date
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["audit"])
+
+_AUDIT_ROUTE = "GET /v1/audit"
 
 # The audit table partitions by date, so a range is a fan-out. Bound it so one
 # request can never turn into an unbounded number of queries.
@@ -115,8 +117,8 @@ def _filter_fingerprint(
 ) -> dict:
     """The query a cursor was minted under. Not an authorization record.
 
-    Admin-ness is re-checked by the ``AdminPrincipal`` dependency on every page
-    and is never read from here.
+    The reader is re-checked by ``_require_audit_reader`` on every page and is
+    never read from here.
     """
     return {
         "from_date": from_date,
@@ -160,9 +162,9 @@ def _decode_cursor(next_token: Optional[str], *, dates: list[str], fingerprint: 
 
 
 _LIST_DESCRIPTION = """\
-Query the append-only audit log over a date range. **Admin-only** -- audit rows
-key on the actor, not the requester, so there is no sound per-user scope; a
-non-admin receives `403 not_authorized`.
+Query the append-only audit log over a date range. **Admins and the console
+`audit` console role only** -- audit rows key on the actor, not the requester, so
+there is no sound per-user scope; anyone else receives `403 not_authorized`.
 
 `from_date` and `to_date` are both required, inclusive, and may span at most 31
 days: the log is partitioned by date, so a range is a query per day.
@@ -198,15 +200,24 @@ scheduled expiry, so filtering on it would hide those events entirely.
 """
 
 
+def _require_audit_reader(principal: Principal = Depends(require_principal)) -> Principal:
+    """The console ``audit`` console role, or the unchanged ``audit:read`` scope AND admin pair.
+
+    A role holder never gets ``audit:read``; the role stands in for both gates on this route only.
+    """
+    if not role_allows(principal, _AUDIT_ROUTE):
+        require_scope("audit:read")(principal)
+    return admin_or_role_allows(principal, _AUDIT_ROUTE)
+
+
 @router.get(
     "/v1/audit",
     response_model=AuditListResponse,
     summary="Query the audit log",
     description=_LIST_DESCRIPTION,
-    dependencies=[Depends(require_scope("audit:read"))],
 )
 def list_audit_events(
-    principal: AdminPrincipal,
+    principal: Principal = Depends(_require_audit_reader),
     from_date: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$"),
     to_date: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$"),
     actor: Optional[str] = None,

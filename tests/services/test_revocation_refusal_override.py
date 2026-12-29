@@ -28,7 +28,7 @@ def test_default_follows_the_flag(monkeypatch):
     monkeypatch.setenv(FLAG_ENV, "true")
     with pytest.raises(RoleCatalogValidationError) as raised:
         validate_account_role_catalog(account, "tencent")
-    assert raised.value.code == "permanent_role_forbidden"
+    assert raised.value.code == "missing_roles"
 
     monkeypatch.setenv(FLAG_ENV, "false")
     assert validate_account_role_catalog(account, "tencent") == PERMANENT
@@ -47,7 +47,7 @@ def test_true_refuses_when_the_flag_is_off(monkeypatch):
 
     with pytest.raises(RoleCatalogValidationError) as raised:
         validate_account_role_catalog(account, "tencent", refuse_permanent_roles=True)
-    assert raised.value.code == "permanent_role_forbidden"
+    assert raised.value.code == "missing_roles"
 
 
 @pytest.mark.parametrize("override", [False, True])
@@ -59,7 +59,7 @@ def test_explicit_override_never_reads_the_flag(monkeypatch, flag_read_raises, o
     if override:
         with pytest.raises(RoleCatalogValidationError) as raised:
             validate_account_role_catalog(account, "tencent", refuse_permanent_roles=True)
-        assert raised.value.code == "permanent_role_forbidden"
+        assert raised.value.code == "missing_roles"
     else:
         assert validate_account_role_catalog(account, "tencent", refuse_permanent_roles=False) == PERMANENT
 

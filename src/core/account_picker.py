@@ -73,6 +73,11 @@ class ClassifiedRows:
     table_rows: int = 0
 
 
+def catalog_marker(roles: Sequence[dict]) -> bool:
+    """The projection's ``p`` marker: every role is permanent, so the account has nothing refusable-free to offer."""
+    return bool(roles) and all(role.get("time_limited") is False for role in roles)
+
+
 def classify_rows(rows: Iterable[dict], provider: str) -> ClassifiedRows:
     entries = []
     excluded = Counter()
@@ -81,7 +86,9 @@ def classify_rows(rows: Iterable[dict], provider: str) -> ClassifiedRows:
         table_rows += 1
         try:
             # The permanent-role flag is deliberately not read here: classification reports
-            # permanent roles as a marker instead of excluding them.
+            # permanent roles as a marker instead of excluding them. The marker means every role is
+            # permanent: the validator drops a permanent role and keeps the account, so only an
+            # account left with no role is hidden.
             roles = validate_account_role_catalog(row, provider, refuse_permanent_roles=False)
             build_account_option(row, provider)
         except (RoleCatalogValidationError, AccountOptionValidationError) as error:
@@ -91,7 +98,7 @@ def classify_rows(rows: Iterable[dict], provider: str) -> ClassifiedRows:
             Entry(
                 account_id=row["account_id"],
                 name=row["account_name"],
-                permanent=any(role["time_limited"] is False for role in roles),
+                permanent=catalog_marker(roles),
             )
         )
     entries.sort(key=lambda entry: (entry.name.casefold(), entry.account_id))

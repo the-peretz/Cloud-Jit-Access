@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "RoleAssignmentExists",
+    "message": "Existing assignment private-id"
+  }
+}

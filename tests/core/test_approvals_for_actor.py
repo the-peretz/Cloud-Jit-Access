@@ -21,7 +21,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.core.approvals import approve_for_actor, deny_for_actor
-from src.core.errors import InvalidState, NotFound
+from src.core.errors import InvalidState, NotFound, PolicyViolation, SelfApproval
 from src.models.request import AccessRequest
 
 
@@ -481,3 +481,66 @@ class TestSlackPathUntouched:
             if "approve_for_actor" in path.read_text() or "deny_for_actor" in path.read_text()
         ]
         assert offenders == []
+
+
+class TestApproveForActorSelfApproval:
+    """``forbid_self_approval_by``: a person admitted by a console role cannot approve their own request."""
+
+    @staticmethod
+    def _approve(request, **kwargs):
+        after = _make_request(status="approved")
+        with (
+            patch("src.core.approvals.get_access_request", side_effect=[request, after]),
+            patch("src.core.approvals.approve") as engine,
+        ):
+            try:
+                approve_for_actor(request_id="req-1", approver_id="dana@example.com", client=MagicMock(), **kwargs)
+            except SelfApproval as error:
+                engine.assert_not_called()
+                return error
+            engine.assert_called_once()
+            return None
+
+    @pytest.mark.parametrize(
+        "requester,actor",
+        [
+            ("dana@example.com", "dana@example.com"),
+            ("Dana@Example.COM", "dana@example.com"),
+            ("dana@example.com", "  DANA@example.com  "),
+            (" dana@example.com\n", "dana@example.com"),
+            ("", "dana@example.com"),
+            ("   ", "dana@example.com"),
+            (None, "dana@example.com"),
+            ("user@example.com", ""),
+            ("user@example.com", "  "),
+        ],
+    )
+    def test_own_or_unprovable_request_is_refused(self, requester, actor):
+        error = self._approve(_make_request(user_email=requester), forbid_self_approval_by=actor)
+        assert error is not None
+        assert (error.code, str(error)) == ("self_approval", "You cannot approve your own request.")
+
+    def test_someone_elses_request_is_approved(self):
+        assert self._approve(_make_request(), forbid_self_approval_by="dana@example.com") is None
+
+    @pytest.mark.parametrize("requester", ["dana@example.com", ""])
+    def test_without_the_argument_nothing_changes(self, requester):
+        # The rules re-check refuses a blank requester by itself; stubbed so only the new guard could differ.
+        with patch("src.core.approvals.evaluate_request", return_value=MagicMock(action="allow")):
+            assert self._approve(_make_request(user_email=requester)) is None
+
+    @pytest.mark.parametrize("status", APPROVE_REJECTED + APPROVE_PERMITTED)
+    def test_the_refusal_does_not_depend_on_the_status(self, status):
+        request = _make_request(status=status, user_email="dana@example.com")
+        assert self._approve(request, forbid_self_approval_by="dana@example.com") is not None
+
+    def test_the_github_refusal_still_comes_first(self):
+        request = _make_request(cloud_provider="github", user_email="dana@example.com")
+        with patch("src.core.approvals.get_access_request", return_value=request):
+            with pytest.raises(PolicyViolation):
+                approve_for_actor(
+                    request_id="req-1",
+                    approver_id="dana@example.com",
+                    client=MagicMock(),
+                    forbid_self_approval_by="dana@example.com",
+                )

@@ -3,6 +3,7 @@ must never be able to forge a bound line or ping a channel."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from datetime import UTC, datetime
 
@@ -520,3 +521,88 @@ def test_the_legacy_confirmation_keeps_the_limits_note():
     _text, blocks = slack_rendering.render_github_confirmation(_intent(), CONTEXT)
 
     assert slack_rendering._limits_note() in blocks
+
+
+def _bound_text(context: RenderContext) -> str:
+    _, blocks = slack_rendering.render_github_approval(_intent(), context)
+    return next(obj["text"] for _, obj in _text_objects(blocks) if "*Organization:*" in obj["text"])
+
+
+def test_the_bound_section_shows_the_org_login_and_id():
+    context = RenderContext(repository_name="repo", approved_duration_hours=2, organization_login="acmesecurity")
+
+    assert "*Organization:* `acmesecurity` (id `ORG-1`)" in _bound_text(context)
+
+
+def test_an_unknown_login_falls_back_to_the_id_line():
+    context = RenderContext(repository_name="repo", approved_duration_hours=2, organization_login=None)
+
+    text = _bound_text(context)
+    assert "*Organization:* `ORG-1`\n" in text
+    assert "(id `ORG-1`)" not in text.split("*Organization:*")[1].split("\n")[0]
+
+
+def test_the_org_login_is_escaped():
+    context = RenderContext(repository_name="repo", approved_duration_hours=2, organization_login="a<b>&")
+
+    assert "`a&lt;b&gt;&amp;` (id `ORG-1`)" in _bound_text(context)
+
+
+def _requester_line(actor_id: str) -> str:
+    base = _intent()
+    identity = dataclasses.replace(base.identity, actor_id=actor_id)
+    intent = dataclasses.replace(base, actor_id=actor_id, identity=identity)
+    section = slack_rendering._bound_section(intent, CONTEXT)
+    return next(line for line in section["text"]["text"].split("\n") if line.startswith("*Requested by:*"))
+
+
+def test_an_email_requester_renders_as_text_not_a_mention():
+    line = _requester_line("web:alice@example.test")
+
+    assert line == "*Requested by:* alice@example.test (web console)"
+    assert "<@web:" not in line
+
+
+def test_an_mcp_requester_renders_with_its_surface():
+    assert _requester_line("mcp:alice@example.test") == "*Requested by:* alice@example.test (MCP)"
+
+
+def test_a_slack_requester_still_renders_as_a_mention():
+    assert _requester_line("U01ABCDEFGH") == "*Requested by:* <@U01ABCDEFGH>"
+
+
+def test_slack_origin_section_text_is_byte_identical():
+    # Literal copy of the base output for the same fixture, captured before the change.
+    expected = {
+        "type": "section",
+        "text": {
+            "type": "mrkdwn",
+            "text": "*Repository:* `mergify-&lt;playground&gt;` (id `900000019`)\n"
+            "*Organization:* `ORG-1`\n"
+            "*Role:* `write`\n"
+            "*Duration:* 4 h requested · up to 2 h by policy\n"
+            "*Subject:* `alex&lt;b&gt;` (GitHub id `999`)\n"
+            "*Requested by:* <@U_REQUESTER>\n"
+            "*Requested at:* 2026-09-24T12:00:00+00:00",
+        },
+    }
+
+    assert slack_rendering._bound_section(_intent(), CONTEXT) == expected
+
+
+def test_an_email_requester_is_escaped():
+    line = _requester_line("web:a<b>&c@example.test")
+
+    assert line == f"*Requested by:* {slack_rendering.escape_mrkdwn('a<b>&c@example.test')} (web console)"
+    assert "<b>" not in line
+
+
+def test_an_email_requester_with_a_control_character_cannot_forge_a_line():
+    base = _intent()
+    actor_id = "web:a\n*Role:* `admin`@example.test"
+    identity = dataclasses.replace(base.identity, actor_id=actor_id)
+    intent = dataclasses.replace(base, actor_id=actor_id, identity=identity)
+
+    lines = slack_rendering._bound_section(intent, CONTEXT)["text"]["text"].split("\n")
+
+    assert not [line for line in lines if line.startswith("*Role:* `admin`")]

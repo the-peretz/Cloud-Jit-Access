@@ -502,7 +502,7 @@ class TestGitHubReRequestIsRefusedOnTheGeneralLambda:
     def test_a_github_re_request_click_is_refused_with_no_github_env(self, monkeypatch):
         """Reproduces the KeyError: main's real environment carries no
         GITHUB_* variables (infrastructure/terraform/lambda.tf), so
-        default_deps() raises KeyError('GITHUB_ORGANIZATION_ID') today.
+        default_deps() raises KeyError('GITHUB_ORGANIZATIONS') today.
 
         Imports the MODULE, not the constant, and reads the constant off it
         AFTER the call: at the branch base ``GITHUB_RE_REQUEST_REFUSAL``
@@ -513,7 +513,7 @@ class TestGitHubReRequestIsRefusedOnTheGeneralLambda:
         """
         import src.handlers.re_request as re_request_module
 
-        for name in ("GITHUB_ORGANIZATION_ID", "GITHUB_CATALOG_TABLE", "GITHUB_ENTITLEMENTS_TABLE"):
+        for name in ("GITHUB_ORGANIZATIONS", "GITHUB_CATALOG_TABLE", "GITHUB_ENTITLEMENTS_TABLE"):
             monkeypatch.delenv(name, raising=False)
         client = MagicMock()
         body = {
@@ -617,9 +617,18 @@ class TestGitHubReRequestIsRefusedOnTheGeneralLambda:
         """
         import src.handlers.re_request as re_request_module
 
-        monkeypatch.setenv("GITHUB_ORGANIZATION_ID", "org-1")
+        from src.handlers import github_jit as github_jit_module
+
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", "4242:acmesecurity")
         monkeypatch.setenv("GITHUB_CATALOG_TABLE", "gh-catalog")
         monkeypatch.setenv("GITHUB_ENTITLEMENTS_TABLE", "gh-entitlements")
+        # With the NEW env shape set, a bundle WOULD build; the refusal must come from the
+        # unconditional guard, so building one at all is a failure (not merely a wrong answer).
+        monkeypatch.setattr(
+            github_jit_module,
+            "default_deps",
+            lambda: (_ for _ in ()).throw(AssertionError("a GitHub re-request must not build a bundle")),
+        )
         client = MagicMock()
         body = {
             "user": {"id": "U123"},

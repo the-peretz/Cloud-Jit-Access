@@ -170,7 +170,7 @@ def test_the_default_run_writes_NOTHING(seeded_world):
     the word "dry-run" in the output."""
     from src.security.policy_authority import RULESET_KEY
 
-    code, payload = _run("--reviewed-by", "alexm@acme.example")
+    code, payload = _run("--reviewed-by", "alice@example.test")
 
     assert code == 0
     assert payload["mode"] == "dry-run"
@@ -181,7 +181,7 @@ def test_the_default_run_writes_NOTHING(seeded_world):
 def test_the_dry_run_names_every_document_and_its_digest(seeded_world):
     """The plan is a reviewable artifact: an operator approves THIS, so it must
     say what would be written, not merely that something would be."""
-    code, payload = _run("--reviewed-by", "alexm@acme.example")
+    code, payload = _run("--reviewed-by", "alice@example.test")
 
     assert code == 0
     keys = {entry["key"]: entry for entry in payload["plan"]}
@@ -207,14 +207,14 @@ def test_the_dry_run_names_every_document_and_its_digest(seeded_world):
 def test_running_twice_is_the_same_as_running_once(seeded_world):
     from src.security.policy_authority import RULESET_KEY
 
-    first_code, first = _run("--reviewed-by", "alexm@acme.example", "--write")
+    first_code, first = _run("--reviewed-by", "alice@example.test", "--write")
     assert first_code == 0
     assert {r["result"] for r in first["results"]} == {"seeded"}
 
     seeded = _protected(RULESET_KEY)
     assert seeded is not None and seeded.version == 1
 
-    second_code, second = _run("--reviewed-by", "alexm@acme.example", "--write")
+    second_code, second = _run("--reviewed-by", "alice@example.test", "--write")
 
     assert second_code == 0, "a second run must be a no-op, not an error"
     assert {r["result"] for r in second["results"]} == {"skipped"}
@@ -232,7 +232,7 @@ def test_a_document_that_has_DRIFTED_from_its_source_is_reported_not_overwritten
     """
     from src.security.policy_authority import RULESET_KEY
 
-    _run("--reviewed-by", "alexm@acme.example", "--write")
+    _run("--reviewed-by", "alice@example.test", "--write")
     before = _protected(RULESET_KEY)
 
     # The public copy moves on (an admin edit, or tampering).
@@ -240,7 +240,7 @@ def test_a_document_that_has_DRIFTED_from_its_source_is_reported_not_overwritten
         Item={**_public_ruleset(version=48), "default_action": "allow"}
     )
 
-    code, payload = _run("--reviewed-by", "alexm@acme.example", "--write")
+    code, payload = _run("--reviewed-by", "alice@example.test", "--write")
 
     assert code == 0
     ruleset_entry = next(e for e in payload["results"] if e["key"] == RULESET_KEY)
@@ -266,7 +266,7 @@ def test_an_UNVERSIONED_ruleset_is_refused(seeded_world):
     document.pop("version")
     seeded_world.Table(get_table_name("role_policies")).put_item(Item=document)
 
-    code, _ = _run("--reviewed-by", "alexm@acme.example", "--write")
+    code, _ = _run("--reviewed-by", "alice@example.test", "--write")
 
     assert code == 2
     assert _protected(RULESET_KEY) is None
@@ -284,7 +284,7 @@ def test_a_MALFORMED_ruleset_is_refused_by_the_REAL_validator(seeded_world):
     broken["rules"][0]["action"] = "maybe"
     seeded_world.Table(get_table_name("role_policies")).put_item(Item=broken)
 
-    code, _ = _run("--reviewed-by", "alexm@acme.example", "--write")
+    code, _ = _run("--reviewed-by", "alice@example.test", "--write")
 
     assert code == 2
     assert _protected(RULESET_KEY) is None
@@ -343,12 +343,12 @@ def test_provenance_is_recorded_beside_each_seeded_document(seeded_world):
     later drift warning meaningful."""
     from src.security.policy_authority import RULESET_KEY, PolicyAuthorityStore
 
-    _run("--reviewed-by", "alexm@acme.example", "--write")
+    _run("--reviewed-by", "alice@example.test", "--write")
 
     store = PolicyAuthorityStore(table_name=AUTHORITY_TABLE, region_name="us-east-1")
     provenance = store.read_provenance(RULESET_KEY)
     assert provenance is not None
-    assert provenance["reviewed_by"] == "alexm@acme.example"
+    assert provenance["reviewed_by"] == "alice@example.test"
     assert provenance["source"] == "public_tables"
     assert provenance["content_sha256"]
 
@@ -368,7 +368,7 @@ def test_reproject_rewrites_the_public_row_from_the_PROTECTED_document(seeded_wo
 
     from src.config import get_table_name
 
-    _run("--reviewed-by", "alexm@acme.example", "--write")
+    _run("--reviewed-by", "alice@example.test", "--write")
 
     store = PolicyAuthorityStore(table_name=AUTHORITY_TABLE, region_name="us-east-1")
     protected_doc = dict(store.read(RULESET_KEY).value)
@@ -395,7 +395,7 @@ def test_reproject_rewrites_the_public_row_from_the_PROTECTED_document(seeded_wo
 def test_reproject_without_write_changes_nothing(seeded_world):
     from src.config import get_table_name
 
-    _run("--reviewed-by", "alexm@acme.example", "--write")
+    _run("--reviewed-by", "alice@example.test", "--write")
     table = seeded_world.Table(get_table_name("role_policies"))
     before = table.get_item(Key={"policy_id": "ruleset"})["Item"]
 
@@ -411,7 +411,7 @@ def test_reproject_never_writes_PROTECTED_state(seeded_world):
     enforces -- which is what makes it safe to run during an incident."""
     from src.security.policy_authority import RULESET_KEY
 
-    _run("--reviewed-by", "alexm@acme.example", "--write")
+    _run("--reviewed-by", "alice@example.test", "--write")
     before = _protected(RULESET_KEY)
 
     _run("--reproject", "--write")
@@ -449,7 +449,7 @@ def test_an_empty_workflows_table_still_seeds_the_DOCUMENT(seeded_world):
     """
     from src.security.policy_authority import WORKFLOWS_KEY
 
-    code, payload = _run("--reviewed-by", "alexm@acme.example", "--write")
+    code, payload = _run("--reviewed-by", "alice@example.test", "--write")
     assert code == 0
 
     document = _protected(WORKFLOWS_KEY)
@@ -471,7 +471,7 @@ def test_a_workflow_row_without_an_id_is_refused_before_anything_is_written(seed
 
     # Patched at the DYNAMO seam, which is where read_sources imports it from.
     with patch("src.services.dynamo.scan_workflow_items", return_value=[{"name": "nameless"}]):
-        code, payload = _run("--reviewed-by", "alexm@acme.example", "--write")
+        code, payload = _run("--reviewed-by", "alice@example.test", "--write")
 
     assert code != 0
     assert _protected(RULESET_KEY) is None, "a refused plan still wrote the ruleset -- the seed was partial"
@@ -495,45 +495,196 @@ def tfvars_org_id(monkeypatch, tmp_path):
     """
     from scripts import seed_protected_policy
 
-    def _write(org_id: str) -> None:
-        path = tmp_path / "terraform.tfvars.example"
-        path.write_text(f'github_organization_id = "{org_id}" # NUMERIC, verified via `gh api`\n')
+    def _write(*org_ids: str) -> None:
+        path = tmp_path / "terraform.tfvars"
+        entries = "".join(
+            "  {\n"
+            f'    organization_id        = "{org_id}" # NUMERIC, verified via `gh api`\n'
+            f'    login                  = "org-{org_id}"\n'
+            '    app_id                 = "1234567"\n'
+            '    private_key_secret_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:k-AbCdEf"\n'
+            "  },\n"
+            for org_id in org_ids
+        )
+        path.write_text(f'other_value = "1"\ngithub_organizations = [\n{entries}]\nafter = "x"\n')
         monkeypatch.setattr(seed_protected_policy, "TFVARS_PATH", path)
 
     _write(EXAMPLE_ORG_ID)
     return _write
 
 
-def test_local_tfvars_reads_reviewed_organization_id(tfvars_org_id):
-    from scripts.seed_protected_policy import _read_reviewed_organization_id
+def test_local_tfvars_parses_to_digit_strings(tfvars_org_id):
+    from scripts.seed_protected_policy import _read_committed_organization_ids
 
-    assert _read_reviewed_organization_id() == EXAMPLE_ORG_ID
-    tfvars_org_id("87000001")
-    assert _read_reviewed_organization_id() == "87000001"
+    organization_ids = _read_committed_organization_ids()
+
+    assert isinstance(organization_ids, tuple) and organization_ids
+    assert all(isinstance(value, str) and value.isdigit() for value in organization_ids)
+
+
+def test_every_organization_id_in_the_list_is_read_in_order(tfvars_org_id):
+    from scripts.seed_protected_policy import _read_committed_organization_ids
+
+    tfvars_org_id("10000001", "11111111")
+
+    assert _read_committed_organization_ids() == ("10000001", "11111111")
+
+
+def test_a_commented_out_entry_is_not_read(monkeypatch, tmp_path):
+    from scripts import seed_protected_policy
+
+    path = tmp_path / "terraform.tfvars"
+    path.write_text(
+        "github_organizations = [\n"
+        '  { organization_id = "10000001", login = "a", app_id = "1", private_key_secret_arn = "x" },\n'
+        '  # { organization_id = "11111111", login = "b" },\n'
+        '  // { organization_id = "22222222", login = "c" },\n'
+        '  { organization_id = "33333333", login = "d" }, # organization_id = "44444444"\n'
+        "]\n"
+    )
+    monkeypatch.setattr(seed_protected_policy, "TFVARS_PATH", path)
+
+    assert seed_protected_policy._read_committed_organization_ids() == ("10000001", "33333333")
+
+
+def test_an_installation_for_an_org_not_in_the_list_is_refused(seeded_world, tfvars_org_id):
+    """The check is membership in the committed list, not equality with one
+    value: either listed org is accepted, an unlisted one is refused before any
+    write and the refusal names the given id."""
+    tfvars_org_id(EXAMPLE_ORG_ID, "11111111")
+
+    code, stderr, _ = _run_capture(
+        "--reviewed-by",
+        "alice@example.test",
+        "--github-installation",
+        f"22222222:{EXAMPLE_INSTALLATION_ID}",
+        "--write",
+    )
+    assert code == 2
+    assert "22222222" in stderr
+
+    code, _payload = _run(
+        "--reviewed-by",
+        "alice@example.test",
+        "--github-installation",
+        f"11111111:{EXAMPLE_INSTALLATION_ID}",
+        "--write",
+    )
+    assert code == 0, "the second listed organization was refused"
+
+
+def test_two_installations_seed_two_per_org_documents(seeded_world, tfvars_org_id):
+    from src.github_jit.authority import installation_document_key
+
+    tfvars_org_id(EXAMPLE_ORG_ID, "100000002")
+
+    code, _ = _run(
+        "--reviewed-by",
+        "alice@example.test",
+        "--github-installation",
+        f"{EXAMPLE_ORG_ID}:{EXAMPLE_INSTALLATION_ID}",
+        "--github-installation",
+        "100000002:222222222",
+        "--write",
+    )
+
+    assert code == 0
+    assert _protected(installation_document_key(EXAMPLE_ORG_ID)).value == {
+        "organization_id": EXAMPLE_ORG_ID,
+        "installation_id": EXAMPLE_INSTALLATION_ID,
+    }
+    assert _protected(installation_document_key("100000002")).value == {
+        "organization_id": "100000002",
+        "installation_id": "222222222",
+    }
+
+
+def test_an_installation_for_an_org_missing_from_tfvars_is_refused_before_any_write(seeded_world, tfvars_org_id):
+    from src.github_jit.authority import installation_document_key
+    from src.security.policy_authority import RULESET_KEY
+
+    code, stderr, _ = _run_capture(
+        "--reviewed-by",
+        "alice@example.test",
+        "--github-installation",
+        f"{EXAMPLE_ORG_ID}:{EXAMPLE_INSTALLATION_ID}",
+        "--github-installation",
+        "100000002:222222222",  # not in the one-org tfvars
+        "--write",
+    )
+
+    assert code == 2
+    assert "100000002" in stderr
+    assert _protected(RULESET_KEY) is None
+    assert _protected(installation_document_key(EXAMPLE_ORG_ID)) is None, "the valid half was written anyway"
+
+
+def test_the_bare_legacy_key_is_never_written(seeded_world, tfvars_org_id):
+    code, _ = _run(
+        "--reviewed-by",
+        "alice@example.test",
+        "--github-installation",
+        f"{EXAMPLE_ORG_ID}:{EXAMPLE_INSTALLATION_ID}",
+        "--write",
+    )
+
+    assert code == 0
+    assert _protected("github_installation") is None
+
+
+def test_the_bare_legacy_key_is_not_an_accepted_only_key(seeded_world, tfvars_org_id):
+    code, stderr, _ = _run_capture(
+        "--reviewed-by",
+        "alice@example.test",
+        "--github-installation",
+        f"{EXAMPLE_ORG_ID}:{EXAMPLE_INSTALLATION_ID}",
+        "--only",
+        "github_installation",
+        "--write",
+    )
+
+    assert code == 2
+    assert _protected("github_installation") is None
+
+
+def test_the_same_org_twice_in_one_run_is_refused(seeded_world, tfvars_org_id):
+    code, stderr, _ = _run_capture(
+        "--reviewed-by",
+        "alice@example.test",
+        "--github-installation",
+        f"{EXAMPLE_ORG_ID}:{EXAMPLE_INSTALLATION_ID}",
+        "--github-installation",
+        f"{EXAMPLE_ORG_ID}:999",
+        "--write",
+    )
+
+    assert code == 2
+    assert EXAMPLE_ORG_ID in stderr
+    assert _protected(f"github_installation#{EXAMPLE_ORG_ID}") is None
 
 
 def test_dry_run_with_github_installation_names_a_fourth_document_and_writes_nothing(seeded_world, tfvars_org_id):
-    from src.github_jit.authority import INSTALLATION_DOCUMENT_KEY
+    from src.github_jit.authority import installation_document_key
 
     code, payload = _run(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--github-installation",
         f"{EXAMPLE_ORG_ID}:{EXAMPLE_INSTALLATION_ID}",
     )
 
     assert code == 0
     keys = {entry["key"]: entry for entry in payload["plan"]}
-    assert set(keys) == {"ruleset", "auto_approve", "workflows", INSTALLATION_DOCUMENT_KEY}
-    assert keys[INSTALLATION_DOCUMENT_KEY]["action"] == "seed"
-    assert _protected(INSTALLATION_DOCUMENT_KEY) is None, "the DRY RUN wrote the installation document"
+    assert set(keys) == {"ruleset", "auto_approve", "workflows", installation_document_key(EXAMPLE_ORG_ID)}
+    assert keys[installation_document_key(EXAMPLE_ORG_ID)]["action"] == "seed"
+    assert _protected(installation_document_key(EXAMPLE_ORG_ID)) is None, "the DRY RUN wrote the installation document"
 
 
 def test_omitting_github_installation_leaves_only_the_original_three_documents(seeded_world):
     """The flag is OPTIONAL: a run that does not pass it must not seed, or even
     plan, a fourth document -- rollouts that don't need GitHub JIT yet must be
     unaffected."""
-    code, payload = _run("--reviewed-by", "alexm@acme.example")
+    code, payload = _run("--reviewed-by", "alice@example.test")
 
     assert code == 0
     keys = {entry["key"] for entry in payload["plan"]}
@@ -541,18 +692,18 @@ def test_omitting_github_installation_leaves_only_the_original_three_documents(s
 
 
 def test_write_seeds_the_installation_document_with_exactly_two_string_keys(seeded_world, tfvars_org_id):
-    from src.github_jit.authority import INSTALLATION_DOCUMENT_KEY
+    from src.github_jit.authority import installation_document_key
 
     code, payload = _run(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--github-installation",
         f"{EXAMPLE_ORG_ID}:{EXAMPLE_INSTALLATION_ID}",
         "--write",
     )
 
     assert code == 0
-    document = _protected(INSTALLATION_DOCUMENT_KEY)
+    document = _protected(installation_document_key(EXAMPLE_ORG_ID))
     assert document is not None
     assert document.value == {"organization_id": EXAMPLE_ORG_ID, "installation_id": EXAMPLE_INSTALLATION_ID}
     assert isinstance(document.value["organization_id"], str)
@@ -560,23 +711,23 @@ def test_write_seeds_the_installation_document_with_exactly_two_string_keys(seed
 
 
 def test_second_run_reports_already_seeded_for_the_installation_document(seeded_world, tfvars_org_id):
-    from src.github_jit.authority import INSTALLATION_DOCUMENT_KEY
+    from src.github_jit.authority import installation_document_key
 
     argv = (
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--github-installation",
         f"{EXAMPLE_ORG_ID}:{EXAMPLE_INSTALLATION_ID}",
         "--write",
     )
     first_code, first = _run(*argv)
     assert first_code == 0
-    assert {r["result"] for r in first["results"] if r["key"] == INSTALLATION_DOCUMENT_KEY} == {"seeded"}
+    assert {r["result"] for r in first["results"] if r["key"] == installation_document_key(EXAMPLE_ORG_ID)} == {"seeded"}
 
     second_code, second = _run(*argv)
 
     assert second_code == 0
-    installation_result = next(r for r in second["results"] if r["key"] == INSTALLATION_DOCUMENT_KEY)
+    installation_result = next(r for r in second["results"] if r["key"] == installation_document_key(EXAMPLE_ORG_ID))
     assert installation_result["result"] == "skipped"
     assert installation_result["action"] == "already_seeded"
 
@@ -585,11 +736,11 @@ def test_installation_digest_drift_is_surfaced_not_silently_passed_over(seeded_w
     """A second run naming a DIFFERENT installation id must warn, not
     overwrite -- the same "normal after an admin edit, confirm it was yours"
     contract the ruleset drift test proves."""
-    from src.github_jit.authority import INSTALLATION_DOCUMENT_KEY
+    from src.github_jit.authority import installation_document_key
 
     _run(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--github-installation",
         f"{EXAMPLE_ORG_ID}:{EXAMPLE_INSTALLATION_ID}",
         "--write",
@@ -597,17 +748,17 @@ def test_installation_digest_drift_is_surfaced_not_silently_passed_over(seeded_w
 
     code, payload = _run(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--github-installation",
         f"{EXAMPLE_ORG_ID}:999999999",
         "--write",
     )
 
     assert code == 0
-    entry = next(r for r in payload["results"] if r["key"] == INSTALLATION_DOCUMENT_KEY)
+    entry = next(r for r in payload["results"] if r["key"] == installation_document_key(EXAMPLE_ORG_ID))
     assert entry["result"] == "skipped"
     assert "warning" in entry and "DIFFERS" in entry["warning"]
-    stored = _protected(INSTALLATION_DOCUMENT_KEY)
+    stored = _protected(installation_document_key(EXAMPLE_ORG_ID))
     assert stored.value["installation_id"] == EXAMPLE_INSTALLATION_ID, "the installation document was overwritten"
 
 
@@ -622,7 +773,7 @@ def test_organization_id_mismatch_against_tfvars_is_refused_before_any_write(see
     wrong_org = "11111111"
     code, stderr, _ = _run_capture(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--github-installation",
         f"{wrong_org}:{EXAMPLE_INSTALLATION_ID}",
         "--write",
@@ -644,21 +795,21 @@ def test_the_expected_organization_id_comes_from_the_tfvars_FILE_not_a_constant(
     requires the tool to accept a matching installation for THAT id, which a
     hardcoded check could never do.
     """
-    from src.github_jit.authority import INSTALLATION_DOCUMENT_KEY
+    from src.github_jit.authority import installation_document_key
 
     different_org = "99999999"
     tfvars_org_id(different_org)
 
     code, payload = _run(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--github-installation",
         f"{different_org}:{EXAMPLE_INSTALLATION_ID}",
         "--write",
     )
 
     assert code == 0
-    stored = _protected(INSTALLATION_DOCUMENT_KEY)
+    stored = _protected(installation_document_key(different_org))
     assert stored is not None
     assert stored.value["organization_id"] == different_org
 
@@ -669,7 +820,7 @@ def test_an_installation_matching_the_OLD_organization_is_refused_once_tfvars_ch
 
     code, stderr, _ = _run_capture(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--github-installation",
         f"{EXAMPLE_ORG_ID}:{EXAMPLE_INSTALLATION_ID}",
         "--write",
@@ -700,7 +851,7 @@ def test_malformed_github_installation_input_is_refused_before_any_write(seeded_
 
     code, stderr, _ = _run_capture(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--github-installation",
         malformed,
         "--write",
@@ -718,7 +869,7 @@ def test_a_refusal_in_the_installation_document_does_not_partially_seed_the_othe
 
     code, _ = _run(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--github-installation",
         "99999999:820000001",  # wrong organization
         "--write",
@@ -735,22 +886,22 @@ def test_provenance_for_the_installation_document_names_the_operator_argument_so
     but this one did not come from a public table, it came from the operator's
     ``--github-installation`` argument, and the provenance record must say so
     honestly rather than lie about where it came from."""
-    from src.github_jit.authority import INSTALLATION_DOCUMENT_KEY
+    from src.github_jit.authority import installation_document_key
     from src.security.policy_authority import PolicyAuthorityStore
 
     _run(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--github-installation",
         f"{EXAMPLE_ORG_ID}:{EXAMPLE_INSTALLATION_ID}",
         "--write",
     )
 
     store = PolicyAuthorityStore(table_name=AUTHORITY_TABLE, region_name="us-east-1")
-    provenance = store.read_provenance(INSTALLATION_DOCUMENT_KEY)
+    provenance = store.read_provenance(installation_document_key(EXAMPLE_ORG_ID))
     assert provenance is not None
     assert provenance["source"] != "public_tables"
-    assert provenance["reviewed_by"] == "alexm@acme.example"
+    assert provenance["reviewed_by"] == "alice@example.test"
 
 
 def test_github_installation_is_not_seeded_when_tfvars_is_unreadable(seeded_world, tmp_path, monkeypatch):
@@ -763,7 +914,7 @@ def test_github_installation_is_not_seeded_when_tfvars_is_unreadable(seeded_worl
 
     code, stderr, _ = _run_capture(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--github-installation",
         f"{EXAMPLE_ORG_ID}:{EXAMPLE_INSTALLATION_ID}",
         "--write",
@@ -779,20 +930,20 @@ def test_only_github_installation_plans_ONLY_that_key(seeded_world, tfvars_org_i
     """The other keys must be ABSENT from the plan entirely -- not merely
     marked skip -- or a dry run reviewed for "only github_installation" would
     silently also commit to seeding the ruleset."""
-    from src.github_jit.authority import INSTALLATION_DOCUMENT_KEY
+    from src.github_jit.authority import installation_document_key
 
     code, payload = _run(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--github-installation",
         f"{EXAMPLE_ORG_ID}:{EXAMPLE_INSTALLATION_ID}",
         "--only",
-        "github_installation",
+        f"github_installation#{EXAMPLE_ORG_ID}",
     )
 
     assert code == 0
     keys = {entry["key"] for entry in payload["plan"]}
-    assert keys == {INSTALLATION_DOCUMENT_KEY}
+    assert keys == {installation_document_key(EXAMPLE_ORG_ID)}
 
 
 def test_only_write_seeds_ONLY_the_selected_key_and_nothing_else(seeded_world, tfvars_org_id):
@@ -800,22 +951,22 @@ def test_only_write_seeds_ONLY_the_selected_key_and_nothing_else(seeded_world, t
     admin_emails/workflows/auto_approve/admin_users; ruleset is genuinely
     absent. ``--only github_installation --write`` must seed that key and
     leave ruleset/auto_approve/workflows UNSEEDED."""
-    from src.github_jit.authority import INSTALLATION_DOCUMENT_KEY
+    from src.github_jit.authority import installation_document_key
     from src.security.policy_authority import AUTO_APPROVE_KEY, RULESET_KEY, WORKFLOWS_KEY
 
     code, payload = _run(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--github-installation",
         f"{EXAMPLE_ORG_ID}:{EXAMPLE_INSTALLATION_ID}",
         "--only",
-        "github_installation",
+        f"github_installation#{EXAMPLE_ORG_ID}",
         "--write",
     )
 
     assert code == 0
-    assert {r["key"] for r in payload["results"]} == {INSTALLATION_DOCUMENT_KEY}
-    assert _protected(INSTALLATION_DOCUMENT_KEY) is not None
+    assert {r["key"] for r in payload["results"]} == {installation_document_key(EXAMPLE_ORG_ID)}
+    assert _protected(installation_document_key(EXAMPLE_ORG_ID)) is not None
     assert _protected(RULESET_KEY) is None, "--only leaked into seeding the ruleset"
     assert _protected(AUTO_APPROVE_KEY) is None
     assert _protected(WORKFLOWS_KEY) is None
@@ -825,15 +976,15 @@ def test_only_dry_run_and_write_plan_the_SAME_set(seeded_world, tfvars_org_id):
     """THE HONESTY PROPERTY. A dry run that previews a different set than
     --write actually commits is worse than no dry run: an operator approves
     the preview, not the code."""
-    from src.github_jit.authority import INSTALLATION_DOCUMENT_KEY
+    from src.github_jit.authority import installation_document_key
 
     argv = (
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--github-installation",
         f"{EXAMPLE_ORG_ID}:{EXAMPLE_INSTALLATION_ID}",
         "--only",
-        "github_installation",
+        f"github_installation#{EXAMPLE_ORG_ID}",
     )
 
     dry_code, dry_payload = _run(*argv)
@@ -844,7 +995,7 @@ def test_only_dry_run_and_write_plan_the_SAME_set(seeded_world, tfvars_org_id):
     assert write_code == 0
     write_keys = {entry["key"] for entry in write_payload["results"]}
 
-    assert dry_keys == write_keys == {INSTALLATION_DOCUMENT_KEY}
+    assert dry_keys == write_keys == {installation_document_key(EXAMPLE_ORG_ID)}
 
 
 def test_only_with_an_unknown_key_is_refused_before_any_write(seeded_world):
@@ -855,7 +1006,7 @@ def test_only_with_an_unknown_key_is_refused_before_any_write(seeded_world):
 
     code, stderr, _ = _run_capture(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--only",
         "rulesett",
         "--write",
@@ -874,9 +1025,9 @@ def test_only_github_installation_without_the_flag_is_refused_as_unplannable(see
     that anything was wrong."""
     code, stderr, _ = _run_capture(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--only",
-        "github_installation",
+        f"github_installation#{EXAMPLE_ORG_ID}",
         "--write",
     )
 
@@ -887,7 +1038,7 @@ def test_only_github_installation_without_the_flag_is_refused_as_unplannable(see
 def test_omitting_only_is_unchanged_from_today(seeded_world):
     """The default (no --only) must plan every configured document exactly as
     before this flag existed."""
-    code, payload = _run("--reviewed-by", "alexm@acme.example")
+    code, payload = _run("--reviewed-by", "alice@example.test")
 
     assert code == 0
     keys = {entry["key"] for entry in payload["plan"]}
@@ -898,7 +1049,7 @@ def test_only_with_several_keys_works(seeded_world):
     """A comma-separated list selects exactly that set."""
     code, payload = _run(
         "--reviewed-by",
-        "alexm@acme.example",
+        "alice@example.test",
         "--only",
         "ruleset,auto_approve",
     )
@@ -911,7 +1062,7 @@ def test_only_with_several_keys_works(seeded_world):
 def test_only_ruleset_alone_plans_just_the_ruleset(seeded_world):
     """``--only ruleset`` must work as a general selection -- not a
     github_installation special case."""
-    code, payload = _run("--reviewed-by", "alexm@acme.example", "--only", "ruleset")
+    code, payload = _run("--reviewed-by", "alice@example.test", "--only", "ruleset")
 
     assert code == 0
     keys = {entry["key"] for entry in payload["plan"]}
@@ -1208,7 +1359,14 @@ def test_replace_of_an_unseeded_catalog_is_refused(seeded_world, catalog_file):
 
 
 def test_replace_is_refused_for_every_non_catalog_key(seeded_world, catalog_file):
-    for key in ("ruleset", "auto_approve", "workflows", "github_installation", "admin_emails"):
+    for key in (
+        "ruleset",
+        "auto_approve",
+        "workflows",
+        "github_installation",
+        "github_installation#10000001",
+        "admin_emails",
+    ):
         code, err, _ = _run_capture(
             "--reviewed-by",
             "d@o.s",
@@ -1351,3 +1509,38 @@ def test_the_tool_never_plans_the_retired_keys(seeded_world):
             ["--table", AUTHORITY_TABLE, "--region", "us-east-1", "--reviewed-by", "d@o.s", "--account", "900000001002"]
         )
     assert excinfo.value.code == 2
+
+
+def test_block_comments_cannot_add_a_list_or_an_organization():
+    from scripts.seed_protected_policy import _organization_ids
+
+    assert _organization_ids(
+        '/*\ngithub_organizations = [{organization_id = "81000001"}]\n*/\n'
+        'github_organizations = [\n'
+        '  /* ] {organization_id = "81000002"}, */\n'
+        '  {login = "label /* # // ]", organization_id = "81000003"},\n'
+        '  /*\n{organization_id = "81000004"},\n*/\n'
+        ']\n'
+    ) == ("81000003",)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '/*\ngithub_organizations = [{organization_id = "81000001"}]\n*/',
+        '# github_organizations = [{organization_id = "81000001"}]',
+        'github_organizations = [/* {organization_id = "81000001"} */]',
+        'github_organizations = [{organization_id = "81000001"}] /*',
+        'github_organizations = [{organization_id = "81000001"}] == [] ? [] : []',
+        'github_organizations = [{organization_id = "81000001"}]\ngithub_organizations = []',
+        'settings = {\ngithub_organizations = [{organization_id = "81000001"}]\n}',
+        'value = <<END\ngithub_organizations = [{organization_id = "81000001"}]\nEND',
+        'github_organizations = [{organization_id = "81000001", organization_id = "81000002"}]',
+        'github_organizations = [{organization_id = "８１０００００１"}]',
+    ],
+)
+def test_ambiguous_or_inactive_organization_list_is_refused(text):
+    from scripts.seed_protected_policy import SeedRefused, _organization_ids
+
+    with pytest.raises(SeedRefused):
+        _organization_ids(text)

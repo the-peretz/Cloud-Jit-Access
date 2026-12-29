@@ -75,6 +75,31 @@ def test_console_scopes_never_enter_the_key_scope_matrix():
         assert key in ROUTE_PERMISSIONS
 
 
+def test_the_role_admitting_dependency_guards_exactly_the_three_actions(app):
+    """``require_approver`` lets a console role stand in for ``approvals:write``; no other route may use it."""
+
+    def _gates(dependant):
+        for dependency in dependant.dependencies:
+            yield getattr(dependency.call, "__qualname__", "")
+            yield from _gates(dependency)
+
+    guarded = {
+        f"{method} {route.path}"
+        for route in _iter_routes(app.router)
+        if getattr(route, "dependant", None) is not None
+        and any(name.startswith("require_approver.") for name in _gates(route.dependant))
+        for method in route.methods
+    }
+    assert guarded == {
+        "POST /v1/requests/{request_id}/approve",
+        "POST /v1/requests/{request_id}/deny",
+        "POST /v1/grants/{request_id}/revoke",
+    }
+    for key in guarded:
+        assert ROUTE_SCOPES[key] == "approvals:write"
+        assert ROUTE_PERMISSIONS[key] == ("requests", "edit")
+
+
 def test_declared_scopes_are_all_known(app):
     unknown = {scope for scope in ROUTE_SCOPES.values() if scope not in SCOPES}
     assert unknown == set()

@@ -13,7 +13,7 @@ import pytest
 
 from src.core.sandbox import notices
 from src.services import sandbox_lease_store
-from src.services.ops_notify import _deliver_ops as _REAL_DELIVER_OPS  # captured before the world patches it
+from src.services.ops_notify import _deliver as _REAL_DELIVER  # captured before the world patches it
 from tests.core.sandbox.lease_world import (
     ALICE,
     HOLDER_SLACK_ID,
@@ -476,7 +476,7 @@ def _real_ops_delivery(world, *, failing=()):
     """The REAL notifier over a recording Slack client: ``ops_channel`` C-OPS and admins U-BAD and U-OK, where the
     ids in ``failing`` raise on post (an admin who left). Yields what was posted as ``[(channel, text)]``.
 
-    ``mock.patch`` contexts, not ``monkeypatch``: the world's own patch of ``_deliver_ops`` must be restored to the
+    ``mock.patch`` contexts, not ``monkeypatch``: the world's own patch of ``_deliver`` must be restored to the
     world's fake when this exits, not left behind by an undo that runs after the world has stopped."""
     config = {"ops_channel": "C-OPS", "admin_users": ["U-BAD", "U-OK"]}
     posted = []
@@ -489,7 +489,7 @@ def _real_ops_delivery(world, *, failing=()):
     world.client.chat_postMessage.side_effect = post
     with (
         mock.patch("src.services.ops_notify.get_config_value", side_effect=lambda key, *a, **k: config[key]),
-        mock.patch("src.services.ops_notify._deliver_ops", _REAL_DELIVER_OPS),
+        mock.patch("src.services.ops_notify._deliver", _REAL_DELIVER),
     ):
         yield posted
 

@@ -79,11 +79,11 @@ import anyio
 from starlette.applications import Starlette
 
 from mcp.server.mcpserver import MCPServer
-from mcp.server.transport_security import TransportSecuritySettings
 
 from src.api.auth import UNAUTHORIZED_MESSAGE
 from src.api.errors import error_body
 from src.api.principal import get_principal
+from src.core import mcp_transport as _transport
 
 logger = logging.getLogger(__name__)
 
@@ -91,13 +91,18 @@ logger = logging.getLogger(__name__)
 # in src/api/app.py and as the SDK's streamable_http_path, which must agree --
 # see mcp_asgi_app's docstring on why the sub-app registers the full external
 # path rather than "/".
-MCP_MOUNT_PATH = "/mcp"
+MCP_MOUNT_PATH = _transport.MCP_MOUNT_PATH
 
-MCP_SERVER_NAME = "cloud-access"
+MCP_SERVER_NAME = _transport.MCP_SERVER_NAME
 MCP_INSTRUCTIONS = (
     "Request and track cloud access (AWS, Tencent, Alicloud) for the identity that "
     "owns the API key in use. Call list_accounts and list_roles first to discover "
-    "valid arguments, then request_access. Requests may require human approval."
+    "valid arguments, then request_access. Requests may require human approval. "
+    "GitHub repository access uses list_github_repositories then request_github_access; it "
+    "needs a person's own OAuth sign-in (not an API key or agent token), and MCP requests wait "
+    "for a Slack approval unless the requester is an approver. GitHub team membership uses "
+    "list_github_teams then request_github_team_access; every team request made over MCP waits for "
+    "another person's approval."
 )
 
 # JSON-RPC 2.0 "Internal error". The mount's 429 carries a JSON-RPC error
@@ -146,37 +151,19 @@ def build_mcp_server() -> MCPServer:
     return server
 
 
-LISTEN_METHOD = "subscriptions/listen"
+LISTEN_METHOD = _transport.LISTEN_METHOD
 JSONRPC_METHOD_NOT_FOUND_CODE = -32601
 JSONRPC_TIMEOUT_CODE = -32001
 
 
-def _disable_subscriptions_listen(server) -> None:
-    """Unregister the SDK's ``subscriptions/listen`` handler.
-
-    mcp 2.0.0 answers a 2026-07-28 ``subscriptions/listen`` POST with an endless
-    SSE stream that is exempt from ``json_response=True``. Mangum + HTTP API
-    cannot stream, so the invocation ran to the 29 s timeout (API GW 504). The
-    SDK derives ``listChanged``/``subscribe`` in ``server/discover`` from this
-    registry, so removing the entry also stops the server inviting the call.
-
-    MCPServer has no public switch, hence the private attributes. Fail loudly if
-    they move: a silent skip after an SDK upgrade would reintroduce the hang.
-    """
-    handlers = getattr(getattr(server, "_lowlevel_server", None), "_request_handlers", None)
-    if not isinstance(handlers, dict) or LISTEN_METHOD not in handlers:
-        raise RuntimeError(
-            f"cannot disable {LISTEN_METHOD}: the MCP SDK's _lowlevel_server._request_handlers "
-            "registry changed shape. Re-verify how the installed mcp version serves it before shipping, "
-            "or /mcp will hang to the Lambda timeout again."
-        )
-    del handlers[LISTEN_METHOD]
+# Moved to src.core.mcp_transport so the boundary can share it without importing this module.
+_disable_subscriptions_listen = _transport.disable_subscriptions_listen
 
 
 # DNS-rebinding protection must be disabled EXPLICITLY, not by passing None --
 # see the module docstring: None + the default host="127.0.0.1" auto-enables it
 # locked to localhost, which 421s every request arriving through API Gateway.
-API_GATEWAY_TRANSPORT_SECURITY = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+API_GATEWAY_TRANSPORT_SECURITY = _transport.api_gateway_transport_security()
 
 
 def mcp_asgi_app(server: MCPServer) -> Starlette:

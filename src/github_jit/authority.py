@@ -63,14 +63,19 @@ from __future__ import annotations
 import dataclasses
 import logging
 import uuid
+from collections.abc import Callable, Collection
 from datetime import datetime, timedelta
 from typing import Any
 
+from src.core.provider_catalog import GITHUB_TEAM_RULE_PROVIDER
 from src.core.risk import requires_manual_review
 from src.github_jit.authority_store import AuthorityStore
 from src.github_jit.cancellation_reasons import CANCELLATION_REASONS
 from src.github_jit.models import GrantIntent, VerifiedGitHubIdentity
+from src.github_jit.requester_ids import requires_manual_approval
 from src.github_jit.policy import (
+    GITHUB_PROVIDER,
+    ApprovalMode,
     PolicyBlocked,
     approved_duration_hours,
     evaluate_github_eligibility,
@@ -81,6 +86,8 @@ from src.github_jit.policy import (
 )
 from src.security.policy_authority import PolicyAuthorityError
 from src.github_jit.signing import SCHEMA_VERSION as SIGNING_SCHEMA_VERSION
+from src.github_jit.target_kinds import TEAM
+from src.github_jit.team_models import TeamIntent, is_team_id, kind_of_intent
 
 logger = logging.getLogger(__name__)
 
@@ -104,12 +111,19 @@ REEVALUATION_EVIDENCE_ID = "reevaluation"
 #: ``EVIDENCE#authorization#<generation>`` row.
 AUTHORIZATION_EVIDENCE_ID = "authorization"
 
-#: The protected document naming which GitHub App installation covers the
-#: organization. There is deliberately no default and no fallback: an
-#: installation id is a GitHub-side fact this system cannot infer, and a
-#: placeholder would mint envelopes naming an installation that does not
-#: exist while every test stayed green.
-INSTALLATION_DOCUMENT_KEY = "github_installation"
+#: The protected documents naming which GitHub App installation covers an
+#: organization: ``github_installation#<organization_id>``. There is
+#: deliberately no default and no fallback: an installation id is a GitHub-side
+#: fact this system cannot infer, and a placeholder would mint envelopes naming
+#: an installation that does not exist while every test stayed green. The bare
+#: ``github_installation`` key was the old single-org document; nothing reads
+#: or writes it any more, and its deletion is a later human data step.
+INSTALLATION_DOCUMENT_PREFIX = "github_installation#"
+
+
+def installation_document_key(organization_id: str) -> str:
+    return f"{INSTALLATION_DOCUMENT_PREFIX}{organization_id}"
+
 
 #: Re-exported from ``cancellation_reasons.py`` (T9-R2): every existing
 #: caller of ``src.github_jit.authority.CANCELLATION_REASONS`` keeps working
@@ -169,6 +183,25 @@ class RequesterIdentityInconsistent(ValueError):
     who left the company. The two must never share a reason code an
     operator would read as "eligibility, not to blame".
     """
+
+
+def _is_listed_approver(slack_user_id: str | None, approver_slack_ids) -> bool:
+    """Whether ``slack_user_id`` is in the protected ``admin_users`` list, ignoring stray whitespace and case.
+
+    ``load_policy_inputs`` strips each entry; the id arrives from a Slack lookup that strips too, but neither
+    is guaranteed, so both sides are normalised here. Slack ids are upper-case and unique, so ignoring case
+    matches the same person and no one else: this never widens who is an approver. ``ApproverPolicy.authorize``
+    is untouched and stays an exact match, so an exemption never grants a decision right.
+    """
+    if not isinstance(slack_user_id, str) or not slack_user_id.strip().isascii():
+        return False
+    wanted = slack_user_id.strip().upper()
+    if not wanted:
+        return False
+    return any(
+        isinstance(entry, str) and entry.strip().isascii() and entry.strip().upper() == wanted
+        for entry in (approver_slack_ids or ())
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -233,19 +266,70 @@ def _versions(inputs) -> dict[str, str]:
     }
 
 
-def _evaluate(inputs, *, email, repository_id: str, role: str, requested_duration_hours):
+def _evaluate(
+    inputs,
+    *,
+    actor_id: str,
+    requester_slack_user_id: str | None,
+    email,
+    repository_id: str,
+    role: str,
+    requested_duration_hours,
+):
+    """The repository form of :func:`_evaluate_target`."""
+    return _evaluate_target(
+        inputs,
+        actor_id=actor_id,
+        requester_slack_user_id=requester_slack_user_id,
+        email=email,
+        provider=GITHUB_PROVIDER,
+        account_id=repository_id,
+        permission=role,
+        requested_duration_hours=requested_duration_hours,
+        permanent=False,
+    )
+
+
+def _evaluate_target(
+    inputs,
+    *,
+    actor_id: str,
+    requester_slack_user_id: str | None,
+    email,
+    provider: str,
+    account_id: str,
+    permission: str,
+    requested_duration_hours,
+    permanent: bool,
+) -> dict:
     """The shared evaluation, run identically at creation and at execution.
 
     ONE function for both, deliberately: re-evaluation that used a
     second implementation would compare the original decision against a
     different engine's opinion, and every difference would look like a policy
     change.
+
+    A ``permanent`` request has no duration and always needs a human: that
+    floor is decided before the MCP exemption, the workflow and
+    ``auto_approve``, none of which is consulted. A deny stays a deny.
     """
+    # Both fail open on a wrong type: a falsy non-bool would skip the permanent
+    # floor, and a team id in another form would miss the rules that list it.
+    if not isinstance(permanent, bool):
+        raise PolicyBlocked("invalid_target", "permanent must be true or false")
+    if provider == GITHUB_TEAM_RULE_PROVIDER and not is_team_id(account_id):
+        raise PolicyBlocked("invalid_target", "a team id must be a positive number in text form")
     duration_policy = resolve_duration_policy(
-        role=role,
+        role=permission,
         catalog_document=inputs.duration_catalog,
+        provider=provider,
     )
-    validated = validate_requested_duration(requested_duration_hours, duration_policy)
+    if not permanent:
+        validated = validate_requested_duration(requested_duration_hours, duration_policy)
+    elif requested_duration_hours is None:
+        validated = None
+    else:
+        raise PolicyBlocked("invalid_duration", "a permanent request has no duration")
 
     # THE OFFBOARDING GATE, AND IT IS RUN AT EVERY ONE OF THE THREE CALL
     # SITES -- creation, the approval re-check, and the execution
@@ -282,38 +366,60 @@ def _evaluate(inputs, *, email, repository_id: str, role: str, requested_duratio
         email=email,
         group_ids=inputs.group_ids,
         live_group_ids=inputs.live_group_ids,
-        repository_id=repository_id,
-        role=role,
+        repository_id=account_id,
+        role=permission,
+        provider=provider,
     )
 
-    workflow_decision = None
-    manual_review = requires_manual_review(role, repository_id, validated)
-    if rule_decision.action == "allow" and not manual_review:
-        # Only consulted for an ALLOW, matching the AWS ladder: the rule floor
-        # short-circuits above the workflow rung, so evaluating a workflow for
-        # a denied request would be work whose answer can never be used.
-        workflow_decision = github_workflow_decision(
-            workflows=inputs.workflows or [],
-            requester_email=email,
-            group_ids=inputs.group_ids,
-            repository_id=repository_id,
-            role=role,
-            requested_duration_hours=validated,
+    approval_floor = None
+    if permanent:
+        mode = ApprovalMode(approval_mode="manual", requires_human=True)
+        if rule_decision.action != "deny":
+            approval_floor = "permanent"
+        approved = None
+    else:
+        workflow_decision = None
+        manual_review = requires_manual_review(permission, account_id, validated)
+        if rule_decision.action == "allow" and not manual_review:
+            # Only consulted for an ALLOW, matching the AWS ladder: the rule floor
+            # short-circuits above the workflow rung, so evaluating a workflow for
+            # a denied request would be work whose answer can never be used.
+            workflow_decision = github_workflow_decision(
+                workflows=inputs.workflows or [],
+                requester_email=email,
+                group_ids=inputs.group_ids,
+                repository_id=account_id,
+                role=permission,
+                requested_duration_hours=validated,
+                provider=provider,
+            )
+
+        # The MCP floor, unless the requester is a configured approver. No Slack
+        # id (None) is never in the set, so it fails closed to the floor. A team
+        # request has no exemption: over MCP another person always approves it.
+        is_mcp = requires_manual_approval(actor_id)
+        approver_exempt = bool(
+            is_mcp
+            and provider != GITHUB_TEAM_RULE_PROVIDER
+            and requester_slack_user_id
+            and _is_listed_approver(requester_slack_user_id, inputs.approver_slack_ids)
         )
-
-    mode = resolve_approval_mode(
-        rule_action=rule_decision.action,
-        manual_review=manual_review,
-        workflow_decision=workflow_decision,
-        auto_approve_enabled=bool(inputs.auto_approve_enabled),
-    )
-    approved = approved_duration_hours(
-        requested=validated,
-        workflow_hours=mode.workflow_duration_hours,
-        policy=duration_policy,
-    )
-    return {
+        mode = resolve_approval_mode(
+            rule_action=rule_decision.action,
+            workflow_decision=workflow_decision,
+            auto_approve_enabled=bool(inputs.auto_approve_enabled),
+            manual_floor=manual_review or (is_mcp and not approver_exempt),
+        )
+        if is_mcp and rule_decision.action == "allow":
+            approval_floor = "skipped_approver" if approver_exempt else "mcp"
+        approved = approved_duration_hours(
+            requested=validated,
+            workflow_hours=mode.workflow_duration_hours,
+            policy=duration_policy,
+        )
+    evaluation = {
         "requester_email": email,
+        "requester_slack_user_id": requester_slack_user_id,
         "rule_action": rule_decision.action,
         "rule_id": rule_decision.rule_id,
         "approval_mode": mode.approval_mode,
@@ -327,6 +433,93 @@ def _evaluate(inputs, *, email, repository_id: str, role: str, requested_duratio
         "duration_catalog_version": duration_policy.catalog_version,
         "policy_versions": _versions(inputs),
     }
+    if approval_floor is not None:
+        evaluation["approval_floor"] = approval_floor
+    return evaluation
+
+
+def _check_requester(requester_email, identity) -> None:
+    """The caller-bug checks every creation runs before anything else."""
+    if not isinstance(requester_email, str) or not requester_email.strip():
+        raise RequesterIdentityInconsistent(
+            "create_request requires a non-empty requester_email (the caller's real corporate "
+            "email) -- never omitted, never blank, and never the SAML evidence_ref"
+        )
+
+    # THE GITHUB SUBJECT (``identity``, resolved via ``evidence_ref``'s email)
+    # AND THE SCIM SUBJECT (``requester_email``) MUST BE THE SAME PERSON.
+    # ``evidence_ref`` is ``f"saml:{email}"`` by construction at BOTH
+    # production resolvers (``_production_identity_resolver``,
+    # ``_web_identity_resolver``), so a caller that resolved the GitHub
+    # identity for one email and then evaluated eligibility for another
+    # has a real bug, not a policy question -- this would otherwise let a
+    # request bind ONE person's GitHub account while checking a DIFFERENT
+    # person's directory membership. Scoped to the ``saml:`` prefix
+    # deliberately: ``evidence_ref``'s format is not guaranteed elsewhere
+    # (see ``grant.py``'s docstring), so a caller with a differently-shaped
+    # provenance string is not this check's business.
+    if identity.evidence_ref.startswith("saml:") and identity.evidence_ref != f"saml:{requester_email}":
+        raise RequesterIdentityInconsistent(
+            "create_request's identity.evidence_ref does not match requester_email -- the GitHub "
+            "subject and the SCIM subject must be resolved from the same corporate email"
+        )
+
+
+def _record_request(*, store, replay_store, intent, evaluation: dict, now: datetime) -> RequestRecord:
+    """Store an evaluated request, and commit its approval if it needs no human."""
+    # A DENY IS A REFUSAL, NOT A RECORD. Creation's contract is
+    # that a refused request leaves the table untouched; a stored deny intent
+    # was then handed a Submit button by the Slack path. Both callers catch
+    # PolicyBlocked and answer with the per-reason text.
+    if evaluation["rule_action"] == "deny":
+        raise PolicyBlocked("ineligible_request", "no access rule permits this request")
+
+    store.save_intent(intent, now=now)
+    store.save_evidence(intent.intent_id, evidence_id=EVALUATION_EVIDENCE_ID, payload=evaluation, now=now)
+
+    # AUTOMATIC APPROVAL COMMITS ITS DECISION HERE, through the SAME atom a
+    # human click uses. "Approved" has exactly one representation in this
+    # system -- a decision evidence row whose decision is "approve" -- and the
+    # execution gate requires it. Recording only approval_mode="global" on the
+    # evaluation row would make an auto-approved request a DEAD path: it could
+    # never execute, and it could never be approved either, because an
+    # auto-approved notice carries no buttons.
+    #
+    # Taking the DECISION# claim also makes the invariant hold in the other
+    # direction: the key is consumed, so a later human click REPLAYS this
+    # result rather than recording a second, conflicting decision.
+    if evaluation["requires_human"] is False:
+        if replay_store is None:
+            # Loud, not silent. A caller that omits the store for an
+            # auto-approvable request would otherwise create an intent that
+            # can never run while telling the requester it was approved.
+            raise ValueError(
+                "create_request needs a replay_store to commit an automatic approval; "
+                f"intent {intent.intent_id} evaluated to {evaluation['approval_mode']}"
+            )
+        _commit_automatic_approval(
+            store=store,
+            replay_store=replay_store,
+            intent_id=intent.intent_id,
+            evaluation=evaluation,
+            now=now,
+        )
+
+    logger.info(
+        "github_jit.authority.request_created intent_id=%s action=%s mode=%s floor=%s hours=%s",
+        intent.intent_id,
+        evaluation["rule_action"],
+        evaluation["approval_mode"],
+        evaluation.get("approval_floor"),
+        evaluation["approved_duration_hours"],
+    )
+    return RequestRecord(
+        intent=intent,
+        evaluation=evaluation,
+        # Always True: a deny raised PolicyBlocked above, before this point.
+        # See the docstring on RequestRecord.eligible.
+        eligible=True,
+    )
 
 
 def create_request(
@@ -343,6 +536,7 @@ def create_request(
     now: datetime,
     intent_id: str | None = None,
     requester_email: str | None = None,
+    requester_slack_user_id: str | None = None,
     claimed_actor_id: str | None = None,
     claimed_approval_mode: str | None = None,
     replay_store=None,
@@ -386,29 +580,7 @@ def create_request(
             claimed_actor_id,
         )
 
-    if not isinstance(requester_email, str) or not requester_email.strip():
-        raise RequesterIdentityInconsistent(
-            "create_request requires a non-empty requester_email (the caller's real corporate "
-            "email) -- never omitted, never blank, and never the SAML evidence_ref"
-        )
-
-    # THE GITHUB SUBJECT (``identity``, resolved via ``evidence_ref``'s email)
-    # AND THE SCIM SUBJECT (``requester_email``) MUST BE THE SAME PERSON.
-    # ``evidence_ref`` is ``f"saml:{email}"`` by construction at BOTH
-    # production resolvers (``_production_identity_resolver``,
-    # ``_web_identity_resolver``), so a caller that resolved the GitHub
-    # identity for one email and then evaluated eligibility for another
-    # has a real bug, not a policy question -- this would otherwise let a
-    # request bind ONE person's GitHub account while checking a DIFFERENT
-    # person's directory membership. Scoped to the ``saml:`` prefix
-    # deliberately: ``evidence_ref``'s format is not guaranteed elsewhere
-    # (see ``grant.py``'s docstring), so a caller with a differently-shaped
-    # provenance string is not this check's business.
-    if identity.evidence_ref.startswith("saml:") and identity.evidence_ref != f"saml:{requester_email}":
-        raise RequesterIdentityInconsistent(
-            "create_request's identity.evidence_ref does not match requester_email -- the GitHub "
-            "subject and the SCIM subject must be resolved from the same corporate email"
-        )
+    _check_requester(requester_email, identity)
 
     resolved_id = intent_id or f"gh_{uuid.uuid4().hex}"
     email = requester_email
@@ -435,6 +607,8 @@ def create_request(
 
     evaluation = _evaluate(
         inputs,
+        actor_id=verified_actor_id,
+        requester_slack_user_id=requester_slack_user_id,
         email=email,
         repository_id=repository_id,
         role=role,
@@ -448,58 +622,7 @@ def create_request(
             resolved_id,
         )
 
-    # A DENY IS A REFUSAL, NOT A RECORD. This function's contract (above) is
-    # that a refused request leaves the table untouched; a stored deny intent
-    # was then handed a Submit button by the Slack path. Both callers catch
-    # PolicyBlocked and answer with the per-reason text.
-    if evaluation["rule_action"] == "deny":
-        raise PolicyBlocked("ineligible_request", "no access rule permits this request")
-
-    store.save_intent(intent, now=now)
-    store.save_evidence(resolved_id, evidence_id=EVALUATION_EVIDENCE_ID, payload=evaluation, now=now)
-
-    # AUTOMATIC APPROVAL COMMITS ITS DECISION HERE, through the SAME atom a
-    # human click uses. "Approved" has exactly one representation in this
-    # system -- a decision evidence row whose decision is "approve" -- and the
-    # execution gate requires it. Recording only approval_mode="global" on the
-    # evaluation row would make an auto-approved request a DEAD path: it could
-    # never execute, and it could never be approved either, because an
-    # auto-approved notice carries no buttons.
-    #
-    # Taking the DECISION# claim also makes the invariant hold in the other
-    # direction: the key is consumed, so a later human click REPLAYS this
-    # result rather than recording a second, conflicting decision.
-    if evaluation["requires_human"] is False:
-        if replay_store is None:
-            # Loud, not silent. A caller that omits the store for an
-            # auto-approvable request would otherwise create an intent that
-            # can never run while telling the requester it was approved.
-            raise ValueError(
-                "create_request needs a replay_store to commit an automatic approval; "
-                f"intent {resolved_id} evaluated to {evaluation['approval_mode']}"
-            )
-        _commit_automatic_approval(
-            store=store,
-            replay_store=replay_store,
-            intent_id=resolved_id,
-            evaluation=evaluation,
-            now=now,
-        )
-
-    logger.info(
-        "github_jit.authority.request_created intent_id=%s action=%s mode=%s hours=%s",
-        resolved_id,
-        evaluation["rule_action"],
-        evaluation["approval_mode"],
-        evaluation["approved_duration_hours"],
-    )
-    return RequestRecord(
-        intent=intent,
-        evaluation=evaluation,
-        # Always True: a deny raised PolicyBlocked above, before this point.
-        # See the docstring on RequestRecord.eligible.
-        eligible=True,
-    )
+    return _record_request(store=store, replay_store=replay_store, intent=intent, evaluation=evaluation, now=now)
 
 
 def _commit_automatic_approval(*, store, replay_store, intent_id: str, evaluation: dict, now: datetime) -> None:
@@ -517,7 +640,7 @@ def _commit_automatic_approval(*, store, replay_store, intent_id: str, evaluatio
     which returns numbers as ``Decimal``, so a replayed delivery must not
     return a value that differs by type from the original.
     """
-    from src.security.decision_dispatch import DECISION_EVIDENCE_ID, decision_replay_key
+    from src.security.decision_keys import DECISION_EVIDENCE_ID, decision_replay_key
     from src.security.store import ClaimInProgress
 
     approved_hours = evaluation["approved_duration_hours"]
@@ -569,20 +692,44 @@ def _commit_automatic_approval(*, store, replay_store, intent_id: str, evaluatio
     )
 
 
-def _default_hours(inputs, role: str) -> int:
+def _default_hours(inputs, role: str, *, provider: str = GITHUB_PROVIDER) -> int:
     """The role's configured default, or BLOCK. Never a guessed number."""
     return resolve_duration_policy(
         role=role,
         catalog_document=inputs.duration_catalog,
+        provider=provider,
     ).default_hours
 
 
+#: The SUBMIT-time cancellation reason each TERMINAL ``PolicyBlocked`` reason
+#: becomes, per ``CANCELLATION_REASONS``. This is the single source of truth:
+#: ``TERMINAL_SUBMIT_REASONS`` below is DERIVED from these keys rather than
+#: listed separately, so there is exactly one place that decides "is this
+#: reason terminal" and what it is cancelled AS.
+#:
+#: ``team_blocked`` is the one team refusal that is terminal: the block list
+#: is code, so no operator setting will let the request through later. It is
+#: cancelled as ``ineligible_request``.
+#:
+#: T10-R1 (controller ruling, overrides the original brief/spec wording "the
+#: request's own duration errors"): ``duration_above_maximum`` and
+#: ``invalid_duration`` are NOT here. ``create_request`` validates the
+#: requested duration BEFORE ``save_intent`` (Task 2), so a stored intent's
+#: duration was already valid at creation time; if the approval-time
+#: re-check raises either of those, it can only be because the DURATION
+#: CATALOG was edited between submission and approval (a smaller
+#: ``maximum_hours``, for instance) -- an operator action, not something
+#: wrong with the request. That is CONFIGURATION, not terminal: SUBMIT must
+#: not cancel a live request over an operator's catalog edit.
+#: ``invalid_duration`` can also mean a permanent team request that carries
+#: hours; the stored-request model refuses those, and it is not terminal either.
 SUBMIT_CANCELLATION_REASON = {
     "ineligible_request": "ineligible_request",
     "requester_inactive": "requester_inactive",
+    "team_blocked": "ineligible_request",
 }
 
-#: Only ``ineligible_request`` and ``requester_inactive`` are TERMINAL:
+#: Only the keys of the map above are TERMINAL:
 #: the request itself is bad (denied by the current ruleset, or the
 #: requester is no longer active), and cancelling is safe because
 #: resubmission is the correct next step. Derived from
@@ -608,10 +755,13 @@ KNOWN_CONFIGURATION_REASONS = frozenset(
     {
         "duration_above_maximum",
         "invalid_duration",
+        "invalid_target",
         "duration_catalog_unconfigured",
         "duration_catalog_invalid",
         "unknown_role",
         "baseline_missing",
+        "team_unavailable",
+        "team_requests_unavailable",
     }
 )
 
@@ -651,14 +801,15 @@ class GitHubRequestPolicy:
     production passes ``github_jit.inputs.load_policy_inputs``.
     """
 
-    def __init__(self, *, store: AuthorityStore, load_inputs=None, inputs=None) -> None:
+    def __init__(self, *, store: AuthorityStore, load_inputs=None, inputs=None, team_policy=None) -> None:
         if load_inputs is None and inputs is None:
             raise ValueError("GitHubRequestPolicy needs either load_inputs or inputs")
         self._store = store
         self._load_inputs = load_inputs
         self._inputs = inputs
+        self._team_policy = team_policy
 
-    def authorize_request(self, intent: GrantIntent) -> tuple[bool, dict]:
+    def authorize_request(self, intent: GrantIntent | TeamIntent) -> tuple[bool, dict]:
         """Re-evaluate against CURRENT inputs. ``(authorized, detail)``.
 
         THE REQUESTER'S EMAIL COMES FROM THE STORED EVALUATION ROW, not from
@@ -666,59 +817,76 @@ class GitHubRequestPolicy:
         identity, not a corporate email. Re-evaluating with an empty email
         would match no ``principal.users`` rule, so every user-scoped allow
         would pass creation and then refuse its own approval.
+
+        A team request is decided by ``team_policy``
+        (``team_authority.authorize_team_request``), never by what follows.
         """
+        if kind_of_intent(intent) == TEAM:
+            if self._team_policy is None:
+                return _approval_refusal("team_requests_unavailable", intent.intent_id)
+            return self._team_policy(intent)
         stored = self._store.read_evidence(intent.intent_id, EVALUATION_EVIDENCE_ID) or {}
         email = stored.get("requester_email") or ""
         inputs = self._inputs
         if inputs is None:
-            try:
-                inputs = self._load_inputs(role=intent.role, requester_email=email)
-            except PolicyBlocked as blocked:
-                logger.warning(
-                    "github_jit.authority.approval_blocked reason=%s intent_id=%s",
-                    blocked.reason,
-                    intent.intent_id,
-                )
-                return False, {"reason": blocked.reason, "classification": _classify_refusal(blocked.reason)}
-            except PolicyAuthorityError as error:
-                # BaselineMissing (an unreadable protected document) or any
-                # other PolicyAuthorityError: today this propagates out of
-                # the ack path as an unhandled exception. It is not the
-                # REQUEST's fault -- it is a configuration/storage problem --
-                # so it refuses exactly like an unconfigured duration catalog
-                # rather than crashing the caller.
-                logger.warning(
-                    "github_jit.authority.approval_baseline_missing error=%s intent_id=%s",
-                    type(error).__name__,
-                    intent.intent_id,
-                )
-                return False, {"reason": "baseline_missing", "classification": "configuration"}
+            inputs, refusal = _load_for_approval(
+                lambda: self._load_inputs(role=intent.role, requester_email=email), intent.intent_id
+            )
+            if refusal is not None:
+                return refusal
         try:
             evaluation = _evaluate(
                 inputs,
+                actor_id=intent.actor_id,
+                requester_slack_user_id=stored.get("requester_slack_user_id"),
                 email=email,
                 repository_id=intent.repository_id,
                 role=intent.role,
                 requested_duration_hours=intent.requested_duration_hours,
             )
         except PolicyBlocked as blocked:
-            logger.warning(
-                "github_jit.authority.approval_blocked reason=%s intent_id=%s",
-                blocked.reason,
-                intent.intent_id,
-            )
-            return False, {"reason": blocked.reason, "classification": _classify_refusal(blocked.reason)}
+            return _approval_refusal(blocked.reason, intent.intent_id)
 
-        if evaluation["rule_action"] == "deny":
-            logger.warning("github_jit.authority.approval_ineligible intent_id=%s", intent.intent_id)
-            return False, {"reason": "ineligible_request", "classification": "terminal"}
+        return _approval_answer(evaluation, intent.intent_id)
 
-        return True, {
-            "approved_duration_hours": evaluation["approved_duration_hours"],
-            "policy_versions": evaluation["policy_versions"],
-            "rule_id": evaluation["rule_id"],
-            "requires_human": evaluation["requires_human"],
-        }
+
+def _approval_refusal(reason: str, intent_id: str) -> tuple[bool, dict]:
+    logger.warning("github_jit.authority.approval_blocked reason=%s intent_id=%s", reason, intent_id)
+    return False, {"reason": reason, "classification": _classify_refusal(reason)}
+
+
+def _load_for_approval(load: Callable[[], Any], intent_id: str) -> tuple[Any, tuple[bool, dict] | None]:
+    """``(inputs, None)``, or ``(None, refusal)`` when they cannot be loaded."""
+    try:
+        return load(), None
+    except PolicyBlocked as blocked:
+        return None, _approval_refusal(blocked.reason, intent_id)
+    except PolicyAuthorityError as error:
+        # BaselineMissing (an unreadable protected document) or any
+        # other PolicyAuthorityError: today this propagates out of
+        # the ack path as an unhandled exception. It is not the
+        # REQUEST's fault -- it is a configuration/storage problem --
+        # so it refuses exactly like an unconfigured duration catalog
+        # rather than crashing the caller.
+        logger.warning(
+            "github_jit.authority.approval_baseline_missing error=%s intent_id=%s",
+            type(error).__name__,
+            intent_id,
+        )
+        return None, (False, {"reason": "baseline_missing", "classification": "configuration"})
+
+
+def _approval_answer(evaluation: dict, intent_id: str) -> tuple[bool, dict]:
+    if evaluation["rule_action"] == "deny":
+        logger.warning("github_jit.authority.approval_ineligible intent_id=%s", intent_id)
+        return False, {"reason": "ineligible_request", "classification": "terminal"}
+
+    return True, {
+        "approved_duration_hours": evaluation["approved_duration_hours"],
+        "policy_versions": evaluation["policy_versions"],
+        "rule_id": evaluation["rule_id"],
+        "requires_human": evaluation["requires_human"],
+    }
 
 
 def reevaluate_before_execution(
@@ -755,6 +923,8 @@ def reevaluate_before_execution(
     try:
         current = _evaluate(
             inputs,
+            actor_id=intent.actor_id,
+            requester_slack_user_id=stored_evaluation.get("requester_slack_user_id"),
             # From the STORED evaluation, for the same reason
             # GitHubRequestPolicy reads it there: the intent has no email, and
             # an empty one silently unmatches every user-scoped rule.
@@ -766,8 +936,25 @@ def reevaluate_before_execution(
     except PolicyBlocked as blocked:
         return _deny(store, intent.intent_id, reason=blocked.reason, now=now)
 
+    refused = _refused_reevaluation(store, intent.intent_id, current, stored_evaluation, now=now)
+    if refused is not None:
+        return refused
+
+    # NEVER extend. min(), not max(). Unreachable by design -- a ceiling that
+    # fell below the approved limit already denied above, via
+    # validate_requested_duration inside _evaluate -- so this is
+    # defence-in-depth against a future edit that loosened that check, in the
+    # same spirit as maybe_schedule_revocation's own min().
+    effective = min(approved_duration_hours, current["maximum_hours"])
+    return ReevaluationVerdict(outcome="proceed", reason=None, approved_duration_hours=effective)
+
+
+def _refused_reevaluation(
+    store: AuthorityStore, intent_id: str, current: dict, stored_evaluation: dict, *, now: datetime
+) -> ReevaluationVerdict | None:
+    """Record why today's decision stops this request, or ``None`` when it does not."""
     if current["rule_action"] == "deny":
-        return _deny(store, intent.intent_id, reason="eligibility_revoked", now=now)
+        return _deny(store, intent_id, reason="eligibility_revoked", now=now)
 
     was_automatic = stored_evaluation.get("requires_human") is False
     if was_automatic and current["requires_human"] is True:
@@ -782,12 +969,10 @@ def reevaluate_before_execution(
         # intent uncancelled would leave it neither executable nor decidable,
         # forever. So re-approval means a NEW intent: this one is cancelled
         # and the requester resubmits, which now routes to manual.
-        _record_reevaluation(
-            store, intent.intent_id, outcome="requires_reapproval", reason="routing_tightened", now=now
-        )
+        _record_reevaluation(store, intent_id, outcome="requires_reapproval", reason="routing_tightened", now=now)
         record_cancellation(
             store=store,
-            intent_id=intent.intent_id,
+            intent_id=intent_id,
             reason="routing_tightened",
             actor_id="authority",
             now=now,
@@ -795,14 +980,7 @@ def reevaluate_before_execution(
         return ReevaluationVerdict(
             outcome="requires_reapproval", reason="routing_tightened", approved_duration_hours=None
         )
-
-    # NEVER extend. min(), not max(). Unreachable by design -- a ceiling that
-    # fell below the approved limit already denied above, via
-    # validate_requested_duration inside _evaluate -- so this is
-    # defence-in-depth against a future edit that loosened that check, in the
-    # same spirit as maybe_schedule_revocation's own min().
-    effective = min(approved_duration_hours, current["maximum_hours"])
-    return ReevaluationVerdict(outcome="proceed", reason=None, approved_duration_hours=effective)
+    return None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -825,7 +1003,7 @@ class IssuedAuthorization:
     supersedes: int | None
 
 
-def resolve_installation(policy_store, *, organization_id: str) -> str:
+def resolve_installation(policy_store, *, organization_id: str, configured_organizations: Collection[str]) -> str:
     """The GitHub App installation covering ``organization_id``, or REFUSE.
 
     Read from PROTECTED storage (``PolicyAuthorityStore``), not an
@@ -841,6 +1019,17 @@ def resolve_installation(policy_store, *, organization_id: str) -> str:
       the same place, or the two can disagree about which installation a
       token was minted for.
 
+    TWO INDEPENDENT SOURCES FOR THE ORGANIZATION: the protected document AND
+    membership in ``configured_organizations`` (``GITHUB_ORGANIZATIONS``,
+    which the caller reads). An organization outside the list refuses BEFORE
+    any read, so a request for an unconfigured org cannot probe the store.
+
+    Lookup: ONLY the per-org document ``github_installation#<org>``. An absent
+    or unreadable document is ``installation_unconfigured``; the bare legacy
+    ``github_installation`` document is never read. A per-org document naming
+    another organization is corruption and is
+    ``installation_organization_mismatch``.
+
     ``read``, never ``read_optional``: absence is not "no installation
     configured, proceed without one". It is a rollout gate that must block.
 
@@ -851,23 +1040,39 @@ def resolve_installation(policy_store, *, organization_id: str) -> str:
     """
     from src.security.policy_authority import BaselineMissing
 
+    # A str would substring-match ("6262" or "" passes) and silently drop half
+    # of the cross-tenant guard; it is a wiring defect, so raise, don't refuse.
+    if isinstance(configured_organizations, (str, bytes)):
+        raise TypeError("configured_organizations must be a collection of organization ids, not a string")
+    if organization_id not in configured_organizations:
+        raise AuthorityRefused(
+            "organization_not_configured",
+            "this organization is not in the configured organization list",
+        )
+
+    per_org_key = installation_document_key(organization_id)
     try:
-        document = policy_store.read(INSTALLATION_DOCUMENT_KEY)
-    except (BaselineMissing, PolicyAuthorityError) as error:
+        document = policy_store.read(per_org_key)
+    except BaselineMissing as error:
         raise AuthorityRefused(
             "installation_unconfigured",
-            f"no protected {INSTALLATION_DOCUMENT_KEY} document; GitHub grants are blocked until one is seeded",
+            f"no protected {per_org_key} document; GitHub grants are blocked until one is seeded",
+        ) from error
+    except PolicyAuthorityError as error:
+        raise AuthorityRefused(
+            "installation_unconfigured",
+            f"the protected {per_org_key} document could not be read",
         ) from error
 
     value = document.value if isinstance(document.value, dict) else {}
-    configured_organization = value.get("organization_id")
+    document_organization = value.get("organization_id")
     installation_id = value.get("installation_id")
     if not isinstance(installation_id, str) or not installation_id:
         raise AuthorityRefused(
             "installation_unconfigured",
-            f"the {INSTALLATION_DOCUMENT_KEY} document carries no installation_id",
+            f"the {per_org_key} document carries no installation_id",
         )
-    if configured_organization != organization_id:
+    if document_organization != organization_id:
         raise AuthorityRefused(
             "installation_organization_mismatch",
             "the configured installation does not cover this intent's organization",
@@ -915,66 +1120,93 @@ def authorize_execution(
     from src.github_jit.models import ExecutionAuthorization
     from src.github_jit.signing import envelope_from_authorization
 
-    nonce = f"n_{uuid.uuid4().hex}"
-    # What the deadline WOULD be if this were the first authorization. On a
-    # renewal the store returns the ALREADY-ANCHORED one instead and this
-    # value is discarded -- see AuthorityStore.issue_authorization_generation.
-    proposed_deadline = now + timedelta(hours=approved_duration_hours)
-    generation, grant_deadline = store.issue_authorization_generation(
-        intent.intent_id,
-        nonce=nonce,
-        grant_deadline=proposed_deadline,
-        now=now,
-    )
-    supersedes = generation - 1 if generation > 1 else None
+    def sign(generation: int, nonce: str) -> tuple[str, datetime]:
+        authorization = ExecutionAuthorization(
+            schema_version=SIGNING_SCHEMA_VERSION,
+            audience=audience,
+            action=action,
+            request_id=intent.intent_id,
+            organization_id=intent.organization_id,
+            installation_id=installation_id,
+            repository_id=intent.repository_id,
+            # THE IMMUTABLE GITHUB USER ID, never the login. A rename changes the
+            # login without changing who was approved, and a login is
+            # re-registrable by somebody else once released.
+            user_id=intent.identity.github_user_id,
+            role=intent.role,
+            approved_duration_hours=approved_duration_hours,
+            policy_version=policy_version,
+            operation_generation=generation,
+            nonce=nonce,
+            issued_at=now,
+            expires_at=now + timedelta(seconds=ttl_seconds),
+        )
+        return signer.sign(envelope_from_authorization(authorization)), authorization.expires_at
 
-    authorization = ExecutionAuthorization(
-        schema_version=SIGNING_SCHEMA_VERSION,
-        audience=audience,
-        action=action,
-        request_id=intent.intent_id,
-        organization_id=intent.organization_id,
-        installation_id=installation_id,
-        repository_id=intent.repository_id,
-        # THE IMMUTABLE GITHUB USER ID, never the login. A rename changes the
-        # login without changing who was approved, and a login is
-        # re-registrable by somebody else once released.
-        user_id=intent.identity.github_user_id,
-        role=intent.role,
-        approved_duration_hours=approved_duration_hours,
-        policy_version=policy_version,
-        operation_generation=generation,
-        nonce=nonce,
-        issued_at=now,
-        expires_at=now + timedelta(seconds=ttl_seconds),
-    )
-    token = signer.sign(envelope_from_authorization(authorization))
-
-    store.record_authorization(
-        intent.intent_id,
-        evidence_id=AUTHORIZATION_EVIDENCE_ID,
-        payload={
-            "generation": generation,
-            "nonce": nonce,
+    return _issue_authorization(
+        store=store,
+        intent_id=intent.intent_id,
+        window=timedelta(hours=approved_duration_hours),
+        sign=sign,
+        evidence={
             "action": action,
             "audience": audience,
             "policy_version": policy_version,
             "approved_duration_hours": approved_duration_hours,
+        },
+        now=now,
+    )
+
+
+def _issue_authorization(
+    *,
+    store: AuthorityStore,
+    intent_id: str,
+    window: timedelta,
+    sign: Callable[[int, str], tuple[str, datetime]],
+    evidence: dict,
+    now: datetime,
+) -> IssuedAuthorization:
+    """Take the next generation, sign, then record. ``window`` runs from the
+    first authorization to the durable deadline; ``sign(generation, nonce)``
+    returns the token and when it stops being redeemable.
+    """
+    nonce = f"n_{uuid.uuid4().hex}"
+    # What the deadline WOULD be if this were the first authorization. On a
+    # renewal the store returns the ALREADY-ANCHORED one instead and this
+    # value is discarded -- see AuthorityStore.issue_authorization_generation.
+    generation, grant_deadline = store.issue_authorization_generation(
+        intent_id,
+        nonce=nonce,
+        grant_deadline=now + window,
+        now=now,
+    )
+    supersedes = generation - 1 if generation > 1 else None
+
+    token, expires_at = sign(generation, nonce)
+
+    store.record_authorization(
+        intent_id,
+        evidence_id=AUTHORIZATION_EVIDENCE_ID,
+        payload={
+            "generation": generation,
+            "nonce": nonce,
+            **evidence,
             # THE DURABLE DEADLINE, recorded as the anchored value rather than
             # the proposed one. A reader of this row must see when access
             # actually ends, not when this particular renewal thought it
             # would.
             "grant_deadline": grant_deadline.isoformat(),
-            "anchored_at": (grant_deadline - timedelta(hours=approved_duration_hours)).isoformat(),
+            "anchored_at": (grant_deadline - window).isoformat(),
             "issued_at": now.isoformat(),
-            "expires_at": authorization.expires_at.isoformat(),
+            "expires_at": expires_at.isoformat(),
             "supersedes": supersedes,
         },
         now=now,
     )
     logger.info(
         "github_jit.authority.authorization_issued intent_id=%s generation=%s supersedes=%s deadline=%s",
-        intent.intent_id,
+        intent_id,
         generation,
         supersedes,
         grant_deadline.isoformat(),
@@ -1020,6 +1252,7 @@ def consume_authorization(
     now: datetime,
     lease_owner: str,
     lease_expires_at: datetime,
+    admit_organization: Callable[[str], str | None] | None = None,
 ) -> OperationClaim:
     """The WORKER's half of the last gate: verify, re-check, consume.
 
@@ -1087,6 +1320,22 @@ def consume_authorization(
     stored = authority_store.read_intent_for_action(intent_id)
     if stored is None:
         raise AuthorityRefused("unknown_intent", "the authorization names an intent that does not exist")
+
+    # THE ENVELOPE'S ORGANIZATION MUST BE THE STORED INTENT'S. The signature
+    # proves the authority minted the envelope, not that it names the org the
+    # intent lives in; consuming org B's envelope against org A's intent would
+    # run org A's grant under the wrong installation. ``admit_organization``
+    # is the caller's hook (e.g. a paused-org check) and runs after the
+    # mismatch check, before anything is claimed.
+    if authorization.organization_id != stored.intent.organization_id:
+        raise AuthorityRefused(
+            "authorization_organization_mismatch",
+            "the authorization names a different organization than the stored intent",
+        )
+    if admit_organization is not None:
+        refusal = admit_organization(stored.intent.organization_id)
+        if refusal is not None:
+            raise AuthorityRefused(refusal, "the organization is not admitted for this operation")
 
     # -- 2. CURRENT STATE. A cancelled intent must NEVER yield a usable
     # authorization, and it is recorded through TWO channels: the boundary's

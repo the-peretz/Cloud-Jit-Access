@@ -56,7 +56,7 @@ from src.api.scim.responses import scim_json
 from src.api.scim.schemas import list_response, parse_eq_filter, user_location, user_to_scim
 from src.api.scim.wirelog import log_scim_operation
 from src.core.audit import emit
-from src.services.scim_deprovision import enqueue_scim_deprovision
+from src.services.scim_deprovision import ALARM_TOKEN_EXTRA, DEPROVISION_LOST_EVENT, enqueue_scim_deprovision
 
 logger = logging.getLogger(__name__)
 
@@ -187,7 +187,43 @@ def _enqueue_deprovision(scim_id: str, *, reason: str, email: str | None) -> Non
     try:
         enqueue_scim_deprovision(scim_id, reason=reason, email=email)
     except Exception:
-        logger.error("scim enqueue Users failed")
+        # Keep exception details and directory identifiers out of the alarm.
+        logger.error(
+            "%s stage=enqueue reason=%s; failed to enqueue SCIM de-provisioning; the SCIM response is unaffected",
+            DEPROVISION_LOST_EVENT,
+            reason,
+            extra=ALARM_TOKEN_EXTRA,
+        )
+
+
+def _email_key(email) -> str | None:
+    return email.strip().casefold() if isinstance(email, str) and email.strip() else None
+
+
+def _offboard_keys(request: Request, *, reason: str, email: str | None) -> None:
+    """Revoke the user's API keys. NEVER propagates; a failure logs the lost token."""
+    try:
+        hook = getattr(request.app.state, "offboard_api_keys", None)
+        if hook is None:
+            raise RuntimeError("API-key offboarding hook is not installed")
+        hook(email, reason=reason)
+    except Exception:
+        logger.error(
+            "%s stage=api_keys reason=%s; API keys were not revoked; the SCIM response is unaffected",
+            DEPROVISION_LOST_EVENT,
+            reason,
+            extra=ALARM_TOKEN_EXTRA,
+        )
+
+
+def _offboard(request: Request, scim_id: str, *, reason: str, email: str | None) -> None:
+    """Revoke the user's API keys, then enqueue the sweep. NEVER propagates.
+
+    Keys go first so authentication dies before the slower sweep. A failed (or
+    missing) key hook is logged with the lost-event token and the sweep still runs.
+    """
+    _offboard_keys(request, reason=reason, email=email)
+    _enqueue_deprovision(scim_id, reason=reason, email=email)
 
 
 def _normalize_paging(start_index: int | None, count: int | None) -> tuple[int, int]:
@@ -311,7 +347,12 @@ async def replace_user(scim_id: str, request: Request, principal=Depends(require
         # True -> False ONLY. A PUT that leaves an already-inactive user
         # inactive (the connector re-PUTs unchanged profiles routinely) must
         # not re-fan-out the sweep.
-        _enqueue_deprovision(scim_id, reason="deactivated", email=row.get("email"))
+        # A PUT can change the email and deactivate in one request: keys are
+        # held under the pre-update address too.
+        old_email = existing.get("email")
+        if _email_key(old_email) not in (None, _email_key(row.get("email"))):
+            _offboard_keys(request, reason="deactivated", email=old_email)
+        _offboard(request, scim_id, reason="deactivated", email=row.get("email"))
     return scim_json(user_to_scim(row))
 
 
@@ -351,12 +392,12 @@ async def patch_user(scim_id: str, request: Request, principal=Depends(require_s
         scim_id=scim_id,
     )
     if deactivated:
-        _enqueue_deprovision(scim_id, reason="deactivated", email=row.get("email"))
+        _offboard(request, scim_id, reason="deactivated", email=row.get("email"))
     return scim_json(user_to_scim(row))
 
 
 @router.delete("/scim/v2/Users/{scim_id}", status_code=204)
-def delete_user(scim_id: str, principal=Depends(require_scim_principal)):
+def delete_user(scim_id: str, request: Request, principal=Depends(require_scim_principal)):
     """204 with a genuinely empty body (RFC 7644 3.6).
 
     The row is read BEFORE the delete because the sweep needs the email and it
@@ -367,13 +408,21 @@ def delete_user(scim_id: str, principal=Depends(require_scim_principal)):
         raise ScimError(404, "user not found")
     email = existing.get("email")
 
+    # Marker first, then delete: a deleted user must read as "present and
+    # inactive" to the API-key mint check, not as "absent". Best effort; never
+    # fails the IdP's response.
+    try:
+        store.write_user_tombstone(email)
+    except Exception:
+        logger.error("Failed to write the SCIM user tombstone; the SCIM response is unaffected")
+
     if not store.delete_user(scim_id):
         raise ScimError(404, "user not found")
 
     _audit("scim.user_deleted", principal, scim_id=scim_id)
     # A delete is an offboarding signal exactly like a deactivation, so it
     # always sweeps -- there is no prior state that could make it a no-op.
-    _enqueue_deprovision(scim_id, reason="deleted", email=email)
+    _offboard(request, scim_id, reason="deleted", email=email)
     # Response, not scim_json: a 204 must carry no body at all, and a
     # JSONResponse would put "null" (four bytes) in it.
     return Response(status_code=204)

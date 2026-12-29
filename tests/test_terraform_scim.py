@@ -142,7 +142,7 @@ class TestScimGroupsTable:
         assert "point_in_time_recovery" in _table_block("scim_groups")
 
     def test_has_no_gsi(self):
-        """core.policy_store.get_scim_group_ids scans this table (tens of rows).
+        """core.policy_store.get_scim_group_ids reads this table by key (BatchGetItem).
         A GSI here would be dead config nothing queries."""
         assert "global_secondary_index" not in _table_block("scim_groups")
 

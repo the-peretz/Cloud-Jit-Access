@@ -36,7 +36,7 @@ def _access_request(**overrides):
         "request_id": "r-1",
         "status": "pending",
         "source": "web",
-        "user_email": "alexm@acme.example",
+        "user_email": "alice@example.test",
         "cloud_provider": "aws",
         "permission": "ReadOnly",
     }
@@ -82,7 +82,7 @@ class TestSourceForClassifiesByCredential:
         from src.api.auth import Principal
         from src.api.routers.write_requests import source_for
 
-        principal = Principal(email="alexm@acme.example", actor_type="oauth_user", first_party=True)
+        principal = Principal(email="alice@example.test", actor_type="oauth_user", first_party=True)
         assert source_for(principal) == "web"
 
     def test_oauth_non_first_party_is_mcp(self):
@@ -122,7 +122,7 @@ class TestAgentContextIsRefusedAtTheWritePath:
         agent_context=False) must still be able to create a request, and it
         must be classified as "web"."""
         client = make_client(
-            email="alexm@acme.example",
+            email="alice@example.test",
             is_admin=False,
             actor_type="oauth_user",
             first_party=True,

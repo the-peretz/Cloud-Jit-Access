@@ -113,6 +113,18 @@ def as_principal():
 
 class TestGetRequestStatus:
     @pytest.mark.anyio
+    async def test_mcp_status_carries_the_reason(self, server, as_principal):
+        as_principal(READER)
+        row = FakeRequest()
+        row.status = "failed"
+        row.cloud_provider = "azure-dev"
+        row.denial_reason = "You have no account in Dev."
+        with patch("src.api.mcp_tools.get_grant", return_value=row):
+            async with Client(server) as client:
+                result = await client.call_tool("get_request_status", {"request_id": row.request_id})
+        assert result.structured_content["denial_reason"] == row.denial_reason
+
+    @pytest.mark.anyio
     async def test_owner_can_read_their_own_request(self, server, as_principal):
         as_principal(READER)
         with patch("src.api.mcp_tools.get_grant", return_value=FakeRequest()) as mock_get:
@@ -297,7 +309,7 @@ class TestListAccounts:
         as_principal(READER)
         with patch("src.api.mcp_tools.get_accounts_by_provider") as mock_get:
             async with Client(server) as client:
-                result = await client.call_tool("list_accounts", {"provider": "azure"})
+                result = await client.call_tool("list_accounts", {"provider": "il"})
         assert result.is_error is True
         text = "".join(block.text for block in result.content if hasattr(block, "text"))
         assert "aws" in text and "tencent" in text and "alicloud" in text
@@ -347,7 +359,7 @@ class TestListRoles:
         as_principal(READER)
         with patch("src.api.mcp_tools.get_accounts_by_provider") as mock_get:
             async with Client(server) as client:
-                result = await client.call_tool("list_roles", {"provider": "azure"})
+                result = await client.call_tool("list_roles", {"provider": "il"})
         assert result.is_error is True
         text = "".join(block.text for block in result.content if hasattr(block, "text"))
         assert "aws" in text and "tencent" in text and "alicloud" in text
@@ -458,7 +470,7 @@ def denying_role_policy(monkeypatch):
             "group_ids": [GROUP_ALLOWED] if email == "member@acme.example" else [GROUP_ELSEWHERE],
         },
     )
-    monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_ALLOWED, GROUP_ELSEWHERE})
+    monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_ALLOWED, GROUP_ELSEWHERE})
     return policy
 
 
@@ -650,7 +662,7 @@ class TestListRolesPickerFiltering:
             "get_scim_user_by_email",
             lambda email: {"email": email, "active": True, "group_ids": [GROUP_ELSEWHERE]},
         )
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_ALLOWED, GROUP_ELSEWHERE})
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_ALLOWED, GROUP_ELSEWHERE})
 
         as_principal(ApiPrincipal("key5", "api_key", "outsider@acme.example", frozenset({"requests:read"}), False))
         with patch("src.api.mcp_tools.get_accounts_by_provider", return_value=_mcp_roles_catalog()):
@@ -685,7 +697,7 @@ class TestListRolesPickerFiltering:
             "get_scim_user_by_email",
             lambda email: {"email": email, "active": True, "group_ids": [GROUP_ELSEWHERE]},
         )
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_ALLOWED, GROUP_ELSEWHERE})
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_ALLOWED, GROUP_ELSEWHERE})
 
         as_principal(ApiPrincipal("key6", "api_key", "outsider@acme.example", frozenset({"requests:read"}), False))
         with patch("src.api.mcp_tools.get_accounts_by_provider", return_value=_mcp_roles_catalog()):

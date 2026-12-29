@@ -29,6 +29,10 @@ ACTIONS: frozenset[str] = frozenset(
         "grant.revoked",
         "grant.revoke_failed",
         "grant.expired",
+        # A scheduled or sweep expiry that could not remove access (LIFE-9). ACTIONS is a CLOSED
+        # allowlist and emit() silently drops anything absent from it, so without this entry the
+        # failure would be audited nowhere while a mocked-emit test stays green.
+        "grant.expire_failed",
         "sync.completed",
         "sync.failed",
         # Manual console trigger (src/core/account_sync.py); the cooldown reads it.

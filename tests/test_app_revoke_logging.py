@@ -21,6 +21,10 @@ def lambda_like_root():
     root = logging.getLogger()
     saved_handlers = root.handlers[:]
     saved_level = root.level
+    # The tests reload src.app_revoke in place; restore its namespace so other modules' references stay valid.
+    import src.app_revoke as revoke_module
+
+    saved_namespace = dict(vars(revoke_module))
 
     records = []
 
@@ -35,6 +39,8 @@ def lambda_like_root():
     finally:
         root.handlers = saved_handlers
         root.setLevel(saved_level)
+        vars(revoke_module).clear()
+        vars(revoke_module).update(saved_namespace)
 
 
 def test_importing_app_revoke_raises_the_root_level_to_info(lambda_like_root):

@@ -26,6 +26,7 @@ from src.core.lanes import is_lane_provider, lane_alert_names, lane_display_name
 from src.core.oci import marker_key
 from src.core.provider_catalog import get as get_catalog_entry, permission_config_key
 from src.services import dynamo, lane_cleanup
+from src.services.deprovision_identity import DEPROVISION_ACTOR, DEPROVISION_ACTOR_TYPE, DEPROVISION_SOURCE
 from src.services.lane_cleanup import SCHEDULE_NAME_LIMIT
 from src.services.ops_notify import notify_operators
 from src.services.scheduler import create_one_shot_schedule
@@ -79,6 +80,17 @@ def _alert(client, reason: str, detail: str, provider_id: str | None = None) -> 
         notify_operators(client, reason=reason, detail=detail, lane_names=lane_alert_names(provider_id))
     except Exception as error:
         logger.error("lane_second_pass.alert_failed reason=%s exception_class=%s", reason, type(error).__name__)
+
+
+def _alert_deprovision_failure(client) -> None:
+    """Best-effort operator alert for a failed second-pass revoke. Never raises (same text as scim_deprovision's)."""
+    try:
+        notify_operators(client, reason="scim_deprovision_failed")
+    except Exception as error:
+        logger.error(
+            "Could not alert operators about a failed de-provision revoke (exception_class=%s)",
+            type(error).__name__,
+        )
 
 
 def sweep_processing_rows(email: str, *, sweep_one: Callable, max_pages: int) -> bool:
@@ -139,9 +151,6 @@ def process_lane_deprovision_second_pass(
     after ``deprovisioned_at`` belong to a re-provisioned user and are left alone. Returns
     ``{"revoked", "skipped", "failed", "truncated"}``.
     """
-    # Lazy: scim_deprovision imports this module.
-    from src.services import scim_deprovision
-
     provider_id = event.get("provider") if isinstance(event, dict) else None
     email = event.get("email") if isinstance(event, dict) else None
     deprovisioned_at = event.get("deprovisioned_at") if isinstance(event, dict) else None
@@ -179,11 +188,11 @@ def process_lane_deprovision_second_pass(
         try:
             revoke(
                 row.request_id,
-                scim_deprovision.DEPROVISION_ACTOR,
-                scim_deprovision.DEPROVISION_SOURCE,
+                DEPROVISION_ACTOR,
+                DEPROVISION_SOURCE,
                 client=client,
                 reason="access de-provisioned in the identity provider (second pass)",
-                actor_type=scim_deprovision.DEPROVISION_ACTOR_TYPE,
+                actor_type=DEPROVISION_ACTOR_TYPE,
                 followup_target_arn=followup_target_arn,
                 in_revoke_worker=in_revoke_worker,
                 deadline_ms=deadline_ms,
@@ -195,7 +204,7 @@ def process_lane_deprovision_second_pass(
             logger.error(
                 "lane_second_pass.revoke_failed request_id=%s exception_class=%s", row.request_id, type(error).__name__
             )
-            scim_deprovision._alert_operators(client)
+            _alert_deprovision_failure(client)
         else:
             result["revoked"] += 1
     logger.info(

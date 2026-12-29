@@ -86,11 +86,11 @@ class TestConditionValidation:
 
     def test_an_unsupported_provider_is_rejected(self):
         with pytest.raises(ValueError, match="provider"):
-            _put(conditions={"providers_in": ["azure"]})
+            _put(conditions={"providers_in": ["il"]})
 
     def test_both_provider_lists_are_validated(self):
         with pytest.raises(ValueError, match="provider"):
-            _put(conditions={"providers_not_in": ["azure"]})
+            _put(conditions={"providers_not_in": ["il"]})
 
     def test_a_non_integer_duration_comparator_is_rejected(self):
         with pytest.raises(ValueError, match="duration"):

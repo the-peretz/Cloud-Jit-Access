@@ -359,6 +359,7 @@ def converge_world(monkeypatch, *, queue_enabled: bool = True, config: dict | No
     The real access-request, accounts and lease tables are moto.
     """
     from src.services import ops_notify
+    from src.services.ops_notify import _Delivery
 
     reasons = {message: reason for reason, message in ops_notify.OPERATOR_MESSAGES.items()}
     with pool_world(monkeypatch, queue_enabled=queue_enabled) as world:
@@ -374,7 +375,7 @@ def converge_world(monkeypatch, *, queue_enabled: bool = True, config: dict | No
 
         def fake_notify(_client, message, *, admin_text=None):
             world._alerts.append((reasons[message], admin_text))
-            return 1, 1  # one destination, reached
+            return _Delivery(1, 1, True, None)  # one destination, reached
 
         def fake_audit(item):
             world._audit.append(item)
@@ -390,7 +391,7 @@ def converge_world(monkeypatch, *, queue_enabled: bool = True, config: dict | No
             patch("src.core.sandbox.accounts.get_config_value", side_effect=lookup),
             patch("src.services.sandbox_sweep.get_config_value", side_effect=lookup),
             patch("src.services.sync.get_config_value", side_effect=lookup),
-            patch("src.services.ops_notify._deliver_ops", side_effect=fake_notify),
+            patch("src.services.ops_notify._deliver", side_effect=fake_notify),
             patch("src.core.audit.put_audit_event", side_effect=fake_audit),
         ):
             yield world

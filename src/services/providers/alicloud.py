@@ -1,11 +1,14 @@
 import logging
+import re
 import time
+from collections.abc import Callable
+from typing import TypeVar
 from alibabacloud_cloudsso20210515.client import Client as CloudSSOClient
 from alibabacloud_cloudsso20210515 import models as sso_models
 from alibabacloud_tea_openapi.models import Config
 from alibabacloud_resourcemanager20200331.client import Client as ResourceManagerClient
 from alibabacloud_resourcemanager20200331 import models as rm_models
-from src.config import _get_ssm_secret, get_table_name
+from src.config import _get_ssm_secret, get_table_name, invalidate_ssm_secrets
 from src.services.dynamo import get_config_value, get_user_id
 from src.services.providers.base import _notify_user_not_found
 from src.services.providers.errors import ProviderOperationFailed
@@ -17,6 +20,8 @@ logger = logging.getLogger(__name__)
 MANAGEMENT_ACCOUNT_NAME = "Resource Directory Management Account"
 
 _ROLE_CATALOG_MAX_PAGES = 50
+# 200 pages x 100 accounts = 20,000 (the Resource Directory has tens of accounts today).
+_LIST_MAX_PAGES = 200
 
 POLL_INTERVAL_SECONDS = 2
 POLL_TIMEOUT_SECONDS = 20
@@ -30,6 +35,22 @@ ALICLOUD_ABSENT_CODES: dict[str, str] = {
     "EntityNotExists.AccessAssignment": "assignment_gone",
     "EntityNotExists.User": "principal_gone",
 }
+
+# Exact codes meaning Alicloud rejected the credentials before applying anything
+# (so one retry cannot double-apply). Never matched by prefix. Excluded:
+# InvalidAccessKeyId.AccessPolicyDenied (network ACL) and InvalidSecurityToken.* (no STS token).
+ALICLOUD_CREDENTIAL_FAILURE_CODES: frozenset[str] = frozenset(
+    {
+        "InvalidAccessKeyId.NotFound",
+        "InvalidAccessKeyId.Inactive",  # unverified (2026-12-08)
+        "InvalidAccessKeyId",
+        "SignatureDoesNotMatch",
+        "Forbidden.AccessKeyDisabled",  # unverified (2026-12-08)
+    }
+)
+_CREDENTIAL_GATE_KEY = "alicloud"
+
+T = TypeVar("T")
 
 
 def _exception_code(error: Exception) -> str:
@@ -57,6 +78,12 @@ def _is_definitive_assignment_error(error: Exception) -> bool:
 
 
 class AlicloudProvider:
+    def _credential_pair(self) -> tuple[str, str]:
+        return (
+            _get_ssm_secret("SSM_ALICLOUD_ACCESS_KEY_ID", "ALICLOUD_ACCESS_KEY_ID"),
+            _get_ssm_secret("SSM_ALICLOUD_ACCESS_KEY_SECRET", "ALICLOUD_ACCESS_KEY_SECRET"),
+        )
+
     def _get_client(self) -> CloudSSOClient:
         access_key_id = _get_ssm_secret("SSM_ALICLOUD_ACCESS_KEY_ID", "ALICLOUD_ACCESS_KEY_ID")
         access_key_secret = _get_ssm_secret("SSM_ALICLOUD_ACCESS_KEY_SECRET", "ALICLOUD_ACCESS_KEY_SECRET")
@@ -66,6 +93,40 @@ class AlicloudProvider:
             endpoint="cloudsso.cn-shanghai.aliyuncs.com",
         )
         return CloudSSOClient(config)
+
+    def _call(self, client: CloudSSOClient, operation: Callable[[CloudSSOClient], T]) -> tuple[T, CloudSSOClient]:
+        """Run ``operation(client)``; on an exact credential-failure code, re-read the key once and retry once.
+
+        Returns the result and the client it succeeded on. Any other error, a gated refresh, or a failed
+        re-read re-raises the ORIGINAL exception so the caller's classification is unchanged.
+        """
+        try:
+            return operation(client), client
+        except Exception as original:
+            if _exception_code(original) not in ALICLOUD_CREDENTIAL_FAILURE_CODES:
+                raise
+            try:
+                stale_pair = self._credential_pair()
+            except Exception:
+                stale_pair = None
+            if not invalidate_ssm_secrets(
+                _CREDENTIAL_GATE_KEY, "SSM_ALICLOUD_ACCESS_KEY_ID", "SSM_ALICLOUD_ACCESS_KEY_SECRET"
+            ):
+                logger.warning("credential_refresh source=alicloud outcome=rate_limited")
+                raise
+            try:
+                fresh = self._get_client()
+                fresh_pair = self._credential_pair()
+            except Exception as exc:
+                logger.warning(
+                    "credential_refresh source=alicloud outcome=read_failed exception_class=%s", type(exc).__name__
+                )
+                raise original from None
+            if fresh_pair == stale_pair:
+                logger.warning("credential_refresh source=alicloud outcome=unchanged")
+                raise original
+            logger.warning("credential_refresh source=alicloud outcome=changed")
+        return operation(fresh), fresh
 
     def _get_directory_id(self) -> str:
         return _get_ssm_secret("SSM_ALICLOUD_DIRECTORY_ID", "ALICLOUD_DIRECTORY_ID")
@@ -84,27 +145,41 @@ class AlicloudProvider:
     def list_users(self) -> list:
         """Return all CloudSSO users as [{"email": ..., "user_id": ...}].
 
-        Paginates using NextToken. Returns [] on exception.
+        Paginates using NextToken. Raises ProviderOperationFailed on any error; never returns a partial list.
         """
         try:
             client = self._get_client()
             directory_id = self._get_directory_id()
             next_token = None
             collected = []
+            pages = 0
             while True:
+                if pages >= _LIST_MAX_PAGES:
+                    raise ProviderOperationFailed("alicloud", "list_users", "PaginationLimit", "pagination_limit")
                 req = sso_models.ListUsersRequest(directory_id=directory_id, next_token=next_token)
                 response = client.list_users(req)
+                pages += 1
                 for user in response.body.users or []:
                     email = user.email or user.user_name
                     collected.append({"email": email, "user_id": user.user_id})
-                if not response.body.is_truncated:
+                truncated = getattr(response.body, "is_truncated", None)
+                if truncated is None:
+                    raise ProviderOperationFailed("alicloud", "list_users", "MalformedResponse", "malformed_response")
+                if not truncated:
                     break
-                next_token = response.body.next_token
+                new_token = response.body.next_token
+                if not new_token:
+                    raise ProviderOperationFailed("alicloud", "list_users", "MalformedResponse", "malformed_response")
+                if new_token == next_token:
+                    raise ProviderOperationFailed("alicloud", "list_users", "RepeatedToken", "repeated_token")
+                next_token = new_token
             logger.info(f"AlicloudProvider.list_users: fetched {len(collected)} users")
             return collected
+        except ProviderOperationFailed:
+            raise
         except Exception as e:
             logger.error(f"AlicloudProvider.list_users failed: {e}")
-            return []
+            raise ProviderOperationFailed("alicloud", "list_users", type(e).__name__, _exception_code(e) or None) from e
 
     def list_role_catalog(self) -> dict[str, str]:
         """Return the cloud's access configurations as {name: access_configuration_id}.
@@ -283,7 +358,7 @@ class AlicloudProvider:
             return {"status": "failure", "success": False, "error": "Provider configuration failed."}
 
         try:
-            response = client.create_access_assignment(req)
+            response, client = self._call(client, lambda c: c.create_access_assignment(req))
             task_id = response.body.task.task_id
             logger.info("Submitted Alicloud access assignment")
         except Exception as error:
@@ -347,13 +422,21 @@ class AlicloudProvider:
                 principal_id=provider_principal_id,
                 principal_type="User",
             )
-            response = client.delete_access_assignment(req)
+            response, client = self._call(client, lambda c: c.delete_access_assignment(req))
             task_id = response.body.task.task_id
             logger.info(f"DeleteAccessAssignment task {task_id} for {email} on account {account_id}")
 
             result = self._poll_task(client, directory_id, task_id)
             if result["success"]:
                 logger.info(f"Revoked {role_name} from {email} in Alicloud account {account_id}")
+            elif result.get("status") == "failure":
+                # Observation only: the raw reason may carry identifiers, so log just the code.
+                match = re.search(r"EntityNotExists\.[A-Za-z]+", str(result.get("error") or ""))
+                logger.info(
+                    "cloud_access.revoke.delete_task_failed provider=alicloud reason_code=%s account_id=%s",
+                    match.group(0) if match else "other",
+                    account_id,
+                )
             return result
 
         except Exception as e:
@@ -361,6 +444,11 @@ class AlicloudProvider:
             if is_enabled(ALICLOUD_EXACT_ABSENT_CODES_FLAG):
                 code = _exception_code(e)
                 if code in ALICLOUD_ABSENT_CODES:
+                    logger.info(
+                        "cloud_access.revoke.absent_observed provider=alicloud code=%s account_id=%s flag=on",
+                        code,
+                        account_id,
+                    )
                     reason = ALICLOUD_ABSENT_CODES[code]
                     logger.info(
                         "Alicloud revoke treated as absent (reason=%s, account_id=%s, error_code=%s)",
@@ -370,6 +458,11 @@ class AlicloudProvider:
                     )
                     return {"success": True, "error": None}
             elif "EntityNotExists" in error_msg or "AccessAssignmentNotExists" in error_msg:
+                logger.info(
+                    "cloud_access.revoke.absent_observed provider=alicloud code=%s account_id=%s flag=off",
+                    _exception_code(e) or "none",
+                    account_id,
+                )
                 logger.info(f"Access assignment not found for {email} on {account_id} — idempotent success")
                 return {"success": True, "error": None}
             logger.error(f"Failed to revoke {role_name} from {email} in Alicloud account {account_id}: {e}")
@@ -392,21 +485,26 @@ class AlicloudProvider:
         ListAccounts returns MEMBER accounts only, so the management account is added from
         GetResourceDirectory (once, de-duplicated by account_id).
         Paginates using PageNumber/PageSize (max 100 per page).
-        Returns [] on any exception, including a failed or empty GetResourceDirectory, to
-        allow the sync to skip this provider gracefully: a members-only list would make
-        sync_accounts delete the management account's row.
+        Raises ProviderOperationFailed on any error, including a failed or empty
+        GetResourceDirectory, a changing or short listing, and zero member accounts: a
+        partial or members-only list would make sync_accounts delete rows.
         """
         try:
             client = self._get_rm_client()
             page_size = 100
             page_number = 1
             collected = []
+            pages = 0
+            pinned_total = None
             while True:
+                if pages >= _LIST_MAX_PAGES:
+                    raise ProviderOperationFailed("alicloud", "list_accounts", "PaginationLimit", "pagination_limit")
                 req = rm_models.ListAccountsRequest(
                     page_number=page_number,
                     page_size=page_size,
                 )
                 response = client.list_accounts(req)
+                pages += 1
                 accounts = response.body.accounts.account or []
                 for acct in accounts:
                     collected.append(
@@ -415,18 +513,38 @@ class AlicloudProvider:
                             "account_name": acct.display_name,
                         }
                     )
-                total_count = response.body.total_count or 0
-                if not accounts or len(collected) >= total_count:
+                total_count = response.body.total_count
+                if not isinstance(total_count, int) or isinstance(total_count, bool):
+                    raise ProviderOperationFailed(
+                        "alicloud", "list_accounts", "MalformedResponse", "malformed_response"
+                    )
+                if pinned_total is None:
+                    pinned_total = total_count
+                elif total_count != pinned_total:
+                    raise ProviderOperationFailed("alicloud", "list_accounts", "ListingChanged", "listing_changed")
+                if len(collected) > pinned_total:
+                    raise ProviderOperationFailed("alicloud", "list_accounts", "ListingChanged", "listing_changed")
+                if len(collected) == pinned_total:
                     break
+                if not accounts:
+                    raise ProviderOperationFailed("alicloud", "list_accounts", "ShortPage", "short_page")
                 page_number += 1
+            if not collected:
+                raise ProviderOperationFailed("alicloud", "list_accounts", "EmptyMemberList", "empty_member_list")
             rd = client.get_resource_directory().body.resource_directory
             master_id = str(getattr(rd, "master_account_id", None) or "").strip()
             if not master_id:
-                raise RuntimeError("GetResourceDirectory returned no master_account_id")
+                raise ProviderOperationFailed(
+                    "alicloud", "list_accounts", "MissingManagementAccount", "missing_management_account"
+                )
             if all(str(a["account_id"]) != master_id for a in collected):
                 collected.append({"account_id": master_id, "account_name": MANAGEMENT_ACCOUNT_NAME})
             logger.info(f"AlicloudProvider.list_accounts: fetched {len(collected)} accounts")
             return collected
+        except ProviderOperationFailed:
+            raise
         except Exception as e:
             logger.error(f"AlicloudProvider.list_accounts failed: {e}")
-            return []
+            raise ProviderOperationFailed(
+                "alicloud", "list_accounts", type(e).__name__, _exception_code(e) or None
+            ) from e

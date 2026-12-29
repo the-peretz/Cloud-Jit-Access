@@ -3551,21 +3551,21 @@ class TestSlackUserCache:
     def test_put_then_get_round_trips(self, slack_users_table):
         from src.services.dynamo import get_cached_slack_user_id, put_cached_slack_user_id
 
-        put_cached_slack_user_id("alexm@acme.example", "U123")
-        assert get_cached_slack_user_id("alexm@acme.example") == "U123"
+        put_cached_slack_user_id("alice@example.test", "U123")
+        assert get_cached_slack_user_id("alice@example.test") == "U123"
 
     def test_put_overwrites_stale_id(self, slack_users_table):
         from src.services.dynamo import get_cached_slack_user_id, put_cached_slack_user_id
 
-        put_cached_slack_user_id("alexm@acme.example", "UOLD")
-        put_cached_slack_user_id("alexm@acme.example", "UNEW")
-        assert get_cached_slack_user_id("alexm@acme.example") == "UNEW"
+        put_cached_slack_user_id("alice@example.test", "UOLD")
+        put_cached_slack_user_id("alice@example.test", "UNEW")
+        assert get_cached_slack_user_id("alice@example.test") == "UNEW"
 
     def test_reader_is_case_and_whitespace_normalizing(self, slack_users_table):
         from src.services.dynamo import get_cached_slack_user_id, put_cached_slack_user_id
 
-        put_cached_slack_user_id("Alexm@Acme.Example", "U123")
-        assert get_cached_slack_user_id("  alexm@acme.example ") == "U123"
+        put_cached_slack_user_id("Alice@Example.Test", "U123")
+        assert get_cached_slack_user_id("  alice@example.test ") == "U123"
 
     def test_writer_normalizes_email_key_on_write(self, slack_users_table):
         """The stored key itself is normalized, not just the read-side lookup."""
@@ -3573,9 +3573,9 @@ class TestSlackUserCache:
         from src.config import get_table_name
         from src.services.dynamo import put_cached_slack_user_id
 
-        put_cached_slack_user_id("  Alexm@Acme.Example  ", "U123")
+        put_cached_slack_user_id("  Alice@Example.Test  ", "U123")
         table = _boto3.resource("dynamodb", region_name="us-east-1").Table(get_table_name("slack_users"))
-        item = table.get_item(Key={"email": "alexm@acme.example"}).get("Item")
+        item = table.get_item(Key={"email": "alice@example.test"}).get("Item")
         assert item is not None
         assert item["user_id"] == "U123"
 
@@ -3594,7 +3594,7 @@ class TestSlackUserCache:
         from src.services.dynamo import put_cached_slack_user_id
 
         with pytest.raises(ValueError):
-            put_cached_slack_user_id("alexm@acme.example", "   ")
+            put_cached_slack_user_id("alice@example.test", "   ")
 
     def test_get_rejects_blank_email(self, slack_users_table):
         """A blank string is a malformed argument, not a miss — it raises rather

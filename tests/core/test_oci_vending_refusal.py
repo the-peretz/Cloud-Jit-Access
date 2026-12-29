@@ -6,5 +6,5 @@ from src.core.provider_catalog import all_providers
 
 def test_no_lane_provider_is_vendable():
     lanes = [entry.id for entry in all_providers() if entry.lane]
-    assert "oci" in lanes
+    assert {"oci", "gcp", "azure-primary", "azure-dev", "azure-research"} <= set(lanes)
     assert not set(lanes) & set(vending._DISPATCH)

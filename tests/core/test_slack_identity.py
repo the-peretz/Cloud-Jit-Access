@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
-def _ok(user_id="U123", *, deleted=False, is_bot=False, email="alexm@acme.example"):
+def _ok(user_id="U123", *, deleted=False, is_bot=False, email="alice@example.test"):
     return {
         "ok": True,
         "user": {
@@ -63,7 +63,7 @@ class TestResolveSlackUserId:
 
         mock_get.return_value = "UCACHED"
         client = MagicMock()
-        assert resolve_slack_user_id("alexm@acme.example", client=client) == "UCACHED"
+        assert resolve_slack_user_id("alice@example.test", client=client) == "UCACHED"
         client.users_lookupByEmail.assert_not_called()
 
     @patch("src.core.slack_identity.put_cached_slack_user_id")
@@ -74,9 +74,9 @@ class TestResolveSlackUserId:
         mock_get.return_value = None
         client = MagicMock()
         client.users_lookupByEmail.return_value = _ok("U123")
-        assert resolve_slack_user_id("alexm@acme.example", client=client) == "U123"
-        client.users_lookupByEmail.assert_called_once_with(email="alexm@acme.example")
-        mock_put.assert_called_once_with("alexm@acme.example", "U123")
+        assert resolve_slack_user_id("alice@example.test", client=client) == "U123"
+        client.users_lookupByEmail.assert_called_once_with(email="alice@example.test")
+        mock_put.assert_called_once_with("alice@example.test", "U123")
 
     @patch("src.core.slack_identity.put_cached_slack_user_id")
     @patch("src.core.slack_identity.get_cached_slack_user_id")
@@ -93,9 +93,9 @@ class TestResolveSlackUserId:
         mock_get.return_value = None
         client = MagicMock()
         client.users_lookupByEmail.return_value = _FakeSlackResponse(_ok("U123"))
-        assert resolve_slack_user_id("alexm@acme.example", client=client) == "U123"
-        client.users_lookupByEmail.assert_called_once_with(email="alexm@acme.example")
-        mock_put.assert_called_once_with("alexm@acme.example", "U123")
+        assert resolve_slack_user_id("alice@example.test", client=client) == "U123"
+        client.users_lookupByEmail.assert_called_once_with(email="alice@example.test")
+        mock_put.assert_called_once_with("alice@example.test", "U123")
 
     @patch("src.core.slack_identity.put_cached_slack_user_id")
     @patch("src.core.slack_identity.get_cached_slack_user_id")
@@ -187,7 +187,7 @@ class TestResolveSlackUserId:
         client = MagicMock()
         client.users_lookupByEmail.side_effect = _SlackError("ratelimited")
         with pytest.raises(Transient) as exc:
-            resolve_slack_user_id("alexm@acme.example", client=client)
+            resolve_slack_user_id("alice@example.test", client=client)
         assert exc.value.reason_code == "slack_lookup_failed"
         assert client.users_lookupByEmail.call_count == SLACK_LOOKUP_ATTEMPTS
         mock_put.assert_not_called()
@@ -200,8 +200,8 @@ class TestResolveSlackUserId:
         mock_get.return_value = None
         client = MagicMock()
         client.users_lookupByEmail.side_effect = [_SlackError("ratelimited"), _ok("U9")]
-        assert resolve_slack_user_id("alexm@acme.example", client=client) == "U9"
-        mock_put.assert_called_once_with("alexm@acme.example", "U9")
+        assert resolve_slack_user_id("alice@example.test", client=client) == "U9"
+        mock_put.assert_called_once_with("alice@example.test", "U9")
 
     @patch("src.core.slack_identity.put_cached_slack_user_id")
     @patch("src.core.slack_identity.get_cached_slack_user_id")
@@ -214,8 +214,8 @@ class TestResolveSlackUserId:
             _SlackError("ratelimited"),
             _FakeSlackResponse(_ok("U9")),
         ]
-        assert resolve_slack_user_id("alexm@acme.example", client=client) == "U9"
-        mock_put.assert_called_once_with("alexm@acme.example", "U9")
+        assert resolve_slack_user_id("alice@example.test", client=client) == "U9"
+        mock_put.assert_called_once_with("alice@example.test", "U9")
 
     @patch("src.core.slack_identity.get_cached_slack_user_id")
     def test_cache_read_failure_does_not_block_lookup(self, mock_get):
@@ -226,7 +226,7 @@ class TestResolveSlackUserId:
         client = MagicMock()
         client.users_lookupByEmail.return_value = _ok("U123")
         with patch("src.core.slack_identity.put_cached_slack_user_id"):
-            assert resolve_slack_user_id("alexm@acme.example", client=client) == "U123"
+            assert resolve_slack_user_id("alice@example.test", client=client) == "U123"
 
     @patch("src.core.slack_identity.put_cached_slack_user_id")
     @patch("src.core.slack_identity.get_cached_slack_user_id")
@@ -237,7 +237,7 @@ class TestResolveSlackUserId:
         mock_put.side_effect = RuntimeError("dynamo down")
         client = MagicMock()
         client.users_lookupByEmail.return_value = _ok("U123")
-        assert resolve_slack_user_id("alexm@acme.example", client=client) == "U123"
+        assert resolve_slack_user_id("alice@example.test", client=client) == "U123"
 
     @pytest.mark.parametrize("bad", ["", "   ", None, 5])
     def test_rejects_unusable_email(self, bad):
@@ -322,3 +322,30 @@ class TestRefreshSlackUserCache:
             {"email": "b@acme.example", "user_id": "U2"},
         ]
         assert client.users_list.call_args_list[1].kwargs.get("cursor") == "c1"
+
+
+class TestWalkSlackMembers:
+    def test_walk_returns_every_member_including_deleted_and_bots(self):
+        from src.core.slack_identity import walk_slack_members
+
+        client = MagicMock()
+        client.users_list.side_effect = [
+            {"members": [{"id": "U1"}, {"id": "UBOT", "is_bot": True}], "response_metadata": {"next_cursor": "c1"}},
+            {"members": [{"id": "UDEL", "deleted": True}, "junk"], "response_metadata": {"next_cursor": ""}},
+        ]
+        assert [m["id"] for m in walk_slack_members(client)] == ["U1", "UBOT", "UDEL"]
+        assert client.users_list.call_args_list[1].kwargs["cursor"] == "c1"
+
+    @patch("src.core.slack_identity.sync_users")
+    def test_refresh_with_members_does_not_call_users_list(self, mock_sync):
+        from src.core.slack_identity import refresh_slack_user_cache
+
+        mock_sync.return_value = {"upserted": 1, "deleted": 0}
+        client = MagicMock()
+        members = [
+            {"id": "U1", "profile": {"email": "A@x"}},
+            {"id": "UDEL", "deleted": True, "profile": {"email": "d@x"}},
+        ]
+        assert refresh_slack_user_cache(client, members=members) == {"upserted": 1, "deleted": 0}
+        client.users_list.assert_not_called()
+        assert mock_sync.call_args.args[1] == [{"email": "a@x", "user_id": "U1"}]

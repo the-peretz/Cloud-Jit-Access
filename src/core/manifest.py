@@ -39,6 +39,7 @@ ENTRYPOINT_MODULES: tuple[str, ...] = (
     "src.app_identity_boundary",
     "src.app_lane_oci",
     "src.app_lane_gcp",
+    "src.app_lane_azure",
 )
 
 

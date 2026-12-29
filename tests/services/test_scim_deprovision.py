@@ -14,6 +14,7 @@ Two families of test live here, and they prove different things:
   policy table to empty, which is OPEN, which is everyone-eligible.
 """
 
+import contextlib
 import json
 from unittest.mock import Mock, patch
 
@@ -1646,7 +1647,7 @@ class TestGitHubJitCleanupEnqueue:
         sqs = Mock()
         leases = [("5550001/9990001/77001", "g-1"), ("5550001/9990002/77001", "g-2")]
         with (
-            patch.object(scim_deprovision, "_github_jit_leases_for", return_value=leases),
+            patch.object(scim_deprovision, "_github_jit_leases_for", return_value=(leases, [])),
             patch.object(scim_deprovision.boto3, "client", return_value=sqs),
         ):
             sent = scim_deprovision.enqueue_github_jit_cleanup(email="alice@corp.com")
@@ -1663,7 +1664,7 @@ class TestGitHubJitCleanupEnqueue:
         monkeypatch.setenv("GITHUB_REVOKE_QUEUE_URL", "https://sqs.us-east-1.amazonaws.com/1/q")
         sqs = Mock()
         with (
-            patch.object(scim_deprovision, "_github_jit_leases_for", return_value=[]),
+            patch.object(scim_deprovision, "_github_jit_leases_for", return_value=([], [])),
             patch.object(scim_deprovision.boto3, "client", return_value=sqs),
         ):
             sent = scim_deprovision.enqueue_github_jit_cleanup(email="alice@corp.com")
@@ -1704,6 +1705,7 @@ class TestGitHubJitCleanupEnqueue:
         store = Mock()
         store.read_active_grants_for_action.return_value = []
 
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", "1:acme")
         monkeypatch.setenv("GITHUB_ENTITLEMENTS_TABLE", "E")
         monkeypatch.setenv("GITHUB_CATALOG_TABLE", "C")
         with (
@@ -1712,9 +1714,187 @@ class TestGitHubJitCleanupEnqueue:
             patch("src.github_jit.catalog.CatalogStore"),
             patch("src.github_jit.entitlement_store.EntitlementStore", return_value=store),
         ):
-            scim_deprovision._github_jit_leases_for("alice@corp.com")
+            leases, failed = scim_deprovision._github_jit_leases_for("alice@corp.com")
 
+        assert (leases, failed) == ([], [])
         # ONLY alice's user id was ever looked up. A substring match would
         # have queried malice's 99 as well.
         keys = [call.args[0] for call in store.read_active_grants_for_action.call_args_list]
         assert keys == ["org-1/r1/77"]
+
+
+class TestGitHubJitLeasesAcrossOrganizations:
+    """SCIM offboarding walks every configured organization, each against its
+    OWN identity and catalog snapshots. Snapshots are never merged."""
+
+    ACME = "10000001"
+    PLAYGROUND = "100000002"
+
+    @staticmethod
+    def _snapshots(by_org):
+        """``by_org``: org id -> (name_id -> github_user_id, [repository ids]),
+        or ``None`` for an org with no published snapshot."""
+        from types import SimpleNamespace
+
+        def identities_for(_store, *, organization_id):
+            entry = by_org[organization_id]
+            if entry is None:
+                raise LookupError("not published")
+            users, _repos = entry
+            return SimpleNamespace(
+                identities=[
+                    SimpleNamespace(name_id=name, github_user_id=uid, github_login=name) for name, uid in users.items()
+                ]
+            )
+
+        def catalog_for(_store, *, organization_id):
+            entry = by_org[organization_id]
+            if entry is None:
+                raise LookupError("not published")
+            _users, repos = entry
+            return SimpleNamespace(
+                organization_id=organization_id,
+                repositories=[SimpleNamespace(repository_id=repo) for repo in repos],
+            )
+
+        return identities_for, catalog_for
+
+    @contextlib.contextmanager
+    def _faked_stores(self, monkeypatch, by_org, *, held=None):
+        """Only the stores are faked; ``held`` is the set of entitlement keys
+        that carry a live grant. Yields the entitlement store double."""
+        from types import SimpleNamespace
+
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", f"{self.ACME}:acmesecurity,{self.PLAYGROUND}:acme-playground")
+        monkeypatch.setenv("GITHUB_ENTITLEMENTS_TABLE", "E")
+        monkeypatch.setenv("GITHUB_CATALOG_TABLE", "C")
+        identities_for, catalog_for = self._snapshots(by_org)
+        held = held or set()
+        store = Mock()
+        store.read_active_grants_for_action.side_effect = lambda key: (
+            [SimpleNamespace(grant_id=f"g-{key}", revoked=False)] if key in held else []
+        )
+        with (
+            patch("src.github_jit.identity.read_identity_snapshot", side_effect=identities_for),
+            patch("src.github_jit.catalog.read_catalog_snapshot", side_effect=catalog_for),
+            patch("src.github_jit.catalog.CatalogStore"),
+            patch("src.github_jit.entitlement_store.EntitlementStore", return_value=store),
+        ):
+            yield store
+
+    def _leases(self, monkeypatch, by_org, *, held=None, email="alice@corp.com"):
+        with self._faked_stores(monkeypatch, by_org, held=held) as store:
+            return scim_deprovision._github_jit_leases_for(email), store
+
+    def test_a_person_in_both_orgs_is_offboarded_from_both(self, monkeypatch):
+        acme_key = f"{self.ACME}/r1/77"
+        pg_key = f"{self.PLAYGROUND}/r9/88"
+        by_org = {
+            self.ACME: ({"alice@corp.com": "77"}, ["r1"]),
+            self.PLAYGROUND: ({"alice@corp.com": "88"}, ["r9"]),
+        }
+
+        (leases, failed), _store = self._leases(monkeypatch, by_org, held={acme_key, pg_key})
+
+        assert failed == []
+        assert sorted(leases) == sorted([(acme_key, f"g-{acme_key}"), (pg_key, f"g-{pg_key}")])
+
+    def test_identity_snapshots_are_never_merged_across_orgs(self, monkeypatch):
+        """The same email maps to DIFFERENT user ids in the two orgs. A merged
+        view would see one corporate identity linked to two accounts and
+        refuse (duplicate_user_identity); separate views yield two key sets."""
+        by_org = {
+            self.ACME: ({"alice@corp.com": "77"}, ["r1", "r2"]),
+            self.PLAYGROUND: ({"alice@corp.com": "88"}, ["r9"]),
+        }
+
+        (leases, failed), store = self._leases(monkeypatch, by_org)
+
+        assert failed == [] and leases == []
+        looked_up = sorted(call.args[0] for call in store.read_active_grants_for_action.call_args_list)
+        assert looked_up == sorted([f"{self.ACME}/r1/77", f"{self.ACME}/r2/77", f"{self.PLAYGROUND}/r9/88"])
+
+    def test_a_missing_playground_snapshot_still_enqueues_acmesecurity_then_raises(self, monkeypatch, caplog):
+        acme_key = f"{self.ACME}/r1/77"
+        by_org = {self.ACME: ({"alice@corp.com": "77"}, ["r1"]), self.PLAYGROUND: None}
+        monkeypatch.setenv("GITHUB_REVOKE_QUEUE_URL", "https://sqs.us-east-1.amazonaws.com/1/q")
+        sqs = Mock()
+
+        with (
+            caplog.at_level("ERROR"),
+            patch.object(scim_deprovision.boto3, "client", return_value=sqs),
+            pytest.raises(RuntimeError) as raised,
+        ):
+            self._run_enqueue(monkeypatch, by_org, held={acme_key})
+
+        assert self.PLAYGROUND in str(raised.value) and self.ACME not in str(raised.value)
+        bodies = [json.loads(call.kwargs["MessageBody"]) for call in sqs.send_message.call_args_list]
+        assert [b["entitlement_key"] for b in bodies] == [acme_key], "the other org must be cleaned BEFORE the raise"
+        assert f"github_jit.scim.snapshot_unavailable organization={self.PLAYGROUND}" in caplog.text
+
+    def test_all_orgs_missing_raises_like_today(self, monkeypatch):
+        by_org = {self.ACME: None, self.PLAYGROUND: None}
+        monkeypatch.setenv("GITHUB_REVOKE_QUEUE_URL", "https://sqs.us-east-1.amazonaws.com/1/q")
+        sqs = Mock()
+
+        with (
+            patch.object(scim_deprovision.boto3, "client", return_value=sqs),
+            pytest.raises(RuntimeError, match="no published GitHub JIT snapshot") as raised,
+        ):
+            self._run_enqueue(monkeypatch, by_org)
+
+        assert self.ACME in str(raised.value) and self.PLAYGROUND in str(raised.value)
+        sqs.send_message.assert_not_called()
+
+    def _run_enqueue(self, monkeypatch, by_org, *, held=None):
+        with self._faked_stores(monkeypatch, by_org, held=held):
+            return scim_deprovision.enqueue_github_jit_cleanup(email="alice@corp.com")
+
+    def test_a_malformed_organization_list_fails_fast(self, monkeypatch):
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", "10000001:acmesecurity,")
+        monkeypatch.setenv("GITHUB_CATALOG_TABLE", "C")
+        with patch("src.github_jit.catalog.CatalogStore"), pytest.raises(ValueError):
+            scim_deprovision._github_jit_leases_for("alice@corp.com")
+
+
+class TestLostTokenLogging:
+    """Every step the worker abandons logs the fixed token an alarm matches."""
+
+    @staticmethod
+    def _lost(caplog):
+        return [r.getMessage() for r in caplog.records if "cloud_access.scim.deprovision_lost" in r.getMessage()]
+
+    def test_unresolved_email_logs_the_lost_token(self, caplog):
+        with (
+            caplog.at_level("ERROR"),
+            patch.object(scim_deprovision, "_resolve_email", return_value=None),
+        ):
+            scim_deprovision.process_scim_deprovision({"user_scim_id": "u-1", "reason": "deleted"}, client=Mock())
+        lost = self._lost(caplog)
+        assert len(lost) == 1 and "stage=unresolved_email reason=deleted" in lost[0]
+
+    def test_oauth_revocation_failure_logs_the_lost_token(self, caplog):
+        with (
+            caplog.at_level("ERROR"),
+            patch.object(scim_deprovision, "revoke_oauth_tokens_for_email", side_effect=RuntimeError("down")),
+            patch.object(scim_deprovision, "_resolve_email", return_value="alice@acme.example"),
+            patch.object(scim_deprovision, "list_active_grants", return_value=([], None)),
+            patch.object(scim_deprovision, "enqueue_github_jit_cleanup", return_value=0),
+            patch.object(scim_deprovision, "enqueue_github_team_cleanup", return_value=0),
+        ):
+            scim_deprovision.process_scim_deprovision({"user_scim_id": "u-1", "reason": "deactivated"}, client=Mock())
+        lost = self._lost(caplog)
+        assert len(lost) == 1 and "stage=oauth_tokens reason=deactivated" in lost[0]
+
+    def test_github_cleanup_failure_logs_the_lost_token(self, caplog):
+        with (
+            caplog.at_level("ERROR"),
+            patch.object(scim_deprovision, "revoke_oauth_tokens_for_email", return_value=0),
+            patch.object(scim_deprovision, "_resolve_email", return_value="alice@acme.example"),
+            patch.object(scim_deprovision, "list_active_grants", return_value=([], None)),
+            patch.object(scim_deprovision, "enqueue_github_jit_cleanup", side_effect=RuntimeError("down")),
+            patch.object(scim_deprovision, "enqueue_github_team_cleanup", return_value=0),
+        ):
+            scim_deprovision.process_scim_deprovision({"user_scim_id": "u-1", "reason": "deactivated"}, client=Mock())
+        lost = self._lost(caplog)
+        assert len(lost) == 1 and "stage=github_cleanup reason=deactivated" in lost[0]

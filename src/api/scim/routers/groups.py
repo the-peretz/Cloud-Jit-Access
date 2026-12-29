@@ -72,7 +72,7 @@ from src.api.scim.schemas import (
 )
 from src.api.scim.wirelog import log_scim_operation
 from src.core.audit import emit
-from src.services.scim_deprovision import enqueue_scim_deprovision
+from src.services.scim_deprovision import ALARM_TOKEN_EXTRA, DEPROVISION_LOST_EVENT, enqueue_scim_deprovision
 
 logger = logging.getLogger(__name__)
 
@@ -192,7 +192,14 @@ def _enqueue_membership_removed(user_id: str) -> None:
     try:
         enqueue_scim_deprovision(user_id, reason=MEMBERSHIP_REMOVED_REASON, email=email)
     except Exception:
-        logger.error("scim enqueue Groups failed")
+        # Keep exception details and directory identifiers out of the alarm.
+        logger.error(
+            "%s stage=enqueue reason=%s; failed to enqueue SCIM de-provisioning after a group "
+            "membership removal; the SCIM response is unaffected",
+            DEPROVISION_LOST_EVENT,
+            MEMBERSHIP_REMOVED_REASON,
+            extra=ALARM_TOKEN_EXTRA,
+        )
 
 
 def _normalize_paging(start_index: int | None, count: int | None) -> tuple[int, int]:

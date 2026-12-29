@@ -34,10 +34,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from src.core.policies import normalise_group_id
+
 #: The keys dropped when they carry "absent" rather than a value. Each is a
 #: tri-state or optional field where a present-but-null key changes meaning:
 #: see the module docstring for what each one breaks.
-_DROPPED_WHEN_NULL = ("description", "agent_initiated")
+_DROPPED_WHEN_NULL = ("description", "agent_initiated", "azure_max_hours")
 
 
 def normalise_console_rules(rules: Any) -> list[dict]:
@@ -80,6 +82,10 @@ def normalise_console_rules(rules: Any) -> list[dict]:
         users = principal.get("users")
         if isinstance(users, list):
             principal["users"] = [u.strip().lower() for u in users if isinstance(u, str)]
+        groups = principal.get("groups")
+        if isinstance(groups, list):
+            # Non-strings are kept so validate_ruleset rejects them; padded ids are stored stripped.
+            principal["groups"] = [normalise_group_id(g) or g if isinstance(g, str) else g for g in groups]
         entry["principal"] = principal
 
         if not entry.get("rule_id"):

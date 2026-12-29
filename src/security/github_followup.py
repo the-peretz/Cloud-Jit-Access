@@ -47,15 +47,22 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
+from botocore.exceptions import BotoCoreError, ClientError
+from slack_sdk.errors import SlackClientError
 from src.github_jit import pending as pending_mod
-from src.github_jit.authority_store import IntentConflict, IntentNotFound
+from src.github_jit.authority_store import IntentConflict, IntentNotFound, UnsupportedTargetKind
 from src.github_jit.decision_status import (
     DecisionSnapshot,
     Status,
+    TeamDecisionSnapshot,
     derive_status,
+    derive_team_status,
     operation_belongs_to_intent,
 )
 from src.github_jit.models import OperationLifecycleState
+from src.github_jit.requester_ids import email_of
+from src.github_jit.target_kinds import TEAM
+from src.github_jit.team_models import TEMPORARY, TeamIntent, team_grant_id
 from src.security.slack_channels import valid_approval_channel
 from src.security.slack_gateway import ApprovalPostFailed, GatewayError
 from src.security.slack_rendering import (
@@ -65,18 +72,19 @@ from src.security.slack_rendering import (
     escape_mrkdwn,
     render_github_outcome_reply,
 )
+from src.security import slack_rendering
 from src.security.store import ClaimInProgress, ClaimLost, CoCommitConflict, CoCommitRejected
 
 if TYPE_CHECKING:
     from src.github_jit.entitlement_store import StoredOperation
     from src.github_jit.models import GrantIntent
+    from src.github_jit.team_entitlement_store import TeamGrant
 
 logger = logging.getLogger(__name__)
 
-#: A web-originated actor never receives a Slack DM -- it has no Slack user
-#: id to DM, and ``"web:<email>"`` can never equal one (submission_dispatch.py
-#: draws the same line for the same reason).
-_WEB_ACTOR_PREFIX = "web:"
+# What the requester-DM lookup can raise without it being a bug: Slack/transport errors (timeouts and
+# resets are OSError), the gateway's own failure, a store read/write failing, a vanished intent.
+_DM_LOOKUP_ERRORS = (SlackClientError, GatewayError, OSError, IntentNotFound, BotoCoreError, ClientError)
 
 #: The approver identity an auto-approve decision is recorded under
 #: (``src.github_jit.authority``'s auto-approve path). No human clicked
@@ -119,6 +127,9 @@ _AUTHORIZATION_EVIDENCE_ID = "authorization"
 _SLACK_CONFIRMATION_EVIDENCE_ID = "slack_confirmation"
 _SLACK_APPROVAL_EVIDENCE_ID = "slack_approval"
 _SLACK_AUDIT_NOTICE_EVIDENCE_ID = "slack_audit_notice"
+#: The Slack user id a web/MCP requester's email resolved to, saved so a later
+#: pass sends the DM without another ``users.lookupByEmail``. Payload: ``{"user_id": str}``.
+REQUESTER_SLACK_USER_EVIDENCE_ID = "requester_slack_user"
 #: M2 (final wave, group B; spec 5.5): the same evidence id
 #: ``src.github_jit.authority.EVALUATION_EVIDENCE_ID`` writes at
 #: create_request time -- not re-imported from there (that module pulls in
@@ -132,7 +143,7 @@ class FollowupDeps:
     """Everything ``run_followup`` and its steps need, injected so tests can
     substitute fakes and production can wire real stores.
 
-    ``read_operation(entitlement_key)`` and ``repository_name(repository_id)``
+    ``read_operation(entitlement_key)`` and ``repository_name(repository_id, *, organization_id)``
     are plain callables rather than a store handed in wholesale: F needs only
     these two narrow reads from the entitlement store and the catalog, and
     naming them narrows what a test double must implement to exactly that.
@@ -146,6 +157,17 @@ class FollowupDeps:
     repository_name: Any
     invoke_authority: Any
     now: datetime
+    #: ``OrganizationConfig`` or ``None``. With more than one organization configured the
+    #: approver sees the login beside the id; absent or one, the line is unchanged.
+    organizations: Any = None
+    #: Zero-argument factory for the gateway that ONLY does the requester email lookup (a client
+    #: with no retry handlers and a bounded timeout). ``None`` falls back to ``gateway``.
+    lookup_gateway: Any = None
+    #: ``(entitlement_key, grant_id) -> TeamGrant | None``. Without it a team
+    #: request is not followed up.
+    read_team_grant: Any = None
+    #: ``(team_id) -> str | None``.
+    team_name: Any = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -172,6 +194,8 @@ class FollowupState:
     operation: "StoredOperation | None"
     status: Status
     access_ended_at: datetime | None
+    requester_slack_user: dict | None = None
+    team_grant: "TeamGrant | None" = None
 
     @property
     def intent(self) -> "GrantIntent":
@@ -209,29 +233,41 @@ def read_snapshot(intent_id: str, deps: FollowupDeps) -> FollowupState:
     slack_approval = authority.read_evidence(intent_id, _SLACK_APPROVAL_EVIDENCE_ID)
     slack_audit_notice = authority.read_evidence(intent_id, _SLACK_AUDIT_NOTICE_EVIDENCE_ID)
     pending = authority.read_pending(intent_id)
+    requester_slack_user = authority.read_evidence(intent_id, REQUESTER_SLACK_USER_EVIDENCE_ID)
 
     intent = stored_intent.intent
-    authorization_nonce = (authorization or {}).get("nonce")
-    raw_operation = deps.read_operation(intent.entitlement_key())
-    operation = None
-    if raw_operation is not None and operation_belongs_to_intent(raw_operation.nonce, authorization_nonce):
-        operation = raw_operation
-
     access_ended_at = None
-    operation_tuple = None
-    if operation is not None:
-        operation_tuple = (operation.state, operation.outcome, operation.resolution_reason)
-        if operation.state in (OperationLifecycleState.EXPIRED, OperationLifecycleState.REVOKED):
-            access_ended_at = operation.updated_at
+    operation = None
+    team_grant = None
+    if isinstance(intent, TeamIntent):
+        if deps.read_team_grant is None:
+            # Never read as "no grant yet".
+            raise UnsupportedTargetKind(intent_id, TEAM)
+        # The row is keyed by this intent, so it cannot be another request's.
+        team_grant = deps.read_team_grant(intent.entitlement_key(), team_grant_id(intent_id))
+        status = derive_team_status(TeamDecisionSnapshot(submission is not None, decision, cancellation, team_grant))
+        if team_grant is not None and status[0] == "access_ended":
+            access_ended_at = team_grant.updated_at
+    else:
+        authorization_nonce = (authorization or {}).get("nonce")
+        raw_operation = deps.read_operation(intent.entitlement_key())
+        if raw_operation is not None and operation_belongs_to_intent(raw_operation.nonce, authorization_nonce):
+            operation = raw_operation
 
-    snapshot = DecisionSnapshot(
-        submitted=submission is not None,
-        decision=decision,
-        cancellation=cancellation,
-        operation=operation_tuple,
-        now=deps.now,
-    )
-    status = derive_status(snapshot)
+        operation_tuple = None
+        if operation is not None:
+            operation_tuple = (operation.state, operation.outcome, operation.resolution_reason)
+            if operation.state in (OperationLifecycleState.EXPIRED, OperationLifecycleState.REVOKED):
+                access_ended_at = operation.updated_at
+
+        snapshot = DecisionSnapshot(
+            submitted=submission is not None,
+            decision=decision,
+            cancellation=cancellation,
+            operation=operation_tuple,
+            now=deps.now,
+        )
+        status = derive_status(snapshot)
 
     return FollowupState(
         intent_id=intent_id,
@@ -248,6 +284,8 @@ def read_snapshot(intent_id: str, deps: FollowupDeps) -> FollowupState:
         operation=operation,
         status=status,
         access_ended_at=access_ended_at,
+        requester_slack_user=requester_slack_user,
+        team_grant=team_grant,
     )
 
 
@@ -276,22 +314,61 @@ def _approved_duration_hours(state: FollowupState) -> int | None:
 
 def _render_context(state: FollowupState, deps: FollowupDeps) -> RenderContext:
     intent = state.intent
+    organizations = getattr(deps, "organizations", None)
+    organization_login = (
+        organizations.login_for(intent.organization_id)
+        if organizations is not None and len(organizations) > 1
+        else None
+    )
+    if isinstance(intent, TeamIntent):
+        from src.security.team_rendering import team_policy_hours
+
+        return RenderContext(
+            repository_name=None,
+            approved_duration_hours=team_policy_hours(intent.requested_duration_hours, state.evaluation or {}),
+            organization_login=organization_login,
+            team_name=_team_name(intent, deps),
+        )
     return RenderContext(
-        repository_name=deps.repository_name(intent.repository_id),
+        repository_name=deps.repository_name(intent.repository_id, organization_id=intent.organization_id),
         approved_duration_hours=_approved_duration_hours(state),
         approval_channel=None,
         requires_human=None,
+        organization_login=organization_login,
     )
 
 
+def _team_name(intent: TeamIntent, deps: FollowupDeps) -> str | None:
+    """Never raises: the lookup runs after a claim or a marker is written, where
+    an error would lose the card or the message for good. The id stands in.
+    """
+    if deps.team_name is None:
+        return None
+    try:
+        return deps.team_name(intent.team_id)
+    except Exception as error:  # noqa: BLE001 -- see the docstring
+        logger.warning(
+            "github_jit.followup.team_name_failed intent_id=%s exception_class=%s",
+            intent.intent_id,
+            type(error).__name__,
+        )
+        return None
+
+
 def _until(state: FollowupState) -> datetime | None:
-    """The grant's expiry, when known, for the "Granted until HH:MM UTC"
+    """For a team, the grant row's own end: ``grant_deadline`` only bounds
+    when the add may start.
+
+    Otherwise, the grant's expiry, when known, for the "Granted until HH:MM UTC"
     status line -- read from the durable authorization row's own
     ``grant_deadline`` (``src.github_jit.authority``'s
     ``record_authorization``), never recomputed here. ``None`` (rendered
     without an "until" clause) when no authorization has been recorded, or
     it carries no deadline yet.
     """
+    if isinstance(state.intent, TeamIntent):
+        grant = state.team_grant
+        return grant.expires_at if grant is not None and grant.grant_mode == TEMPORARY else None
     authorization = state.authorization or {}
     raw = authorization.get("grant_deadline")
     if not raw:
@@ -407,8 +484,19 @@ def _dm_text(status_name: str, reason: str | None, state: FollowupState, deps: F
     place; kept as an explicit, honest fallback rather than a KeyError.
     """
     intent = state.intent
+    if isinstance(intent, TeamIntent):
+        from src.security import team_rendering
+
+        return team_rendering.dm_text(
+            slack_rendering,
+            intent,
+            status=status_name,
+            reason=reason,
+            team_name=_team_name(intent, deps),
+            expires_at=_until(state),
+        )
     template = DM_TEXT[status_name]
-    repo = deps.repository_name(intent.repository_id) or intent.repository_id
+    repo = deps.repository_name(intent.repository_id, organization_id=intent.organization_id) or intent.repository_id
     known_reason = REASON_TEXT.get(reason) if reason is not None else None
     until = _until(state)
     # TODO(PF10): "an unspecified time" / "unresolved" are literals outside
@@ -445,6 +533,53 @@ def _mark_once(deps: FollowupDeps, intent_id: str, marker_id: str) -> bool:
     return True
 
 
+def _saved_slack_user_id(row: dict | None) -> str | None:
+    user_id = (row or {}).get("user_id")
+    return user_id if isinstance(user_id, str) and user_id else None
+
+
+def requester_dm_target(state: FollowupState, deps: FollowupDeps) -> str | None:
+    """Where the requester's result DM goes, or ``None`` to skip it.
+
+    A Slack requester's ``actor_id`` is already the Slack user id. A web/MCP
+    requester has only an email: use the id saved on an earlier pass, else look
+    the email up and save the answer. ``None`` means "no Slack account for this
+    email" (logged, never an error: the request itself is unaffected). A
+    transient lookup failure raises: ``notify`` catches it and skips without
+    writing the marker, so a later pass retries.
+    """
+    actor_id = state.intent.actor_id
+    try:
+        email = email_of(actor_id)
+    except ValueError:
+        logger.warning("github_jit.followup.requester_id_unusable intent_id=%s", state.intent_id)
+        return None
+    if email is None:
+        return actor_id
+    saved = _saved_slack_user_id(state.requester_slack_user)
+    if saved is not None:
+        return saved
+    lookup = deps.lookup_gateway() if deps.lookup_gateway is not None else deps.gateway
+    if lookup is None:
+        raise GatewayError("no lookup gateway available")
+    user_id = lookup.lookup_user_by_email(email=email)
+    if user_id is None:
+        logger.info("github_jit.followup.requester_dm_unresolvable intent_id=%s", state.intent_id)
+        return None
+    try:
+        deps.authority_store.save_evidence(
+            state.intent_id,
+            evidence_id=REQUESTER_SLACK_USER_EVIDENCE_ID,
+            payload={"user_id": user_id},
+            now=deps.now,
+        )
+    except IntentConflict:
+        # A concurrent pass saved it first; its row is the one of record.
+        stored = deps.authority_store.read_evidence(state.intent_id, REQUESTER_SLACK_USER_EVIDENCE_ID)
+        return _saved_slack_user_id(stored) or user_id
+    return user_id
+
+
 def notify(state: FollowupState, deps: FollowupDeps) -> None:
     """Send at most one informational notification per (intent, status,
     surface), marker-guarded (design section 5.4).
@@ -461,20 +596,35 @@ def notify(state: FollowupState, deps: FollowupDeps) -> None:
     Operational alerts are NEVER sent from here (design section 8.1): they
     go through the reconcile sweep's reliable, non-marker-guarded path.
     """
-    intent = state.intent
     status_name, reason = state.status
     decision = state.decision or {}
     approver_id = decision.get("approver_id")
     is_auto_route = approver_id == AUTO_APPROVER_ID
 
     # -- requester DM ------------------------------------------------------
-    if status_name in DM_STATUSES and not intent.actor_id.startswith(_WEB_ACTOR_PREFIX):
+    # A superseded membership did not end, so there is nothing to tell them.
+    if status_name in DM_STATUSES and reason != "superseded":
         skip_auto_dispatching_dm = status_name == "approved_dispatching" and is_auto_route
         if not skip_auto_dispatching_dm:
-            marker_id = f"notified#dm#{status_name}"
-            if _mark_once(deps, state.intent_id, marker_id):
-                text = _dm_text(status_name, reason, state, deps)
-                deps.gateway.post_requester_dm(user_id=intent.actor_id, text=text)
+            # Resolved BEFORE the marker: a lookup that fails must not burn
+            # the at-most-once marker, or the DM could never be sent later.
+            try:
+                target = requester_dm_target(state, deps)
+            except _DM_LOOKUP_ERRORS as error:  # a DM is a courtesy; programming errors still propagate
+                logger.warning(
+                    "github_jit.followup.requester_dm_lookup_failed intent_id=%s exception_class=%s",
+                    state.intent_id,
+                    type(error).__name__,
+                )
+                target = None
+            if target is not None:
+                marker_id = f"notified#dm#{status_name}"
+                if reason == "unclear":
+                    # Someone told "being checked" has to be told this too.
+                    marker_id += "#unclear"
+                if _mark_once(deps, state.intent_id, marker_id):
+                    text = _dm_text(status_name, reason, state, deps)
+                    deps.gateway.post_requester_dm(user_id=target, text=text)
 
     # -- auto route: channel audit notice + terminal thread reply ----------
     if is_auto_route and state.submission is not None:
@@ -510,7 +660,14 @@ def _notify_auto_route(state: FollowupState, deps: FollowupDeps, status_name: st
     marker_id = f"notified#channel#{status_name}"
     if _mark_once(deps, state.intent_id, marker_id):
         _, reason = state.status
-        text = render_github_outcome_reply(status_name, reason)
+        if isinstance(state.intent, TeamIntent):
+            from src.security import team_rendering
+
+            text = team_rendering.status_line(
+                slack_rendering, state.intent, status=status_name, reason=reason, until=_until(state)
+            )
+        else:
+            text = render_github_outcome_reply(status_name, reason)
         deps.gateway.post_github_thread_reply(channel=audit_notice["channel"], thread_ts=audit_notice["ts"], text=text)
 
 
@@ -987,6 +1144,21 @@ def _unresolved_claim_row(deps: FollowupDeps, claim_key: str) -> dict | None:
     return row
 
 
+def _is_unsupported_kind(intent_id: str, deps: FollowupDeps) -> bool:
+    """Whether these ``deps`` cannot follow this request up. The operator tools
+    ask before they touch the claim.
+    """
+    try:
+        stored = deps.authority_store.read_intent_for_action(intent_id)
+    except UnsupportedTargetKind:
+        unsupported = True
+    else:
+        unsupported = stored is not None and isinstance(stored.intent, TeamIntent) and deps.read_team_grant is None
+    if unsupported:
+        logger.warning("github_jit.followup.kind_unsupported intent_id=%s", intent_id)
+    return unsupported
+
+
 def resolve_unresolved_by_ts(intent_id: str, ts: str, deps: FollowupDeps) -> str:
     """Task 25, operator tool 1: an operator has FOUND the approval message
     Slack's own UI (a human looking at the channel) and names its exact
@@ -1005,6 +1177,8 @@ def resolve_unresolved_by_ts(intent_id: str, ts: str, deps: FollowupDeps) -> str
     Returns:
     * ``"not_unresolved"`` -- no live ``unresolved`` claim exists for this
       intent; nothing read or written beyond the one ``read_claim``.
+    * ``"unsupported"`` -- the request's kind cannot be followed up here; the
+      claim is untouched.
     * ``"no_channel"`` -- the approval channel config is unset/malformed;
       nothing else attempted.
     * ``"not_our_approval_post"`` -- the named ``ts`` does not resolve to a
@@ -1050,6 +1224,8 @@ def resolve_unresolved_by_ts(intent_id: str, ts: str, deps: FollowupDeps) -> str
     if row is None:
         return "not_unresolved"
     claimant = row["claimant"]
+    if _is_unsupported_kind(intent_id, deps):
+        return "unsupported"
 
     channel = valid_approval_channel(deps.read_config("approval_channel"))
     if not channel:
@@ -1129,13 +1305,17 @@ def authorize_repost(intent_id: str, deps: FollowupDeps) -> "dict | str":
     reports it as a bool), so both are handled the same way here rather than
     letting one of the two propagate an unhandled exception for what is, to
     a caller, the identical "someone else already acted on this" outcome.
-    Otherwise returns ``run_followup``'s own result dict unchanged.
+    ``"unsupported"``, with the claim untouched, for a request whose kind cannot
+    be followed up here. Otherwise returns ``run_followup``'s own result dict
+    unchanged.
     """
     claim_key = approval_post_claim_key(intent_id)
     row = _unresolved_claim_row(deps, claim_key)
     if row is None:
         return "not_unresolved"
     claimant = row["claimant"]
+    if _is_unsupported_kind(intent_id, deps):
+        return "unsupported"
 
     try:
         deps.replay_store.clear_unresolved(claim_key, claimant=claimant, now=deps.now)
@@ -1234,6 +1414,8 @@ def expire_if_due(state: FollowupState, deps: FollowupDeps) -> Literal["expired"
         now=deps.now,
         closed_reason="approval_expired",
         condition="expiry",
+        # A full-item write: a team row has to keep saying that it is one.
+        **({"target_kind": TEAM} if isinstance(state.intent, TeamIntent) else {}),
     )
 
     try:
@@ -1268,7 +1450,11 @@ def run_followup(intent_id: str, deps: FollowupDeps) -> dict:
     calls runs first, and it means the Task 9 re-read obligation above did
     not have to be disturbed to fix it.
     """
-    state = read_snapshot(intent_id, deps)
+    try:
+        state = read_snapshot(intent_id, deps)
+    except UnsupportedTargetKind:
+        logger.warning("github_jit.followup.kind_unsupported intent_id=%s", intent_id)
+        return {"status": "unsupported_kind"}
 
     resolve_approval_post(state, deps)
     expire_if_due(state, deps)

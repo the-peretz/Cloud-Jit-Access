@@ -36,7 +36,7 @@ _ENV = {
     "PROTECTED_MESSAGES_TABLE": "gh-protected-messages",
     "POLICY_AUTHORITY_TABLE": "gh-policy",
     "EVIDENCE_REPLAY_TABLE": "gh-replay",
-    "GITHUB_ORGANIZATION_ID": "4242",
+    "GITHUB_ORGANIZATIONS": "4242:acmesecurity",
     "GITHUB_CATALOG_TABLE": "gh-catalog",
     "GITHUB_AUTHORITY_TABLE": "gh-authority",
     "GITHUB_AUTHORITY_AUDIT_TABLE": "gh-authority-audit",
@@ -405,7 +405,7 @@ def test_the_approver_email_resolver_builds_a_client_with_the_given_timeout(boun
             seen_kwargs.update(kwargs)
 
         def users_info(self, *, user):
-            return {"user": {"profile": {"email": "alexm.smith@acme.example"}}}
+            return {"user": {"profile": {"email": "alice@example.test"}}}
 
     import slack_sdk
 
@@ -413,7 +413,7 @@ def test_the_approver_email_resolver_builds_a_client_with_the_given_timeout(boun
 
     email = boundary._approver_email_resolver("U_APPROVER", 0.5)
 
-    assert email == "alexm.smith@acme.example"
+    assert email == "alice@example.test"
     assert seen_kwargs["timeout"] == 0.5
     assert seen_kwargs["token"] == "xoxb-warm"
     # Opus review I1: slack_sdk 3.33.5's DEFAULT WebClient carries a

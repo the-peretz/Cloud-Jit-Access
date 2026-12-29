@@ -27,6 +27,7 @@ propagates and that caller deletes.
 
 import logging
 from datetime import datetime, timedelta, timezone
+from typing import Literal, NamedTuple
 
 from src.core import sandbox_gate
 from src.core.provider_catalog import shares_membership
@@ -37,6 +38,12 @@ from src.services import sandbox_lease_store
 from src.services.dynamo import get_access_request, query_requests_by_status, query_requests_by_status_created_after
 
 logger = logging.getLogger(__name__)
+
+
+class Coverage(NamedTuple):
+    kind: Literal["covered", "uncovered", "unknown"]
+    covering: AccessRequest | None
+
 
 #: granted/finalizing are transient and grant_pending/processing can end
 #: ``failed`` with the schedule cleared -- only ``approved`` is proof that a
@@ -113,8 +120,13 @@ def _covers(candidate, *, request_id, email, account_id, permission, cloud_provi
     return expiry is not None and expiry > threshold
 
 
-def _pool_lease_for_coverage(cloud_provider: str, account_id: str) -> tuple[bool, dict | None]:
+def _pool_lease_for_coverage(
+    cloud_provider: str, account_id: str, *, raise_on_unreadable: bool = False
+) -> tuple[bool, dict | None]:
     """``(is_pool, current_lease)``. A lease read error is ``(True, None)``: no candidate can own anything.
+
+    With ``raise_on_unreadable`` (the classifier) the read error propagates instead: "could not look" must
+    reach the caller as unknown, never as the absence of coverage.
 
     A failed POOL check propagates (this module's contract: an exception makes the caller delete as before).
     With the work queue DISABLED the accounts table is not read at all (ruling R5-22): that is Plan 1 byte for
@@ -127,6 +139,8 @@ def _pool_lease_for_coverage(cloud_provider: str, account_id: str) -> tuple[bool
     try:
         return True, sandbox_lease_store.current_lease_for_account(account_id)
     except Exception as error:
+        if raise_on_unreadable:
+            raise
         logger.warning(
             "grant_coverage.pool_lease_unreadable account_id=%s exception_class=%s -- no coverage",
             account_id,
@@ -135,7 +149,7 @@ def _pool_lease_for_coverage(cloud_provider: str, account_id: str) -> tuple[bool
         return True, None
 
 
-def find_covering_grant(
+def _coverage_walk(
     *,
     request_id: str,
     user_email: str,
@@ -145,21 +159,16 @@ def find_covering_grant(
     expires_at: str | None,
     provider_principal_id: str | None = None,
     provider_permission_id: str | None = None,
-) -> AccessRequest | None:
-    """The ``approved`` row that still needs this assignment after ``expires_at``, or ``None``.
-
-    A hit from the (eventually consistent) GSI is acted on only after a
-    strongly consistent GetItem re-proves it: a stale positive would skip a
-    delete, a stale negative merely deletes as before.
-    """
+    now: datetime,
+    raise_on_unreadable_lease: bool = False,
+) -> tuple[AccessRequest | None, bool]:
     if not shares_membership(cloud_provider):
-        return None
+        # Nothing that is not a shared membership can cover it: uncovered, and not a truncated walk.
+        return None, False
     email = _email(user_email)
     account = account_id.strip() if isinstance(account_id, str) else ""
     if not email or not account or not permission or not cloud_provider:
-        return None
-
-    now = _utc_now()
+        return None, False
     own_expiry = _parse_instant(expires_at)
     criteria = {
         "request_id": request_id,
@@ -171,7 +180,7 @@ def find_covering_grant(
         "threshold": max(now, own_expiry) if own_expiry is not None else now,
     }
     created_after = (now - COVERAGE_LOOKBACK).isoformat()
-    is_pool, lease = _pool_lease_for_coverage(cloud_provider, account)
+    is_pool, lease = _pool_lease_for_coverage(cloud_provider, account, raise_on_unreadable=raise_on_unreadable_lease)
 
     start_key = None
     for _ in range(COVERAGE_MAX_PAGES):
@@ -186,20 +195,110 @@ def find_covering_grant(
                 continue
             confirmed = get_access_request(candidate.request_id, consistent=True)
             if _covers(confirmed, **criteria) and (not is_pool or owns_assignment(confirmed, lease, now)):
-                return confirmed
+                return confirmed, False
             logger.info(
                 "grant_coverage.candidate_contradicted request_id=%s candidate_request_id=%s",
                 request_id,
                 candidate.request_id,
             )
         if start_key is None:
-            return None
-    logger.warning(
-        "grant_coverage.walk_truncated request_id=%s pages=%d -- deleting as before",
-        request_id,
-        COVERAGE_MAX_PAGES,
+            return None, False
+    return None, True
+
+
+class CoverageTruncated(Exception):
+    """The coverage walk hit its page cap, so "no coverer" is not proven.
+
+    Raised only when ``find_covering_grant`` is asked to (``raise_on_truncation=True``).
+    """
+
+
+def find_covering_grant(
+    *,
+    request_id: str,
+    user_email: str,
+    account_id: str,
+    permission: str,
+    cloud_provider: str,
+    expires_at: str | None,
+    provider_principal_id: str | None = None,
+    provider_permission_id: str | None = None,
+    raise_on_truncation: bool = False,
+) -> AccessRequest | None:
+    """The ``approved`` row that still needs this assignment after ``expires_at``, or ``None``.
+
+    A hit from the (eventually consistent) GSI is acted on only after a
+    strongly consistent GetItem re-proves it: a stale positive would skip a
+    delete, a stale negative merely deletes as before. Exceptions propagate.
+    A truncated walk answers ``None`` (delete as before) unless ``raise_on_truncation``,
+    which raises ``CoverageTruncated`` after the warning line.
+    """
+    covering, truncated = _coverage_walk(
+        request_id=request_id,
+        user_email=user_email,
+        account_id=account_id,
+        permission=permission,
+        cloud_provider=cloud_provider,
+        expires_at=expires_at,
+        provider_principal_id=provider_principal_id,
+        provider_permission_id=provider_permission_id,
+        now=_utc_now(),
     )
-    return None
+    if truncated:
+        logger.warning(
+            "grant_coverage.walk_truncated request_id=%s pages=%d -- deleting unless the truncation hold is on",
+            request_id,
+            COVERAGE_MAX_PAGES,
+        )
+        if raise_on_truncation:
+            raise CoverageTruncated()
+    return covering
+
+
+def classify_coverage(
+    *,
+    request_id: str,
+    user_email: str,
+    account_id: str,
+    permission: str,
+    cloud_provider: str,
+    expires_at: str | None,
+    provider_principal_id: str | None = None,
+    provider_permission_id: str | None = None,
+    now: datetime | None = None,
+) -> Coverage:
+    """Classify coverage; unknown is not proof of absence, and only uncovered is.
+
+    It never raises an Exception: any failure in the walk maps to the unknown value.
+    """
+    email = _email(user_email)
+    account = account_id.strip() if isinstance(account_id, str) else ""
+    if not email or not account or not permission or not cloud_provider:
+        return Coverage("unknown", None)
+    effective_now = now or _utc_now()
+    try:
+        covering, truncated = _coverage_walk(
+            request_id=request_id,
+            user_email=user_email,
+            account_id=account_id,
+            permission=permission,
+            cloud_provider=cloud_provider,
+            expires_at=expires_at,
+            provider_principal_id=provider_principal_id,
+            provider_permission_id=provider_permission_id,
+            now=effective_now,
+            raise_on_unreadable_lease=True,
+        )
+    except Exception as exc:
+        logger.warning(
+            "grant_coverage.classify_failed request_id=%s exception_class=%s",
+            request_id,
+            type(exc).__name__,
+        )
+        return Coverage("unknown", None)
+    if truncated:
+        return Coverage("unknown", None)
+    return Coverage("covered", covering) if covering is not None else Coverage("uncovered", None)
 
 
 def transient_identical_sibling(request: AccessRequest) -> AccessRequest | None:
@@ -209,7 +308,7 @@ def transient_identical_sibling(request: AccessRequest) -> AccessRequest | None:
     age, because expiry must not race an active grant attempt. Exceptions
     propagate; the caller MUST skip the delete when this probe raises.
     """
-    from src.core.approvals import processing_lease_is_live
+    from src.core.processing_lease import processing_lease_is_live
 
     if not shares_membership(request.cloud_provider):
         return None

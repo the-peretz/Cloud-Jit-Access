@@ -11,12 +11,31 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
+from typing import NamedTuple
 
 from src.services.dynamo import get_config_value
 
 logger = logging.getLogger(__name__)
 
+OPS_ALERT_UNDELIVERED_EVENT = "cloud_access.ops_alert.undelivered"
+OPS_ALERT_PARTIAL_EVENT = "cloud_access.ops_alert.partial"
+DETAIL_NO_ADMIN = "detail_no_admin"
+ADMIN_HEALTH_KEY = "ops_admin_health"
+# An inactive-admin record older than this is a stale signal (the 6-hourly walk is not running); skip nobody.
+INACTIVE_ADMIN_MAX_AGE = timedelta(days=3)
+
 OPERATOR_MESSAGES = {
+    "continuous_hold_report_incomplete": (
+        "Weekly access report: the read hit its page cap, so the report is incomplete. Chains may be missing."
+    ),
+    "continuous_hold_report": (
+        "Weekly access report: some access has been renewed back to back for more than 7 days. The admin DM lists it."
+    ),
+    "ops_admin_list_stale": (
+        "Some configured bot admins are deactivated or unknown in Slack, or removed in the identity provider. "
+        "Ops alerts skip deactivated admins; update admin_users and admin_emails. The admin DM has the list."
+    ),
     "end_handler_failed": (
         "A cloud lane's end-of-access bookkeeping failed after the removal succeeded. "
         "Access is removed; check the request row and the ops log."
@@ -135,6 +154,10 @@ OPERATOR_MESSAGES = {
         "{a_provider} grant was made for a user whose {lane_short} work email is not verified, so console sign-in will "
         "fail until it is verified. The admin DM has the request id."
     ),
+    "add_refused_assignment_name_taken": (
+        "{a_provider} grant was refused because an earlier account with the same name still holds that role "
+        "on the subscription. Remove the old assignment by hand; the admin DM has the request id."
+    ),
     "add_refused_binding_edited": (
         "{a_provider} grant was refused by the lane and the request was failed. "
         "Check the access binding; the admin DM has the request id."
@@ -202,6 +225,18 @@ OPERATOR_MESSAGES = {
         "A scheduled cloud access expiry could not remove the assignment at the provider. "
         "Access may still be live past its approved expiry. Operator action is required."
     ),
+    # Task 7 (expiry backstop). src/app_revoke.py's scheduled expiry posts this when it could not read or write
+    # the request row and returned 500 without raising. The channel line names no request, user or account; the
+    # admin DM (``detail``) carries the request id and the remediation.
+    "scheduled_expiry_status_write_failed": (
+        "A scheduled cloud access expiry could not update its request record. "
+        "Access may still be live past its approved expiry. Operator action is required."
+    ),
+    # Task 4 (revoke expiry hardening). The sweep's per-tick violation line pages
+    # through this reason; the channel line names no request, user or account.
+    "grant_invariant_violation": (
+        "Automated checks found cloud access rows whose expiry state is inconsistent. Operator review is required."
+    ),
     # GitHub JIT. The channel line names no repository or grant; the admin DM
     # carries them (numeric ids are not secrets in this system).
     "github_revoke_gave_up": (
@@ -248,14 +283,80 @@ OPERATOR_MESSAGES = {
 }
 
 
-def _deliver_ops(client, text: str, *, admin_text: str | None = None) -> tuple[int, int]:
-    """Post ``text`` to every operator destination: ``(delivered, total)``. ``(0, 0)`` when nothing is configured
-    or the configuration cannot be read.
+class _Delivery(NamedTuple):
+    delivered: int
+    total: int
+    complete: bool
+    cause: str | None
+
+
+def _slack_error_code(error: Exception) -> str | None:
+    return getattr(getattr(error, "response", None), "get", lambda _k: None)("error")
+
+
+def _admin_is_reachable(destination: str, inactive: frozenset[str] = frozenset()) -> bool:
+    """Whether an admin destination can receive a DM: not in the recorded inactive set. Pure; the set comes from the
+    6-hourly Slack walk (see ``_inactive_admin_ids``), never a live call. An inactive admin is dropped from the carrier
+    set, so a detail alert with no other reachable admin falls under ``detail_no_admin`` rather than an endless
+    re-send. When EVERY admin is recorded inactive the caller re-adds them (never leave detail alerts with nobody);
+    if all of those DMs then fail it also finishes as ``detail_no_admin``, and if any succeeds it is a normal delivery."""
+    return destination not in inactive
+
+
+def _inactive_admin_ids(now: datetime) -> frozenset[str]:
+    """Admin ids the last sync recorded as inactive, or empty when the record is missing, malformed or too old."""
+    try:
+        doc = get_config_value(ADMIN_HEALTH_KEY)
+        if not isinstance(doc, dict):
+            return frozenset()
+        checked_at = datetime.fromisoformat(doc["checked_at"])
+        if checked_at.tzinfo is None or checked_at.utcoffset() is None:
+            return frozenset()
+        if not timedelta(0) <= now - checked_at <= INACTIVE_ADMIN_MAX_AGE:
+            return frozenset()
+        ids = doc["inactive_user_ids"]
+        if not isinstance(ids, list):
+            return frozenset()
+        return frozenset(item for item in ids if isinstance(item, str))
+    except Exception:
+        return frozenset()
+
+
+def _finish(
+    delivered: int, total: int, carrier_ok: bool, cause: str | None = None, *, no_admin_detail: bool = False
+) -> _Delivery:
+    if not carrier_ok:
+        if cause is None:
+            if total == 0:
+                cause = "no_destination"
+            elif delivered == 0:
+                cause = "all_failed"
+            else:
+                cause = "detail_undelivered"
+        logger.error("%s cause=%s delivered=%d total=%d", OPS_ALERT_UNDELIVERED_EVENT, cause, delivered, total)
+    else:
+        if 0 < delivered < total and not no_admin_detail:
+            logger.warning("%s delivered=%d total=%d", OPS_ALERT_PARTIAL_EVENT, delivered, total)
+        if no_admin_detail:
+            # The detail reached no human because no reachable admin exists. Counted delivered (a re-send cannot
+            # fix a configuration gap), but the loss is made visible, once.
+            logger.warning(
+                "%s cause=%s delivered=%d total=%d", OPS_ALERT_UNDELIVERED_EVENT, DETAIL_NO_ADMIN, delivered, total
+            )
+        cause = None
+    return _Delivery(delivered, total, carrier_ok, cause)
+
+
+def _deliver(client, text: str, *, admin_text: str | None = None) -> _Delivery:
+    """Post ``text`` to every operator destination and log the fixed delivery tokens.
 
     ``admin_text``, when given, is sent to admin DMs INSTEAD of ``text``. The
     ops_channel may be shared, so identifying detail belongs only in the
     individual DMs -- the channel keeps the generic message and the audit log
     remains the full record.
+
+    ``complete`` is True when at least one CARRIER (a destination that received the full message) got it: every
+    admin DM, plus the channel when no separate ``admin_text`` exists or when there is no admin destination at all.
     """
     try:
         ops_channel = get_config_value("ops_channel")
@@ -265,7 +366,7 @@ def _deliver_ops(client, text: str, *, admin_text: str | None = None) -> tuple[i
             "Could not load reconciliation notification configuration (exception_class=%s)",
             type(error).__name__,
         )
-        return 0, 0
+        return _finish(0, 0, False, "config_unreadable")
     channel_destinations = []
     if isinstance(ops_channel, str) and ops_channel.strip():
         channel_destinations.append(ops_channel.strip())
@@ -276,30 +377,56 @@ def _deliver_ops(client, text: str, *, admin_text: str | None = None) -> tuple[i
     # twice; the channel entry wins and keeps the generic text.
     seen = set(channel_destinations)
     admin_destinations = [d for d in dict.fromkeys(admin_destinations) if d not in seen]
-    destinations = [(d, text) for d in channel_destinations]
-    destinations += [(d, admin_text or text) for d in admin_destinations]
+    inactive = _inactive_admin_ids(datetime.now(timezone.utc))
+    # Never remove the last admin: a wrong signal must not leave detail alerts with nobody.
+    guard_readded = bool(admin_destinations) and inactive.issuperset(admin_destinations)
+    if guard_readded:
+        inactive = frozenset()
+    skipped = len([d for d in admin_destinations if d in inactive])
+    if skipped:
+        logger.info("ops_alert.skipped_inactive count=%d", skipped)
+    admin_destinations = [d for d in admin_destinations if _admin_is_reachable(d, inactive)]
+    channel_carries = admin_text is None or not admin_destinations
+    no_admin_detail = admin_text is not None and not admin_destinations
+    # (destination, text, is_carrier)
+    destinations = [(d, text, channel_carries) for d in channel_destinations]
+    destinations += [(d, admin_text or text, True) for d in admin_destinations]
     if not destinations:
         logger.error("No valid reconciliation notification destination is configured")
-        return 0, 0
+        return _finish(0, 0, False)
 
     delivered = 0
-    for destination, destination_text in destinations:
+    carrier_ok = False
+    for destination, destination_text, is_carrier in destinations:
         try:
             client.chat_postMessage(channel=destination, text=destination_text)
         except Exception as error:
             logger.error(
-                "Could not notify reconciliation operators (exception_class=%s)",
+                "Could not notify reconciliation operators (exception_class=%s error=%s)",
                 type(error).__name__,
+                _slack_error_code(error),
             )
         else:
             delivered += 1
-    return delivered, len(destinations)
+            carrier_ok = carrier_ok or is_carrier
+    if guard_readded and admin_text is not None and not carrier_ok and delivered > 0:
+        # Every admin is recorded inactive and the re-added admins' DMs all failed: no reachable admin exists, the
+        # same configuration gap as ``detail_no_admin``. Counting it undelivered would re-send and page every pass.
+        no_admin_detail = True
+        carrier_ok = True
+    return _finish(delivered, len(destinations), carrier_ok, no_admin_detail=no_admin_detail)
+
+
+def _deliver_ops(client, text: str, *, admin_text: str | None = None) -> tuple[int, int]:
+    """``(delivered, total)`` destinations reached; ``(0, 0)`` when nothing is configured or the configuration
+    cannot be read. See ``_deliver``."""
+    d = _deliver(client, text, admin_text=admin_text)
+    return d.delivered, d.total
 
 
 def _notify_ops(client, text: str, *, admin_text: str | None = None) -> bool:
-    """True only when EVERY operator destination received ``text`` (see ``_deliver_ops``)."""
-    delivered, total = _deliver_ops(client, text, admin_text=admin_text)
-    return total > 0 and delivered == total
+    """True when at least one carrier received the complete message (see ``_deliver``)."""
+    return _deliver(client, text, admin_text=admin_text).complete
 
 
 def post_ops_text(client, text: str) -> bool:
@@ -328,7 +455,9 @@ def _canned_message(reason: str, lane_names: Mapping[str, str] | None) -> str:
 def notify_operators(
     client, *, reason: str, detail: str | None = None, lane_names: Mapping[str, str] | None = None
 ) -> bool:
-    """``detail``, when given, replaces the canned message for admin DMs only. ``lane_names`` fills the placeholders of a lane
+    """True when at least one carrier received the complete message (see ``_deliver``).
+
+    ``detail``, when given, replaces the canned message for admin DMs only. ``lane_names`` fills the placeholders of a lane
     message (see ``core.lanes.lane_alert_names``).
 
     Callers depend on the notify-before-mark ordering this function anchors
@@ -344,8 +473,8 @@ def notify_operators_delivery(
 ) -> tuple[int, int]:
     """``notify_operators`` for a caller that must know HOW MANY destinations were reached, ``(delivered, total)``.
 
-    The boolean is False when any one destination fails (the channel, or one stale admin id), which says nothing
-    about whether the others were told: a caller that retries on False re-posts to the destinations that worked.
+    ``notify_operators``'s boolean is True when at least one carrier received the complete message, so a caller
+    that needs per-destination counts (to avoid re-posting to those that worked) uses this instead.
     """
     message = _canned_message(reason, lane_names)
     admin_message = detail.strip() if isinstance(detail, str) and detail.strip() else None

@@ -233,7 +233,8 @@ def _describe_payload(raw_body: bytes) -> tuple[str, str, bool, str | None]:
     if text.startswith("{"):
         try:
             document = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
+            # RecursionError: deeply nested JSON is not a ValueError.
             document = None
     else:
         try:
@@ -244,7 +245,7 @@ def _describe_payload(raw_body: bytes) -> tuple[str, str, bool, str | None]:
         if payloads:
             try:
                 document = json.loads(payloads[0])
-            except ValueError as error:
+            except (ValueError, RecursionError) as error:
                 raise IngressRejected("malformed_payload", "payload field is not valid JSON") from error
         else:
             # A slash command: flat form fields, no payload envelope.
@@ -324,7 +325,7 @@ def _is_github_submission(document: dict) -> bool:
         return False
     try:
         metadata = json.loads(raw_metadata)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     if not isinstance(metadata, dict):
         return False

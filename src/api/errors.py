@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 ERROR_STATUS: dict[str, int] = {
     "not_found": 404,
     "not_authorized": 403,
+    "self_approval": 403,
     "invalid_state": 409,
     "policy_violation": 422,
     "idempotency_conflict": 409,

@@ -317,6 +317,12 @@ def test_the_protected_config_keys_are_exactly_the_access_deciding_ones():
             "aws_gov_permission_set_ids",
             "oci_group_ids",
             "gcp_role_ids",
+            "azure_primary_role_ids",
+            "azure_dev_role_ids",
+            "azure_research_role_ids",
+            "azure_primary_role_limits",
+            "azure_dev_role_limits",
+            "azure_research_role_limits",
             "gcp_role_limits",
             "gcp_excluded_folder_ids",
             "workflows",
@@ -506,7 +512,10 @@ class TestReplaceBaseline:
         assert pa.DURATION_CATALOG_PREFIX in pa.PROTECTED_CONFIG_KEYS
         assert "github_role_mapping" not in pa.PROTECTED_CONFIG_KEYS
 
-    @pytest.mark.parametrize("key", ["ruleset", "auto_approve", "workflows", "github_installation", "admin_emails"])
+    @pytest.mark.parametrize(
+        "key",
+        ["ruleset", "auto_approve", "workflows", "github_installation", "github_installation#10000001", "admin_emails"],
+    )
     def test_replace_is_refused_for_every_key_that_is_not_a_duration_catalog(self, store, key):
         """``replace_baseline`` is the ONE sanctioned way to change a baseline
         that must legitimately change over time -- the provider duration

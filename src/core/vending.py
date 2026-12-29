@@ -608,6 +608,9 @@ def vend(request_id: str, caller_email: str) -> dict:
     if row.vending_generation != "v1":
         raise VendRefused("not_vendable_generation")
 
+    if row.status == "expired":
+        raise VendRefused("grant_expired")
+
     if row.status != "approved":
         raise VendRefused("not_approved")
 

@@ -358,10 +358,12 @@ def test_removed_role_posts_one_ops_message():
     )
 
 
-def test_additions_only_post_nothing():
+def test_additions_only_post_the_added_alert():
     tencent = _provider({"A": "rc-1", "B": "rc-2"})
     mocks = _run({"tencent": tencent}, config={"role_config_ids": {"A": "rc-1"}})
-    mocks["post"].assert_not_called()
+    mocks["post"].assert_called_once_with(
+        mocks["slack_client"].return_value, format_role_catalog_alert("tencent", {}, ["B"])
+    )
 
 
 def test_absent_previous_config_does_not_alert():
@@ -369,6 +371,12 @@ def test_absent_previous_config_does_not_alert():
     mocks = _run({"tencent": tencent}, config={})
     mocks["post"].assert_not_called()
     assert _config_writes(mocks, "role_config_ids") == [TENCENT_CATALOG]
+
+
+def test_empty_previous_catalog_does_not_flood_added_alerts():
+    tencent = _provider(TENCENT_CATALOG)
+    mocks = _run({"tencent": tencent}, config={"role_config_ids": {}})
+    mocks["post"].assert_not_called()
 
 
 def test_post_failure_does_not_fail_sync(caplog):
@@ -484,3 +492,41 @@ def test_catalog_account_writes_happen_before_picker_projection_publishes():
     )
     assert "account_write" in order and "publish" in order
     assert order.index("account_write") < order.index("publish")
+
+
+def test_added_alert_is_sent_once_even_when_an_account_update_raises():
+    previous = {"A": "rc-1"}
+    fetched = {"A": "rc-1", "B": "rc-2"}
+    run1 = _run(
+        {"tencent": _provider(fetched)},
+        config={"role_config_ids": previous},
+        accounts={"tencent": [{"account_id": "1"}]},
+        role_update_error=RuntimeError("throttled"),
+    )
+    run1["post"].assert_called_once_with(
+        run1["slack_client"].return_value, format_role_catalog_alert("tencent", {}, ["B"])
+    )
+    assert len(_failed_events(run1)) == 1
+    # The next run sees B as stored, so it does not repeat the alert.
+    run2 = _run({"tencent": _provider(fetched)}, config={"role_config_ids": previous | fetched})
+    run2["post"].assert_not_called()
+
+
+def test_first_sighting_with_removed_and_added_is_one_combined_alert():
+    mocks = _run(
+        {"tencent": _provider({"A": "rc-1", "N": "rc-3"})}, config={"role_config_ids": {"A": "rc-1", "B": "rc-2"}}
+    )
+    mocks["post"].assert_called_once_with(
+        mocks["slack_client"].return_value, format_role_catalog_alert("tencent", {"B": "rc-2"}, ["N"])
+    )
+
+
+def test_two_hundred_new_roles_give_capped_text():
+    from src.services.sync import ROLE_CATALOG_ALERT_MAX_NAMES
+
+    names = [f"Role{n:03d}-" + "x" * 100 for n in range(200)]
+    text = format_role_catalog_alert("tencent", {}, names)
+    assert len(text) < 3000
+    assert f"and {200 - ROLE_CATALOG_ALERT_MAX_NAMES} more" in text
+    assert names[0] in text and names[-1] not in text
+    assert "and " not in format_role_catalog_alert("tencent", {}, ["A", "B"]).split("added")[1].split(".")[0]

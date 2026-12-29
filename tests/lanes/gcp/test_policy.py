@@ -8,7 +8,10 @@ from src.core.gcp import binding_title, expiry_expression
 from src.lanes.gcp.policy import (
     GuardRefused,
     check_one_binding_change,
+    check_prune_one_leftover,
     entries,
+    expired_leftover_indexes,
+    expiry_epoch,
     held,
     matches,
     tagged_indexes,
@@ -193,3 +196,124 @@ def test_held_returns_role_members_and_expression(rich):
         "expression": "",
     }
     assert held(binding())["expression"] == expiry_expression(E)
+
+
+NOW = 1_900_000_000
+DAY = 86400
+OLD = "33333333-3333-4333-8333-333333333333"
+OLD2 = "44444444-4444-4444-8444-444444444444"
+ROLE = "roles/writer"
+
+
+def leftover(rid=OLD, *, age=2 * DAY, **kw):
+    return binding(title=binding_title(rid), expression=expiry_expression(NOW - age), **kw)
+
+
+def indexes(policy, **kw):
+    return expired_leftover_indexes(policy, role=ROLE, member=M, now_epoch=NOW, min_age_seconds=DAY, **kw)
+
+
+def test_expiry_epoch_parses_only_the_bot_format():
+    for epoch in (0, E, NOW):
+        assert expiry_epoch(expiry_expression(epoch)) == epoch
+    assert expiry_epoch(expiry_expression(E) + " && x") is None
+    assert expiry_epoch('request.time < timestamp("2030-01-01T00:00:00Z") && x') is None
+    assert expiry_epoch('request.time < timestamp("2030-01-01T00:00:00.5Z")') is None
+    assert expiry_epoch('request.time < timestamp("2030-13-01T00:00:00Z")') is None
+    assert expiry_epoch('request.time <  timestamp("2030-01-01T00:00:00Z")') is None
+    assert expiry_epoch("") is None
+    assert expiry_epoch(None) is None
+
+
+def test_only_single_member_expired_tagged_bindings_are_leftovers():
+    good = leftover()
+    policy = {
+        "bindings": [
+            good,
+            leftover(OLD2, members=(M, "user:other@acme.example")),
+            leftover(OLD2, role="roles/reader"),
+            leftover(OLD2, members=("user:other@acme.example",)),
+            binding(title="", expression=expiry_expression(NOW - 2 * DAY)),
+            binding(title="cab-jit not-a-uuid", expression=expiry_expression(NOW - 2 * DAY)),
+            binding(title="human " + OLD2, expression=expiry_expression(NOW - 2 * DAY)),
+            leftover(OLD2, age=23 * 3600),
+            leftover(OLD2, age=-3600),
+            binding(title=binding_title(OLD2), expression=expiry_expression(NOW - 2 * DAY) + " && true"),
+            {"role": ROLE, "members": [M]},
+            leftover(OLD2, age=DAY),
+        ]
+    }
+    assert indexes(policy) == [0, 11]
+
+
+def test_leftover_member_is_compared_lower_case():
+    policy = {"bindings": [leftover(members=("user:New@Acme.example",))]}
+    assert indexes(policy) == [0]
+
+
+def prune_args(**kw):
+    return dict(role=ROLE, member=M, now_epoch=NOW, min_age_seconds=DAY, **kw)
+
+
+def prune_policy():
+    return {
+        "version": 3,
+        "etag": "e",
+        "bindings": [
+            {"role": "roles/owner", "members": ["user:boss@acme.example"]},
+            leftover(OLD),
+            leftover(OLD2),
+            binding(),
+        ],
+    }
+
+
+def test_prune_guard_refuses_anything_but_one_leftover():
+    before = prune_policy()
+    two = copy.deepcopy(before)
+    del two["bindings"][1:3]
+    live = copy.deepcopy(before)
+    del live["bindings"][3]
+    owner = copy.deepcopy(before)
+    del owner["bindings"][0]
+    etag = without_binding(before, 1)
+    etag["etag"] = "other"
+    extra = without_binding(before, 1)
+    extra["auditConfigs"] = [{"service": "allServices"}]
+    low = without_binding(before, 1)
+    low["version"] = 1
+    reorder = without_binding(before, 1)
+    reorder["bindings"].reverse()
+    added_one = copy.deepcopy(before)
+    added_one["bindings"].append(binding(title=binding_title(OLD)))
+    unchanged = copy.deepcopy(before)
+    unchanged["version"] = 3
+    for after in (two, live, owner, etag, extra, low, reorder, added_one, unchanged):
+        with pytest.raises(GuardRefused):
+            check_prune_one_leftover(before, after, **prune_args())
+    unexpired = {**before, "bindings": [leftover(OLD, age=3600)]}
+    with pytest.raises(GuardRefused):
+        check_prune_one_leftover(unexpired, without_binding(unexpired, 0), **prune_args())
+    with pytest.raises(GuardRefused):
+        check_prune_one_leftover(
+            before, without_binding(before, 1), **{**prune_args(), "member": "user:x@acme.example"}
+        )
+
+
+def test_prune_guard_accepts_exactly_one_leftover_removed():
+    before = prune_policy()
+    for i in (1, 2):
+        check_prune_one_leftover(before, without_binding(before, i), **prune_args())
+
+
+def test_a_null_or_missing_condition_title_is_not_a_bot_binding():
+    policy = {
+        "bindings": [
+            {"role": ROLE, "members": [M], "condition": {"title": None, "expression": expiry_expression(1)}},
+            {"role": ROLE, "members": [M], "condition": None},
+            {"role": ROLE, "members": [M], "condition": {"expression": expiry_expression(1)}},
+            leftover(),
+        ]
+    }
+    assert indexes(policy) == [3]
+    assert tagged_indexes(policy, RID) == []

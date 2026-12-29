@@ -777,3 +777,44 @@ class TestHttpsOnlyRedirects:
     def test_guard_refuses_control_characters_and_whitespace(self, url):
         with pytest.raises(ValueError):
             probe._require_https(url)
+
+
+class TestCredentialPerOrganization:
+    """The probe holds no App key: the operator stores a hand-minted installation
+    token per org under an org-suffixed name; the unsuffixed name is the fallback."""
+
+    def _clear(self, monkeypatch):
+        for name in (
+            "SSM_GITHUB_JIT_PROBE_TOKEN",
+            "GITHUB_JIT_PROBE_TOKEN",
+            "SSM_GITHUB_JIT_PROBE_TOKEN_100000002",
+            "GITHUB_JIT_PROBE_TOKEN_100000002",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
+    def test_an_org_suffixed_token_wins(self, monkeypatch):
+        self._clear(monkeypatch)
+        monkeypatch.setenv("GITHUB_JIT_PROBE_TOKEN", "unsuffixed")
+        monkeypatch.setenv("GITHUB_JIT_PROBE_TOKEN_100000002", "suffixed")
+        assert probe._get_credential("100000002") == "suffixed"
+
+    def test_the_unsuffixed_token_is_the_fallback(self, monkeypatch):
+        self._clear(monkeypatch)
+        monkeypatch.setenv("GITHUB_JIT_PROBE_TOKEN", "unsuffixed")
+        assert probe._get_credential("100000002") == "unsuffixed"
+        assert probe._get_credential() == "unsuffixed"
+
+    def test_the_ssm_suffixed_name_wins_over_the_direct_suffixed_name(self, monkeypatch):
+        self._clear(monkeypatch)
+        monkeypatch.setenv("SSM_GITHUB_JIT_PROBE_TOKEN_100000002", "/probe/100000002")
+        monkeypatch.setenv("GITHUB_JIT_PROBE_TOKEN_100000002", "direct")
+        calls = []
+
+        class FakeSsm:
+            def get_parameter(self, **kwargs):
+                calls.append(kwargs)
+                return {"Parameter": {"Value": "from-ssm"}}
+
+        monkeypatch.setattr("boto3.client", lambda *a, **k: FakeSsm())
+        assert probe._get_credential("100000002") == "from-ssm"
+        assert calls[0]["Name"] == "/probe/100000002"

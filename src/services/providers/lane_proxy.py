@@ -28,12 +28,12 @@ from src.core.lane_contract import (
 from src.core.lanes import lane_operation_id
 from src.core.oci import expected_tenancies
 from src.services.dynamo import get_config_value
-from src.services.providers import gcp_identity, oci_identity
+from src.services.providers import azure_identity, gcp_identity, oci_identity
 
 logger = logging.getLogger(__name__)
 
-_IDENTITY = {"oci": oci_identity, "gcp": gcp_identity}
-_FUNCTION_ENV = {"oci": "OCI_LANE_FUNCTION_NAME", "gcp": "GCP_LANE_FUNCTION_NAME"}
+_IDENTITY = {"oci": oci_identity, "gcp": gcp_identity, "azure": azure_identity}
+_FUNCTION_ENV = {"oci": "OCI_LANE_FUNCTION_NAME", "gcp": "GCP_LANE_FUNCTION_NAME", "azure": "AZURE_LANE_FUNCTION_NAME"}
 _READ_TIMEOUT_MARGIN_SECONDS = 2
 _LANE_UNAVAILABLE = "lane_unavailable"
 #: A revoke whose row carries no snapshot ids and whose identity cannot be resolved. Distinct from
@@ -48,7 +48,9 @@ class LaneUnavailable(RuntimeError):
 class LaneProxyProvider:
     def __init__(self, entry):
         self.entry = entry
-        self._identity = _IDENTITY[entry.lane]
+        identity = _IDENTITY[entry.lane]
+        for_provider = getattr(identity, "for_provider", None)
+        self._identity = for_provider(entry.id) if for_provider is not None else identity
         self._function_env = _FUNCTION_ENV[entry.lane]
 
     # approvals._prepare_provider_snapshot reads type(provider).prepare_role_assignment.
@@ -115,6 +117,7 @@ class LaneProxyProvider:
         expires_epoch: int,
         deadline_ms: int | None = None,
         request_id: str | None = None,
+        azure_ruleset_version: int | None = None,
     ) -> dict:
         pending = {
             "status": "pending",
@@ -130,17 +133,16 @@ class LaneProxyProvider:
             ),
         }
         try:
-            result = self._invoke(
-                ACTION_ADD_MEMBER,
-                self._identity.add_payload(
-                    account_id=account_id,
-                    principal_id=provider_principal_id,
-                    permission_id=provider_permission_id,
-                    request_id=request_id,
-                    expires_epoch=expires_epoch,
-                ),
-                deadline_ms,
+            body = self._identity.add_payload(
+                account_id=account_id,
+                principal_id=provider_principal_id,
+                permission_id=provider_permission_id,
+                request_id=request_id,
+                expires_epoch=expires_epoch,
             )
+            if azure_ruleset_version is not None and self.entry.lane == "azure":
+                body["azure_ruleset_version"] = azure_ruleset_version
+            result = self._invoke(ACTION_ADD_MEMBER, body, deadline_ms)
         except LaneUnavailable:
             return pending
         if result.get("added") is not True:
@@ -251,6 +253,19 @@ class LaneProxyProvider:
         if not isinstance(entries, list):
             raise LaneUnavailable("malformed result")
         return entries
+
+    def list_assignments(self, subscription_ids: list[str], *, deadline_ms: int) -> list[dict]:
+        body = self._identity.assignments_payload(subscription_ids)
+        rows = self._invoke(ACTION_LIST_MEMBERS, body, deadline_ms).get("assignments")
+        fields = ("subscription_id", "role_definition_id", "user")
+        if not isinstance(rows, list) or not all(
+            isinstance(row, dict)
+            and all(isinstance(row.get(key), str) and row[key] for key in fields)
+            and row["subscription_id"] in subscription_ids
+            for row in rows
+        ):
+            raise LaneUnavailable("malformed result")
+        return rows
 
     def hold(self, *, deadline_ms: int) -> bool:
         """One bounded ``hold`` call, as a real add or removal would wait on the lane. False when the lane was

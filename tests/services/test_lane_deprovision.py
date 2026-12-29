@@ -434,11 +434,36 @@ def test_second_pass_failure_is_counted_and_alerted():
 
     with (
         patch.object(lane_deprovision, "revoke", side_effect=RuntimeError("lane down")),
-        patch.object(scim_deprovision, "_alert_operators") as alert,
+        patch.object(lane_deprovision, "_alert_deprovision_failure") as alert,
     ):
         result, _ = _second_pass([_request(), _request(request_id="r2")])
     assert result["failed"] == 2 and result["revoked"] == 0
     assert alert.call_count == 2
+
+
+def test_second_pass_revoke_failure_alerts_once_with_scim_reason():
+    from src.services import lane_deprovision
+
+    with (
+        patch.object(lane_deprovision, "revoke", side_effect=RuntimeError("lane down")),
+        patch.object(lane_deprovision, "notify_operators") as notify,
+    ):
+        result, _ = _second_pass([_request()])
+    assert result["failed"] == 1
+    notify.assert_called_once()
+    assert notify.call_args.kwargs["reason"] == "scim_deprovision_failed"
+
+
+def test_second_pass_revoke_failure_alert_swallows_a_notify_failure():
+    from src.services import lane_deprovision
+
+    with (
+        patch.object(lane_deprovision, "revoke", side_effect=RuntimeError("lane down")),
+        patch.object(lane_deprovision, "notify_operators", side_effect=RuntimeError("slack down")) as notify,
+    ):
+        result, _ = _second_pass([_request(), _request(request_id="r2")])
+    assert result["failed"] == 2
+    assert notify.call_count == 2
 
 
 def test_truncated_second_pass_alerts_incomplete():
@@ -544,7 +569,9 @@ def test_second_pass_action_routed_before_request_id_read():
     handler = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "lambda_handler")
     source = ast.unparse(handler)
     assert "lane_deprovision.SECOND_PASS_ACTION" in source
-    assert source.index("lane_deprovision.SECOND_PASS_ACTION") < source.index("event['request_id']\n    account_id")
+    assert source.index("lane_deprovision.SECOND_PASS_ACTION") < source.index(
+        "return run_scheduled_expiry(event, context, origin='schedule')"
+    )
 
 
 def test_malformed_second_pass_event_is_dropped_not_retried():

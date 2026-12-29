@@ -1,8 +1,11 @@
+import json
 import logging
 import os
 import re
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
+from typing import Literal
 
 # Imported for its module-attribute identity, not for use in this file:
 # tests patch "src.app_revoke.get_config" to assert the revoke path never
@@ -10,9 +13,17 @@ from datetime import datetime, timezone
 # those patch targets with AttributeError.
 from src.config import get_config  # noqa: F401
 from src.core.grants import _provider_snapshot_kwargs as _request_snapshot_kwargs
-from src.core.grant_coverage import find_covering_grant, transient_identical_sibling
+from src.core.grant_coverage import (
+    Coverage,
+    CoverageTruncated,
+    classify_coverage,
+    find_covering_grant,
+    transient_identical_sibling,
+)
+from src.core import agent_session_expiry, continuous_hold
 from src.core.grants import emit_access_ended
 from src.core.manifest import EntrypointManifest
+from src.core.provider_catalog import shares_membership
 from src.core.lanes import is_lane_provider
 from src.core.provider_catalog import get as get_provider_entry
 from src.core import sandbox_gate
@@ -23,14 +34,20 @@ from src.core.flags import is_enabled
 from src.core.sandbox import dispatch, events, lifecycle, work, work_hook
 from src.core.sandbox.ownership import IN_FLIGHT, SETTLED
 from src.services.dynamo import (
+    EXPIRY_CLOSED_STATUSES,
     ensure_legacy_schedule_name,
     claim_expiry_attempt,
+    claim_sweep_redrive,
     expire_request_for_matching_schedule,
     get_access_request,
+    mark_expiry_failed,
+    mark_expiry_status_alert,
     mark_grant_expiry_due,
     mark_retire_requested,
+    mark_invariant_alerted,
 )
-from src.services.scheduler import create_one_shot_schedule
+from src.services.grant_invariants import SweepDeps, auto_expire, load_rows, run_sweep
+from src.services.scheduler import create_one_shot_schedule, revocation_schedule_exists
 from src.services.grant_reconciliation import (
     alert_queue_failure_once,
     enqueue_grant_reconciliation,
@@ -38,11 +55,13 @@ from src.services.grant_reconciliation import (
     verification_enabled,
 )
 from src.services.providers import get_provider
+from src.services.providers.aws import DELETION_PENDING
 from src.services import (
     lane_hold_drill,
     lane_drift,
     lane_cleanup,
     lane_deprovision,
+    azure_drift,  # noqa: F401 (registers Azure tenant drift runners)
     gcp_drift,  # noqa: F401 (registers the gcp lane drift runner)
     gcp_end,  # noqa: F401 (registers the gcp end handler)
     lane_end,
@@ -50,7 +69,10 @@ from src.services import (
     sandbox_lease_store,
 )
 from src.services.sandbox_sweep import run_convergence
+from src.security.log_token_guard import install_token_namespace_guard
 from src.services.scim_deprovision import (
+    ALARM_TOKEN_EXTRA,
+    DEPROVISION_LOST_EVENT,
     SCIM_DEPROVISION_ACTION,
     process_scim_deprovision,
 )
@@ -68,6 +90,8 @@ from src.services.sync import sync_accounts_for_all_providers, sync_slack_users
 # which reproduces the awslambdaric condition instead of trusting caplog.
 logging.basicConfig(level=logging.INFO)
 logging.getLogger().setLevel(logging.INFO)
+# The lost-event metric filter reads this log group: see src/security/log_token_guard.py.
+install_token_namespace_guard()
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +141,10 @@ def _provider_snapshot_kwargs(event: dict, request) -> dict:
     return {}
 
 
+def _kept_schedule_failed_row(row) -> bool:
+    return row is not None and row.status == "failed" and shares_membership(row.cloud_provider)
+
+
 def _covering_grant(
     event: dict,
     request_before,
@@ -127,6 +155,7 @@ def _covering_grant(
     role_name,
     cloud_provider,
     fail_closed=False,
+    hold_on_truncation=False,
 ):
     """The later approved grant that still needs this assignment, or None to delete as before."""
     snapshot = _provider_snapshot_kwargs(event, request_before)
@@ -143,7 +172,10 @@ def _covering_grant(
             expires_at=expires_at,
             provider_principal_id=snapshot.get("provider_principal_id"),
             provider_permission_id=snapshot.get("provider_permission_id"),
+            raise_on_truncation=hold_on_truncation,
         )
+    except CoverageTruncated:
+        raise
     except Exception as error:
         if fail_closed:
             raise
@@ -299,6 +331,17 @@ def _event_is_stale(request_before, schedule_name, expires_at) -> bool:
     return request_before is None or not _matches_schedule(request_before, schedule_name, expires_at)
 
 
+def _retry_would_exit_stale(request_before, schedule_name, expires_at) -> bool:
+    """True when a retry of this fire is bound to hit the retry pre-check's silent "stale" exit.
+
+    Mirrors that pre-check (row gone or unread, fence moved, row closed). Unfenced legacy events answer False:
+    ``schedule_expiry_retry`` already refuses them and logs why.
+    """
+    if not (isinstance(schedule_name, str) and schedule_name and isinstance(expires_at, str) and expires_at):
+        return False
+    return _event_is_stale(request_before, schedule_name, expires_at) or request_before.status in EXPIRY_CLOSED_STATUSES
+
+
 def _matches_schedule(request, schedule_name: str, expires_at: str) -> bool:
     return bool(request is not None and request.scheduler_name == schedule_name and request.expires_at == expires_at)
 
@@ -361,9 +404,33 @@ def _notify_enqueue_failure() -> None:
 EXPIRY_DELETE_FAILED_EVENT = "cloud_access.revoke.expiry_delete_failed"
 EXPIRY_VERIFY_CLOSE_FLAG = "revoke.expiry_verify_close"
 EXPIRY_RETRY_FLAG = "revoke.expiry_retry"
+#: ON: a truncated coverage walk holds the scheduled delete (retry or alert) instead of deleting.
+COVERAGE_TRUNCATION_HOLDS_FLAG = "revoke.coverage_truncation_holds"
+AGENT_SESSION_CLOSE_FLAG = "agent_sessions.close_expired"
+COVERAGE_HOLD_EVENT = "cloud_access.revoke.coverage_hold"
 EXPIRY_RETRY_DELAYS_SECONDS = (120, 600, 3600)
+#: Declared here (not imported): the flag-registry scan only resolves module-level string constants.
+AWS_CONFIRM_DELETION_FLAG = "revoke.aws_confirm_deletion"
+#: Retry-event key carrying the AWS deletion RequestId of a still-pending delete (flag-gated; AWS only).
+DELETION_REQUEST_ID_KEY = "aws_deletion_request_id"
+#: The AWS RequestId shape (lowercase UUID), matched with fullmatch; anything else in the event is ignored.
+_DELETION_REQUEST_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 EXPIRY_RETRY_SCHEDULED_EVENT = "cloud_access.revoke.expiry_delete_retry_scheduled"
 EXPIRY_DELETE_RESOLVED_EVENT = "cloud_access.revoke.expiry_delete_resolved"
+#: A sweep re-drive whose delete did not resolve. Not alarmed: the sweep's own D1 and overdue-open alarms page.
+SWEEP_REDRIVE_FAILED_EVENT = "cloud_access.revoke.sweep_redrive_failed"
+#: The FIXED event the revoke_expiry_status_write_failed metric filter counts (alarms.tf). Four exits of
+#: run_scheduled_expiry return 500 without raising (so Lambda Errors never sees them); each logs this first.
+#: tests/core/test_expiry_status_write_failed.py scans the function so a fifth exit cannot go silent.
+EXPIRY_STATUS_WRITE_FAILED_EVENT = "cloud_access.revoke.expiry_status_write_failed"
+# Task 4 (PR2a). The sweep is alert-only: it reads rows, writes only the per-kind dedupe mark, and never
+# changes a row status or deletes an assignment.
+SWEEP_ACTION = "sweep_grant_invariants"
+# LIFE-11: the weekly continuous-hold report (read-only). Payload {action}, no request_id.
+CONTINUOUS_HOLD_ACTION = "continuous_hold_report"
+EXPIRY_SWEEP_FLAG = "revoke.expiry_sweep"
+# Also needs EXPIRY_SWEEP_FLAG: the re-drive only ever runs inside a sweep tick.
+EXPIRY_SWEEP_AUTO_FLAG = "revoke.expiry_sweep_auto_revoke"
 
 _SAFE_ERROR_CODE = re.compile(r"[A-Za-z0-9_.]{1,64}")
 
@@ -431,6 +498,52 @@ def _absent_after_failed_delete(
     return None
 
 
+def _record_expiry_failed(
+    *,
+    request_id: str,
+    cloud_provider: str,
+    account_id: str,
+    role_name: str,
+    expires_at: str | None,
+    trigger: str,
+    error_code: str | None,
+    exception_class: str | None,
+) -> None:
+    """Leave one durable grant.expire_failed audit row per (row, expiry). Never raises.
+
+    The conditional mark is what makes it once: it returns False for a repeat. With no expires_at (a legacy event)
+    or an unreadable mark the row is emitted anyway, because a duplicate is better than none. Safe error codes only,
+    never provider prose and never an email.
+    """
+    try:
+        if expires_at:
+            try:
+                if not mark_expiry_failed(
+                    request_id, expires_at=expires_at, failed_at=datetime.now(timezone.utc).isoformat()
+                ):
+                    return
+            except Exception as error:
+                logger.warning("expiry_failed.mark_unavailable exception_class=%s", type(error).__name__)
+        from src.core import audit
+
+        audit.emit(
+            "grant.expire_failed",
+            audit.SYSTEM_ACTOR,
+            "system",
+            provider=cloud_provider,
+            request_id=request_id,
+            details={
+                "account_id": account_id,
+                "role": role_name,
+                "trigger": trigger,
+                "error_code": error_code,
+                "exception_class": exception_class,
+            },
+        )
+    except Exception as error:
+        logger.warning("expiry_failed.audit_unavailable exception_class=%s", type(error).__name__)
+
+
 def _alert_expiry_delete_failed(
     *,
     request_id: str,
@@ -438,6 +551,7 @@ def _alert_expiry_delete_failed(
     account_id: str,
     role_name: str,
     cloud_provider: str,
+    expires_at: str | None = None,
     error_code: str | None = None,
     exception_class: str | None = None,
     retries_exhausted: bool = False,
@@ -457,6 +571,16 @@ def _alert_expiry_delete_failed(
         role_name,
         error_code,
         exception_class,
+    )
+    _record_expiry_failed(
+        request_id=request_id,
+        cloud_provider=cloud_provider,
+        account_id=account_id,
+        role_name=role_name,
+        expires_at=expires_at,
+        trigger="scheduled_expiry",
+        error_code=error_code,
+        exception_class=exception_class,
     )
     detail = (
         (
@@ -488,6 +612,59 @@ def _alert_expiry_delete_failed(
             "cloud_access.revoke.ops_slack_failed provider=%s account_id=%s",
             cloud_provider,
             account_id,
+        )
+
+
+def _alert_expiry_status_write_failed(
+    *,
+    stage: str,
+    request_id: str,
+    account_id: str,
+    cloud_provider: str,
+    expires_at: str | None,
+    error: Exception,
+) -> None:
+    """Log the alarmed token, then tell the ops channel which request, once per (row, expiry). Never raises.
+
+    CloudWatch gets stage/provider/account/exception class only; the request id goes to the ops alert alone. The
+    alert has its own dedupe marker so it neither spends the grant.expire_failed audit's nor writes a second row.
+    """
+    exception_class = type(error).__name__
+    logger.error(
+        "%s stage=%s provider=%s account_id=%s exception_class=%s",
+        EXPIRY_STATUS_WRITE_FAILED_EVENT,
+        stage,
+        cloud_provider,
+        account_id,
+        exception_class,
+    )
+    try:
+        if expires_at:
+            try:
+                if not mark_expiry_status_alert(
+                    request_id, expires_at=expires_at, alerted_at=datetime.now(timezone.utc).isoformat()
+                ):
+                    return
+            except Exception as mark_error:
+                logger.warning("expiry_status_alert.mark_unavailable exception_class=%s", type(mark_error).__name__)
+        detail = (
+            "A scheduled expiry could not read or write the request row and returned 500 without raising; the "
+            "provider delete may already have run while the row still says live. Check the request and revoke it "
+            "from the console if access is still live. "
+            f"request={request_id}, provider={cloud_provider}, account={account_id}, stage={stage}, "
+            f"cause={exception_class}"
+        )
+        notified = notify_reconciliation_operators(
+            _get_slack_client(), reason="scheduled_expiry_status_write_failed", detail=detail
+        )
+        if not notified:
+            logger.error("cloud_access.revoke.ops_slack_failed provider=%s account_id=%s", cloud_provider, account_id)
+    except Exception as alert_error:
+        logger.error(
+            "cloud_access.revoke.ops_slack_failed provider=%s account_id=%s exception_class=%s",
+            cloud_provider,
+            account_id,
+            type(alert_error).__name__,
         )
 
 
@@ -537,7 +714,14 @@ MANIFEST = EntrypointManifest(
         "CONFIG_TABLE",
         "GITHUB_CATALOG_TABLE",
         "GITHUB_ENTITLEMENTS_TABLE",
+        # SCIM offboarding sweeps every configured GitHub organization
+        # (services/scim_deprovision.py::_github_jit_leases_for).
+        "GITHUB_ORGANIZATIONS",
         "GITHUB_REVOKE_QUEUE_URL",
+        # The same sweep ends a leaver's temporary team memberships
+        # (services/scim_deprovision.py::enqueue_github_team_cleanup).
+        "GITHUB_TEAM_ENTITLEMENTS_TABLE",
+        "GITHUB_TEAM_REVOKE_QUEUE_URL",
         # Plan 4 Task 5 wired src.core.flags._killed into
         # src.core.kill_switches, so every is_enabled call resolves
         # get_table_name("kill_switches") and Scans this table. Live-path here,
@@ -590,15 +774,43 @@ MANIFEST = EntrypointManifest(
         "provider.aws_gov",
         "provider.oci",
         "provider.gcp",
+        "provider.azure_primary",
+        "provider.azure_dev",
+        "provider.azure_research",
         "revoke.expiry_verify_close",
         "revoke.expiry_retry",
         "revoke.tencent_absent_codes",
         "revoke.alicloud_exact_absent_codes",
+        "revoke.aws_confirm_deletion",
         "slack.account_search_projection",
         # Gates the sync_accounts action's Tencent/Alicloud role catalog stage.
         "sync.provider_role_catalogs",
+        "revoke.expiry_sweep",
+        "revoke.expiry_sweep_auto_revoke",
+        "revoke.coverage_truncation_holds",
+        # Gates the sync_accounts action's expired agent_session close.
+        "agent_sessions.close_expired",
     ),
 )
+
+
+def _close_expired_agent_sessions(context) -> None:
+    """LIFE-7: close expired agent_session rows after the sync. Never raises, so it cannot fail the sync run."""
+    try:
+        if not is_enabled(AGENT_SESSION_CLOSE_FLAG):
+            return
+        remaining = getattr(context, "get_remaining_time_in_millis", None)
+        if callable(remaining) and remaining() < 30000:
+            return
+        result = agent_session_expiry.close_expired_agent_sessions(now=datetime.now(timezone.utc))
+        logger.info(
+            "agent_session.close_run scanned=%d closed=%d truncated=%s",
+            result["scanned"],
+            result["closed"],
+            result["truncated"],
+        )
+    except Exception as error:
+        logger.warning("agent_session.close_failed exception_class=%s", type(error).__name__)
 
 
 def _enqueue_operator_resolve(event: dict) -> dict:
@@ -692,6 +904,82 @@ def _lane_deadline_ms(context) -> int | None:
     return int(time.time() * 1000) + remaining() - 2000 if callable(remaining) else None
 
 
+def _verify_for_sweep(row) -> bool | None:
+    """Independent AWS assignment check for the sweep. None means it could not be established."""
+    if not row.provider_principal_id or not row.provider_permission_id:
+        return None
+    try:
+        if get_provider_entry(row.cloud_provider).family != "aws":
+            return None
+        if not verification_enabled(row.cloud_provider):
+            return None
+        verdict = (
+            get_provider(row.cloud_provider)
+            .verify_role_assignment(
+                account_id=row.account_id,
+                provider_principal_id=row.provider_principal_id,
+                provider_permission_id=row.provider_permission_id,
+            )
+            .get("verified")
+        )
+    except Exception as error:
+        logger.warning(
+            "cloud_access.grant_invariant.verify_unavailable provider=%s exception_class=%s",
+            row.cloud_provider,
+            type(error).__name__,
+        )
+        return None
+    return verdict if isinstance(verdict, bool) else None
+
+
+def _verify_guarded(row) -> bool | None:
+    # One raising row must not abort the tick; a raise maps to "could not establish".
+    try:
+        return _verify_for_sweep(row)
+    except Exception as error:
+        logger.warning(
+            "cloud_access.grant_invariant.verify_raised request_id=%s exception_class=%s",
+            row.request_id,
+            type(error).__name__,
+        )
+        return None
+
+
+def _coverage_guarded(**kwargs) -> Coverage:
+    try:
+        return classify_coverage(**kwargs)
+    except Exception as error:
+        logger.warning(
+            "cloud_access.grant_invariant.coverage_unavailable request_id=%s exception_class=%s",
+            kwargs.get("request_id"),
+            type(error).__name__,
+        )
+        return Coverage("unknown", None)
+
+
+def _sweep_deps(now: datetime, context, *, auto: bool = False) -> SweepDeps:
+    # transient_identical_sibling is not wrapped: a raising sibling probe is already
+    # a skip inside detect_expired_but_present, which is the fail-safe direction.
+    deps = SweepDeps(
+        now=now,
+        load=load_rows,
+        schedule_exists=revocation_schedule_exists,
+        verify=_verify_guarded,
+        coverage=_coverage_guarded,
+        sibling=transient_identical_sibling,
+        mark_alerted=mark_invariant_alerted,
+        notify=lambda detail: notify_reconciliation_operators(
+            _get_slack_client(), reason="grant_invariant_violation", detail=detail
+        ),
+        claim_redrive=claim_sweep_redrive,
+        run_expiry=lambda event: run_scheduled_expiry(event, context, origin="sweep"),
+        remaining_ms=context.get_remaining_time_in_millis,
+        auto_enabled=auto,
+    )
+    # Without the auto flag act stays the default alert-only no-op.
+    return replace(deps, act=lambda findings: auto_expire(findings, deps)) if auto else deps
+
+
 def lambda_handler(event: dict, context) -> dict:
     """Invoked by EventBridge Scheduler to revoke time-limited access or sync accounts, and by the sandbox
     work queue's and the ISB events queue's event source mappings (``Records``)."""
@@ -717,7 +1005,8 @@ def lambda_handler(event: dict, context) -> dict:
         # is independently fail-safe per provider, so this call order gives
         # each side genuine isolation from the other's failures.
         sync_slack_users()
-        sync_accounts_for_all_providers()
+        sync_accounts_for_all_providers(remaining_ms=getattr(context, "get_remaining_time_in_millis", None))
+        _close_expired_agent_sessions(context)
         return {"statusCode": 200}
 
     # Phase 6 Task 12. Placed HERE, immediately after sync_accounts and before
@@ -743,8 +1032,11 @@ def lambda_handler(event: dict, context) -> dict:
             )
         except ValueError as error:
             logger.error(
-                "Dropping a malformed SCIM de-provision event (exception_class=%s)",
+                "%s stage=malformed_event reason=invalid_event; Dropping a malformed SCIM de-provision event "
+                "(exception_class=%s)",
+                DEPROVISION_LOST_EVENT,
                 type(error).__name__,
+                extra=ALARM_TOKEN_EXTRA,
             )
             return {"statusCode": 400, "body": "invalid deprovision event"}
 
@@ -810,8 +1102,33 @@ def lambda_handler(event: dict, context) -> dict:
                 outcome = {"lanes": lane_drift.run_all_lanes(client=drift_client, now=datetime.now(timezone.utc))}
         except Exception as error:
             logger.error("lane_drift.handler_failed exception_class=%s", type(error).__name__)
-            outcome = {"complete": False}
+            outcome = {"complete": False, "not_running": True}
+            for failed_id in (
+                [provider_id] if isinstance(provider_id, str) and provider_id else lane_drift.lane_provider_ids()
+            ):
+                lane_drift.log_not_running(failed_id)
         return {"statusCode": 200, "result": outcome}
+
+    # Grant-invariant sweep (alert-only, dark behind revoke.expiry_sweep). Its payload is {action}, no request_id.
+    if action == SWEEP_ACTION:
+        # Both are read every tick, with no short-circuit; the re-drive needs both.
+        sweep_on, auto_on = is_enabled(EXPIRY_SWEEP_FLAG), is_enabled(EXPIRY_SWEEP_AUTO_FLAG)
+        if not sweep_on:
+            logger.info("cloud_access.grant_invariant.sweep_disabled")
+            return {"statusCode": 200, "body": "disabled"}
+        report = run_sweep(_sweep_deps(datetime.now(timezone.utc), context, auto=sweep_on and auto_on))
+        return {"statusCode": 200, "body": "ok", **report.counts()}
+
+    # Before the unconditional event["request_id"] read below: this payload has none.
+    if action == CONTINUOUS_HOLD_ACTION:
+        # A Slack client that cannot be built only costs the delivery; the scan is read-only and still logs.
+        try:
+            hold_client = _get_slack_client()
+        except Exception as error:
+            logger.error("continuous_hold.slack_client_failed exception_class=%s", type(error).__name__)
+            hold_client = None
+        result = continuous_hold.run_continuous_hold_report(now=datetime.now(timezone.utc), client=hold_client)
+        return {"statusCode": 200, "body": json.dumps(result)}
 
     # Before the unconditional event["request_id"] read below: this payload has none.
     if action == SANDBOX_OPERATOR_RESOLVE_ENQUEUE_ACTION:
@@ -869,6 +1186,18 @@ def lambda_handler(event: dict, context) -> dict:
             )
             return {"statusCode": 500, "error_code": "provider_error"}
 
+    return run_scheduled_expiry(event, context, origin="schedule")
+
+
+def run_scheduled_expiry(event: dict, context, *, origin: Literal["schedule", "sweep"] = "schedule") -> dict:
+    """The scheduled-expiry revoke path; ``origin="sweep"`` is the sweep's re-drive of the same path.
+
+    A sweep re-drive never restarts the retry ladder and never sends the per-attempt failure alert (the sweep's own
+    events replace them), and it never acts on a row whose coverage is unknown.
+    """
+    if origin not in ("schedule", "sweep"):
+        raise NotImplementedError(f"origin={origin!r}")
+    is_sweep = origin == "sweep"
     request_id = event["request_id"]
     account_id = event["account_id"]
     user_email = event["user_email"]
@@ -910,6 +1239,7 @@ def lambda_handler(event: dict, context) -> dict:
         "account_id": account_id,
         "role_name": role_name,
         "cloud_provider": cloud_provider,
+        "expires_at": expires_at,
     }
     if retry_attempt is not None:
         if isinstance(retry_attempt, bool) or not isinstance(retry_attempt, int) or retry_attempt not in {1, 2, 3}:
@@ -921,12 +1251,10 @@ def lambda_handler(event: dict, context) -> dict:
         if request_read_error is not None:
             _alert_expiry_delete_failed(**alert_identity, exception_class=type(request_read_error).__name__)
             return {"statusCode": 500, "body": "revocation failed"}
-        if (
-            request_before is None
-            or request_before.scheduler_name != schedule_name
-            or request_before.expires_at != expires_at
-            or request_before.status in {"expired", "revoked"}
-        ):
+        # Same predicate the first fire uses before scheduling this retry (_retry_would_exit_stale).
+        if not (
+            isinstance(schedule_name, str) and schedule_name and isinstance(expires_at, str) and expires_at
+        ) or _retry_would_exit_stale(request_before, schedule_name, expires_at):
             return {"statusCode": 200, "body": "stale"}
         try:
             claim = claim_expiry_attempt(request_id, schedule_name=schedule_name, expires_at=expires_at)
@@ -953,13 +1281,19 @@ def lambda_handler(event: dict, context) -> dict:
             reason = "legacy_event" if not schedule_name or not expires_at else "unqualified_target"
             logger.warning("expiry_retry.not_scheduled reason=%s", reason)
             return False
+        payload = {k: v for k, v in event.items() if k != DELETION_REQUEST_ID_KEY}
+        if isinstance(result, dict) and result.get("error_code") == DELETION_PENDING:
+            pending_id = result.get("operation_id")
+            if isinstance(pending_id, str) and _DELETION_REQUEST_ID.fullmatch(pending_id):
+                payload[DELETION_REQUEST_ID_KEY] = pending_id
+        payload["attempt"] = attempt
         try:
             create_one_shot_schedule(
                 name=expiry_retry_schedule_name(request_id, attempt),
                 delay_seconds=EXPIRY_RETRY_DELAYS_SECONDS[attempt - 1],
                 target_arn=arn,
                 scheduler_role_arn=os.environ["SCHEDULER_ROLE_ARN"],
-                payload={**event, "attempt": attempt},
+                payload=payload,
                 caller="expiry_retry",
             )
         except Exception as error:
@@ -979,17 +1313,84 @@ def lambda_handler(event: dict, context) -> dict:
         )
         return True
 
-    try:
-        covering = _covering_grant(
-            event,
-            request_before,
+    def sweep_redrive_failed(*, error_code=None, exception_class=None):
+        logger.error(
+            "%s provider=%s account_id=%s error_code=%s exception_class=%s",
+            SWEEP_REDRIVE_FAILED_EVENT,
+            cloud_provider,
+            account_id,
+            error_code,
+            exception_class,
+        )
+        _record_expiry_failed(
             request_id=request_id,
-            user_email=user_email,
+            cloud_provider=cloud_provider,
             account_id=account_id,
             role_name=role_name,
-            cloud_provider=cloud_provider,
-            fail_closed=retry_attempt is not None,
+            expires_at=expires_at,
+            trigger="sweep_expiry",
+            error_code=error_code,
+            exception_class=exception_class,
         )
+        return {"statusCode": 500, "body": "revocation failed"}
+
+    if is_sweep:
+        snapshot = _provider_snapshot_kwargs(event, request_before)
+        try:
+            coverage = classify_coverage(
+                request_id=request_id,
+                user_email=user_email,
+                account_id=account_id,
+                permission=role_name,
+                cloud_provider=cloud_provider,
+                expires_at=expires_at,
+                provider_principal_id=snapshot.get("provider_principal_id"),
+                provider_permission_id=snapshot.get("provider_permission_id"),
+            )
+        except Exception as error:
+            return sweep_redrive_failed(exception_class=type(error).__name__)
+        if coverage.kind == "unknown":
+            logger.warning(
+                "sweep.coverage_unknown provider=%s account_id=%s; no action taken", cloud_provider, account_id
+            )
+            return {"statusCode": 200, "body": "coverage_unknown"}
+        sweep_covering = coverage.covering if coverage.kind == "covered" else None
+
+    try:
+        covering = (
+            sweep_covering
+            if is_sweep
+            else _covering_grant(
+                event,
+                request_before,
+                request_id=request_id,
+                user_email=user_email,
+                account_id=account_id,
+                role_name=role_name,
+                cloud_provider=cloud_provider,
+                fail_closed=retry_attempt is not None,
+                hold_on_truncation=is_enabled(COVERAGE_TRUNCATION_HOLDS_FLAG),
+            )
+        )
+    except CoverageTruncated:
+        # Only reached with the flag ON. The walk cannot prove no later grant needs this assignment, so
+        # the delete is held: first fire schedules the retry ladder, otherwise it pages. Never silent.
+        logger.error(
+            "%s provider=%s account_id=%s attempt=%s",
+            COVERAGE_HOLD_EVENT,
+            cloud_provider,
+            account_id,
+            retry_attempt if retry_attempt is not None else 0,
+        )
+        # A stale-fenced fire would only schedule a retry that exits "stale" with no delete and no page.
+        if (
+            retry_attempt is None
+            and not _retry_would_exit_stale(request_before, schedule_name, expires_at)
+            and schedule_expiry_retry(1)
+        ):
+            return {"statusCode": 202, "body": "retry_scheduled"}
+        _alert_expiry_delete_failed(**alert_identity, exception_class="CoverageTruncated")
+        return {"statusCode": 500, "body": "revocation failed"}
     except Exception as error:
         if retry_attempt is None:
             logger.error(
@@ -1002,18 +1403,37 @@ def lambda_handler(event: dict, context) -> dict:
             logger.warning("expiry_retry.coverage_probe_failed exception_class=%s", type(error).__name__)
             _alert_expiry_delete_failed(**alert_identity, exception_class=type(error).__name__)
             return {"statusCode": 500, "body": "revocation failed"}
-    if retry_attempt is not None and covering is None:
+    # A `failed` shared-membership row that kept its revoke schedule fires it once with no retry
+    # attempt. That is live with the keep-schedule flag OFF too: OCI lane rows, reclaimed rows that
+    # failed before the grant, and stale sandbox rows all keep their schedule. An identical grant
+    # still in flight may have just created the assignment this fire would delete (I3). This guard
+    # defers ONLY on a positively found live sibling; every other outcome deletes, as before it.
+    # A stale-fenced fire never defers: its retry would exit "stale" silently, so it takes the stale path.
+    first_fire_guard = (
+        retry_attempt is None
+        and _kept_schedule_failed_row(request_before)
+        and not _event_is_stale(request_before, schedule_name, expires_at)
+    )
+    if (retry_attempt is not None or first_fire_guard) and covering is None:
         try:
             sibling = transient_identical_sibling(request_before)
         except Exception as error:
             logger.warning("expiry_retry.sibling_probe_failed exception_class=%s", type(error).__name__)
-            _alert_expiry_delete_failed(**alert_identity, exception_class=type(error).__name__)
-            return {"statusCode": 500, "body": "revocation failed"}
+            if not first_fire_guard:
+                _alert_expiry_delete_failed(**alert_identity, exception_class=type(error).__name__)
+                return {"statusCode": 500, "body": "revocation failed"}
+            logger.warning("kept_schedule.sibling_probe_failed; revoking as before")
+            sibling = None
         if sibling is not None:
-            if retry_attempt < 3 and schedule_expiry_retry(retry_attempt + 1):
-                return {"statusCode": 202, "body": "retry_scheduled"}
-            _alert_expiry_delete_failed(**alert_identity, retries_exhausted=retry_attempt >= 3)
-            return {"statusCode": 500, "body": "revocation failed"}
+            if first_fire_guard:
+                if schedule_expiry_retry(1):
+                    return {"statusCode": 202, "body": "retry_scheduled"}
+                logger.warning("kept_schedule.sibling_defer_unavailable; revoking as before")
+            else:
+                if retry_attempt < 3 and schedule_expiry_retry(retry_attempt + 1):
+                    return {"statusCode": 202, "body": "retry_scheduled"}
+                _alert_expiry_delete_failed(**alert_identity, retries_exhausted=retry_attempt >= 3)
+                return {"statusCode": 500, "body": "revocation failed"}
     # A pool-account row's removal is a message on its account's group: this Lambda is not that group's
     # single writer. Placed after the coverage and sibling probes, so a row a current-lease row still
     # covers keeps today's local-expiry path.
@@ -1038,9 +1458,13 @@ def lambda_handler(event: dict, context) -> dict:
                 # A grant still being made keeps its reconciliation step below (it marks the expiry due and
                 # queues the reconciliation); the queued retire defers on the row until the grant settles.
                 queued_for_pool = True
-        except _PoolCheckUnreadable:
+        except _PoolCheckUnreadable as error:
+            if is_sweep:
+                return sweep_redrive_failed(exception_class=type(error).__name__)
             raise  # marked and alerted already (R5-20); the schedule retries
         except (Transient, RuntimeError) as error:
+            if is_sweep:
+                return sweep_redrive_failed(exception_class=type(error).__name__)
             _alert_queue_failure_once(request_id, account_id, error)
             # The failure is returned to the scheduler (the invocation fails) so the one-shot schedule retries.
             # Never an inline delete: that would be a second writer. Convergence closes the account at lease end.
@@ -1053,10 +1477,44 @@ def lambda_handler(event: dict, context) -> dict:
         try:
             provider = get_provider(cloud_provider)
         except Exception as error:
+            if is_sweep:
+                return sweep_redrive_failed(exception_class=type(error).__name__)
             _alert_expiry_delete_failed(**alert_identity, exception_class=type(error).__name__)
             return {"statusCode": 500, "body": "revocation failed"}
         result = None
         delete_error = None
+        recheck_id = event.get(DELETION_REQUEST_ID_KEY)
+        recheck_status = None
+        if (
+            retry_attempt is not None
+            and isinstance(recheck_id, str)
+            and _DELETION_REQUEST_ID.fullmatch(recheck_id)
+            and get_provider_entry(cloud_provider).family == "aws"
+            and is_enabled(AWS_CONFIRM_DELETION_FLAG)
+        ):
+            try:
+                recheck_status = provider.poll_assignment_deletion(recheck_id, timeout_seconds=0)
+            except Exception as error:
+                logger.warning("expiry_retry.deletion_recheck_failed exception_class=%s", type(error).__name__)
+            if recheck_status == "SUCCEEDED":
+                # The id came from the event: AWS's SUCCEEDED proves nothing about THIS grant until the
+                # assignment itself is seen absent. Anything but an exact False falls through to the delete.
+                try:
+                    snapshot = _provider_snapshot_kwargs(event, request_before)
+                    verification = provider.verify_role_assignment(
+                        account_id=account_id,
+                        provider_principal_id=snapshot.get("provider_principal_id"),
+                        provider_permission_id=snapshot.get("provider_permission_id"),
+                        client=provider._get_confirm_sso_admin_client(),
+                    )
+                except Exception as error:
+                    logger.warning("expiry_retry.deletion_recheck_failed exception_class=%s", type(error).__name__)
+                    verification = None
+                if verification == {"verified": False}:
+                    result = {"success": True, "error": None}
+                    provider_revoke = "deletion_confirmed"
+            elif recheck_status == "IN_PROGRESS":
+                result = {"success": False, "error": None, "error_code": DELETION_PENDING, "operation_id": recheck_id}
         try:
             expiry_client = None
             if is_lane_provider(cloud_provider):
@@ -1064,18 +1522,19 @@ def lambda_handler(event: dict, context) -> dict:
                     expiry_client = _get_slack_client()
                 except Exception as error:
                     logger.error("expiry.slack_client_failed exception_class=%s", type(error).__name__)
-            result = lane_end.revoke_with_bookkeeping(
-                cloud_provider,
-                request_id if is_lane_provider(cloud_provider) else None,
-                lambda: provider.revoke_role(
-                    user_email,
-                    account_id,
-                    role_name,
-                    **_provider_snapshot_kwargs(event, request_before),
-                    **({"request_id": request_id} if is_lane_provider(cloud_provider) else {}),
-                ),
-                client=expiry_client,
-            )
+            if result is None:
+                result = lane_end.revoke_with_bookkeeping(
+                    cloud_provider,
+                    request_id if is_lane_provider(cloud_provider) else None,
+                    lambda: provider.revoke_role(
+                        user_email,
+                        account_id,
+                        role_name,
+                        **_provider_snapshot_kwargs(event, request_before),
+                        **({"request_id": request_id} if is_lane_provider(cloud_provider) else {}),
+                    ),
+                    client=expiry_client,
+                )
         except Exception as error:
             delete_error = error
         if delete_error is not None or not isinstance(result, dict) or result.get("success") is not True:
@@ -1088,7 +1547,18 @@ def lambda_handler(event: dict, context) -> dict:
                 result=result,
             )
             if reason is None:
-                if retry_attempt is None and retry_enabled and schedule_expiry_retry(1, result):
+                if is_sweep:
+                    return sweep_redrive_failed(
+                        error_code=_safe_error_code(result),
+                        exception_class=type(delete_error).__name__ if delete_error is not None else None,
+                    )
+                # A retry of a stale or closed fire would exit "stale" with no delete and no page: page now.
+                if (
+                    retry_attempt is None
+                    and retry_enabled
+                    and not _retry_would_exit_stale(request_before, schedule_name, expires_at)
+                    and schedule_expiry_retry(1, result)
+                ):
                     return {"statusCode": 202, "body": "retry_scheduled"}
                 if retry_attempt is not None and retry_attempt < 3 and schedule_expiry_retry(retry_attempt + 1, result):
                     return {"statusCode": 202, "body": "retry_scheduled"}
@@ -1133,9 +1603,13 @@ def lambda_handler(event: dict, context) -> dict:
     try:
         request = get_access_request(request_id, consistent=True)
     except Exception as error:
-        logger.error(
-            "Post-revocation request read failed (exception_class=%s)",
-            type(error).__name__,
+        _alert_expiry_status_write_failed(
+            stage="post_revoke_read",
+            request_id=request_id,
+            account_id=account_id,
+            cloud_provider=cloud_provider,
+            expires_at=expires_at,
+            error=error,
         )
         return {"statusCode": 500, "body": "status update failed"}
 
@@ -1199,9 +1673,13 @@ def lambda_handler(event: dict, context) -> dict:
                 expires_at=expires_at,
             )
         except Exception as error:
-            logger.error(
-                "Pending grant expiry write was ambiguous (exception_class=%s)",
-                type(error).__name__,
+            _alert_expiry_status_write_failed(
+                stage="pending_mark",
+                request_id=request_id,
+                account_id=account_id,
+                cloud_provider=cloud_provider,
+                expires_at=expires_at,
+                error=error,
             )
             return {"statusCode": 500, "body": "status update failed"}
 
@@ -1210,9 +1688,13 @@ def lambda_handler(event: dict, context) -> dict:
         try:
             request = get_access_request(request_id, consistent=True)
         except Exception as error:
-            logger.error(
-                "Pending grant expiry verification failed (exception_class=%s)",
-                type(error).__name__,
+            _alert_expiry_status_write_failed(
+                stage="pending_reread",
+                request_id=request_id,
+                account_id=account_id,
+                cloud_provider=cloud_provider,
+                expires_at=expires_at,
+                error=error,
             )
             return {"statusCode": 500, "body": "status update failed"}
 
@@ -1249,9 +1731,13 @@ def lambda_handler(event: dict, context) -> dict:
             expires_at=expires_at,
         )
     except Exception as error:
-        logger.error(
-            "Scheduled expiry write was ambiguous (exception_class=%s)",
-            type(error).__name__,
+        _alert_expiry_status_write_failed(
+            stage="expire_write",
+            request_id=request_id,
+            account_id=account_id,
+            cloud_provider=cloud_provider,
+            expires_at=expires_at,
+            error=error,
         )
         return {"statusCode": 500, "body": "status update failed"}
     if not expired:
@@ -1271,7 +1757,7 @@ def lambda_handler(event: dict, context) -> dict:
         details = {
             "account_id": account_id,
             "role": role_name,
-            "trigger": "scheduled_expiry",
+            "trigger": "sweep_expiry" if is_sweep else "scheduled_expiry",
             "duration_hours": duration_hours,
         }
         if covering is not None:

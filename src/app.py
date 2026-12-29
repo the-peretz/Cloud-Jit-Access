@@ -29,8 +29,11 @@ from src.handlers.agent_confirmation import (
 )
 from src.handlers.commands import handle_cloudaccess_command
 from src.handlers.modals import (
+    handle_permission_options,
     ack_account_select,
     handle_account_select_lazy,
+    PROVIDER_GROUP_CALLBACK_ID,
+    handle_provider_group_submission,
     handle_system_select_submission,
     handle_details_submission,
     handle_details_submission_lazy,
@@ -226,6 +229,7 @@ def _get_app() -> App:
     app.use(_bound_listener_client)
     app.command("/cloudaccess")(handle_cloudaccess_command)
     app.view("system_select_modal")(handle_system_select_submission)
+    app.view(PROVIDER_GROUP_CALLBACK_ID)(handle_provider_group_submission)
     app.view("details_submit_modal")(
         ack=handle_details_submission,
         lazy=[handle_details_submission_lazy],
@@ -244,6 +248,7 @@ def _get_app() -> App:
     app.action("agent_admin_approve")(ack=ack_agent_action, lazy=[handle_agent_admin_action])
     app.action("agent_admin_deny")(ack=ack_agent_action, lazy=[handle_agent_admin_action])
     app.options("account_select")(handle_account_options)
+    app.options("permission_select")(handle_permission_options)
     app.action("account_select")(ack=ack_account_select, lazy=[handle_account_select_lazy])
     # The GitHub repository picker. A distinct action_id, and therefore a
     # distinct listener -- see handlers.options.handle_repository_options.
@@ -384,10 +389,14 @@ MANIFEST = EntrypointManifest(
         "provider.aws_gov",
         "provider.oci",
         "provider.gcp",
+        "provider.azure_primary",
+        "provider.azure_dev",
+        "provider.azure_research",
         "requests.replace_automated_pending",
         "requests.refuse_recent_identical_grant",
         "revoke.tencent_absent_codes",
         "revoke.alicloud_exact_absent_codes",
+        "revoke.aws_confirm_deletion",
         "grants.keep_schedule_on_decline",
         "grants.create_conflict_retry",
         "grants.refuse_permanent_roles",

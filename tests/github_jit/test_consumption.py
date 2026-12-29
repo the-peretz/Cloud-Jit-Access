@@ -579,6 +579,87 @@ def test_an_envelope_naming_an_intent_that_does_not_exist_is_refused(harness):
     assert raised.value.reason == "unknown_intent"
 
 
+def _count_begin_operation(harness, monkeypatch):
+    calls = []
+    real = harness.entitlements.begin_operation
+
+    def spy(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(harness.entitlements, "begin_operation", spy)
+    return calls
+
+
+def test_an_envelope_whose_org_differs_from_the_intent_is_refused(harness, monkeypatch):
+    """Cross-tenant: a validly signed envelope naming org B must not be
+    consumed against a stored intent in org A."""
+    import dataclasses
+
+    from src.github_jit.authority import AuthorityRefused
+
+    intent = harness.intent()
+    harness.approve(intent)
+    issued = harness.issue(dataclasses.replace(intent, organization_id="100000002"))
+    begins = _count_begin_operation(harness, monkeypatch)
+
+    with pytest.raises(AuthorityRefused) as raised:
+        harness.consume(issued.token)
+
+    assert raised.value.reason == "authorization_organization_mismatch"
+    assert begins == []
+    assert harness.entitlements.read_operation_for_action(intent.entitlement_key()) is None
+
+
+def test_admit_organization_refuses_before_the_claim(harness, monkeypatch):
+    from src.github_jit.authority import AuthorityRefused, consume_authorization
+
+    intent = harness.intent()
+    harness.approve(intent)
+    issued = harness.issue(intent)
+    begins = _count_begin_operation(harness, monkeypatch)
+    asked = []
+
+    def admit(organization_id):
+        asked.append(organization_id)
+        return "organization_paused"
+
+    with pytest.raises(AuthorityRefused) as raised:
+        consume_authorization(
+            issued.token,
+            verifier=harness.verifier,
+            authority_store=harness.store,
+            entitlement_store=harness.entitlements,
+            now=NOW,
+            lease_owner="worker-1",
+            lease_expires_at=NOW + timedelta(seconds=40),
+            admit_organization=admit,
+        )
+
+    assert raised.value.reason == "organization_paused"
+    assert asked == [ORG_ID]
+    assert begins == []
+
+
+def test_admit_organization_returning_none_lets_the_claim_through(harness):
+    from src.github_jit.authority import consume_authorization
+
+    intent = harness.intent()
+    harness.approve(intent)
+    issued = harness.issue(intent)
+    claim = consume_authorization(
+        issued.token,
+        verifier=harness.verifier,
+        authority_store=harness.store,
+        entitlement_store=harness.entitlements,
+        now=NOW,
+        lease_owner="worker-1",
+        lease_expires_at=NOW + timedelta(seconds=40),
+        admit_organization=lambda organization_id: None,
+    )
+    assert claim.entitlement_key == intent.entitlement_key()
+
+
 # ---------------------------------------------------------------------------
 # The envelope is validated BEFORE any state is read
 # ---------------------------------------------------------------------------

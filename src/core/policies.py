@@ -21,7 +21,11 @@ stops there -- there is no "most specific wins" or "deny beats allow" tiebreak
 once a rule matches, only document order.
 If no rule matches, ``default_action`` decides: it is not a fallback branch
 bolted onto the walk, it is the LAST rule, always present, and always
-consulted exactly once the walk falls off the end.
+consulted exactly once the walk falls off the end. The exceptions: a
+``github-team`` request, or one for a rule-timed Azure role, that matches no
+rule is always denied. A wildcard ``allow``/``require_approval`` rule covers
+neither: it must name ``github-team``, or name both the Azure provider and the
+role. Wildcard denies still apply.
 
 **Every rule resolves to one of three actions:** ``"allow"``, ``"deny"``, or
 ``"require_approval"`` (approval routing is a separate, downstream concern --
@@ -76,19 +80,24 @@ decides.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from uuid import uuid4
 
 from src.core import policy_store
+from src.core.azure import AZURE_PROVIDERS, RULE_TIMED_ROLES
+from src.core.duration_bounds import MAX_ACTION_DURATION_HOURS
 from src.core.errors import PolicyViolation
 from src.core.policy_store import (  # noqa: F401  (patched by name in tests)
     get_ruleset,
     get_scim_group_ids,
     get_scim_user_by_email,
 )
+from src.core.provider_catalog import GITHUB_TEAM_RULE_PROVIDER
 
 logger = logging.getLogger(__name__)
 
@@ -100,18 +109,36 @@ SCIM_ID_PATTERN = re.compile(
 )
 
 RULESET_KEY = "ruleset"
+#: DynamoDB refuses an item over 400 KB with a ValidationException (a 500). The cap leaves
+#: headroom for the difference between this JSON measure and DynamoDB's own item size.
+MAX_RULESET_DOCUMENT_BYTES = 300_000
+_VOLATILE_DOCUMENT_KEYS = ("updated_at", "updated_by", "version")
+_VOLATILE_RULE_KEYS = ("created_at", "updated_at", "updated_by")
 WILDCARD = "*"
 RULE_ACTIONS = ("allow", "require_approval", "deny")
 DEFAULT_ACTIONS = ("allow", "deny")
 _EMAIL_SHAPE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_TEAM_ACCOUNT_ID = re.compile(r"[1-9][0-9]*")  # use with fullmatch
+_TEAM_PERMISSION = "member"
 
 
 @dataclass(frozen=True)
 class RuleDecision:
-    """One evaluated outcome. ``rule_id`` is None when default_action decided."""
+    """One evaluated outcome. ``rule_id`` is None when no rule matched: default_action decided, or the
+    request was denied regardless of it (a ``github-team`` request is always denied then)."""
 
     action: str
     rule_id: str | None
+    azure_max_hours: int | None = None
+
+
+def _azure_hours(value) -> int | None:
+    if isinstance(value, Decimal):
+        if not value.is_finite() or value != value.to_integral_value():
+            return None
+    elif isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return int(value) if 1 <= value <= MAX_ACTION_DURATION_HOURS else None
 
 
 def _clean_str_list(value) -> list[str] | None:
@@ -124,6 +151,17 @@ def _clean_str_list(value) -> list[str] | None:
             return None
         cleaned.append(entry.strip())
     return cleaned
+
+
+def _validate_team_rule(rule: dict, where: str) -> None:
+    """The extra shape of a rule that names ``github-team``, on the values :func:`evaluate_ruleset` reads."""
+    if _clean_str_list(rule["providers"]) != [GITHUB_TEAM_RULE_PROVIDER]:
+        raise ValueError(f"{where}.providers must be [{GITHUB_TEAM_RULE_PROVIDER!r}] alone for a team rule")
+    accounts = _clean_str_list(rule["accounts"])
+    if accounts != [WILDCARD] and not all(_TEAM_ACCOUNT_ID.fullmatch(account) for account in accounts):
+        raise ValueError(f"{where}.accounts must be [{WILDCARD!r}] or numeric team ids for a team rule")
+    if _clean_str_list(rule["permissions"]) not in ([_TEAM_PERMISSION], [WILDCARD]):
+        raise ValueError(f"{where}.permissions must be [{_TEAM_PERMISSION!r}] or [{WILDCARD!r}] for a team rule")
 
 
 def validate_ruleset(default_action, rules, *, live_group_ids: set[str] | None = None) -> None:
@@ -164,10 +202,27 @@ def validate_ruleset(default_action, rules, *, live_group_ids: set[str] | None =
                 raise ValueError(f"{where}.{field} must be a non-empty list of non-empty strings")
             if WILDCARD in values and values != [WILDCARD]:
                 raise ValueError(f"{where}.{field} may be [{WILDCARD!r}] or concrete values, never a mix")
+        if GITHUB_TEAM_RULE_PROVIDER in _clean_str_list(rule["providers"]):
+            _validate_team_rule(rule, where)
+        timed = (
+            rule["action"] != "deny"
+            and bool(set(_clean_str_list(rule["providers"])) & AZURE_PROVIDERS)
+            and bool(set(_clean_str_list(rule["permissions"])) & RULE_TIMED_ROLES)
+        )
+        if timed and _azure_hours(rule.get("azure_max_hours")) is None:
+            raise ValueError(
+                f"{where}.azure_max_hours must be a positive whole number up to {MAX_ACTION_DURATION_HOURS}"
+            )
+        if not timed and "azure_max_hours" in rule:
+            raise ValueError(f"{where}.azure_max_hours requires a named, rule-timed Azure permission")
         principal = rule.get("principal")
         if not isinstance(principal, dict):
             raise ValueError(f"{where}.principal must be an object")
         everyone = principal.get("everyone") is True
+        try:
+            rule_group_ids(principal)
+        except ValueError as exc:
+            raise ValueError(f"{where}.{exc}") from None
         groups = principal.get("groups") or []
         users = principal.get("users") or []
         if everyone and (groups or users):
@@ -175,9 +230,10 @@ def validate_ruleset(default_action, rules, *, live_group_ids: set[str] | None =
         if not everyone and not groups and not users:
             raise ValueError(f"{where}.principal must name everyone, groups, or users")
         for group_id in groups:
-            if not isinstance(group_id, str) or not SCIM_ID_PATTERN.match(group_id.strip()):
+            cleaned_id = normalise_group_id(group_id)
+            if cleaned_id is None or not SCIM_ID_PATTERN.match(cleaned_id):
                 raise ValueError(f"{where}.principal.groups must contain SCIM group ids (scim_id), never display names")
-            if live_group_ids is not None and group_id.strip() not in live_group_ids:
+            if live_group_ids is not None and cleaned_id not in live_group_ids:
                 raise ValueError(f"{where}.principal.groups: {group_id!r} does not exist")
         for user in users:
             if not isinstance(user, str) or not _EMAIL_SHAPE.match(user.strip()):
@@ -246,7 +302,7 @@ def _principal_matches(rule: dict, normalized_email, group_ids, live_group_ids: 
         return everyone and rule.get("action") == "deny"
     if everyone:
         return True
-    groups = {g.strip() for g in (principal.get("groups") or []) if isinstance(g, str) and g.strip()}
+    groups = rule_group_ids(principal)
     if group_ids & (groups & live_group_ids):
         return True
     users = {u.strip().lower() for u in (principal.get("users") or []) if isinstance(u, str) and u.strip()}
@@ -264,7 +320,8 @@ def evaluate_ruleset(
     permission: str,
     agent_initiated: bool = False,
 ) -> RuleDecision:
-    """Walk the ordered rules top-down; FIRST full match wins; else default.
+    """Walk the ordered rules top-down; FIRST full match wins; else default
+    (a ``github-team`` request with no match is always denied).
 
     PURE -- every read (the document, the requester's groups, the live group
     set) happens in the caller, which is what lets the migration script replay
@@ -313,6 +370,7 @@ def evaluate_ruleset(
     """
     if not isinstance(agent_initiated, bool):
         raise ValueError("agent_initiated must be a boolean")
+    timed = provider in AZURE_PROVIDERS and permission in RULE_TIMED_ROLES
     normalized = _normalize_email(email)
     account = account_id.strip() if isinstance(account_id, str) and account_id.strip() else None
     for index, rule in enumerate(ruleset.get("rules") or []):
@@ -349,7 +407,23 @@ def evaluate_ruleset(
             continue
         if not _principal_matches(rule, normalized, group_ids, live_group_ids):
             continue
+        # A team is opened only by a rule that names the type; wildcard denies still apply.
+        if provider == GITHUB_TEAM_RULE_PROVIDER and rule_action != "deny" and provider not in providers:
+            continue
+        if timed and rule_action != "deny":
+            # Broad existing grants must never opt anyone into new privileges.
+            # Wildcard denials still take effect in their original order.
+            if WILDCARD in providers or WILDCARD in permissions:
+                continue
+            hours = _azure_hours(rule.get("azure_max_hours"))
+            if hours is None:
+                return RuleDecision(action="deny", rule_id=rule_id)
+            return RuleDecision(action=rule_action, rule_id=rule_id, azure_max_hours=hours)
         return RuleDecision(action=rule_action, rule_id=rule_id)
+    if timed:
+        return RuleDecision(action="deny", rule_id=None)
+    if provider == GITHUB_TEAM_RULE_PROVIDER:
+        return RuleDecision(action="deny", rule_id=None)
     default = ruleset.get("default_action")
     return RuleDecision(action=default if default in DEFAULT_ACTIONS else "deny", rule_id=None)
 
@@ -380,6 +454,89 @@ def _user_group_ids_strict(email) -> set[str] | None:
     if user.get("active") is not True:
         return None
     return {group_id for group_id in (user.get("group_ids") or []) if isinstance(group_id, str) and group_id}
+
+
+def normalise_group_id(value: object) -> str | None:
+    """The one definition of a rule's group id: the stripped string, or None if it is not a non-empty string.
+
+    Shared by the evaluator, the validator, the keyed live lookup and admin authoring. They MUST agree: a
+    lookup that asks for an unstripped id never finds the group the evaluator then matches on its stripped
+    form, so a padded id in a DENY rule would silently stop denying.
+    """
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def rule_group_ids(principal: object) -> set[str]:
+    """The normalised group ids a rule's principal names: THE one reader of ``principal.groups``.
+
+    Used by the evaluator, the group-scoped gate and :func:`named_group_ids`, so what is looked up is
+    exactly what is matched. A list, tuple, set or frozenset of strings (DynamoDB returns a String Set as a
+    ``set``) gives the stripped, non-empty ids; absent or None gives the empty set. ANY other shape (dict,
+    bare str, number) or a non-string member raises ValueError: the walk then refuses, which is the same
+    fail-closed class as an unreadable document. A rule is never skipped and never allowed because its
+    groups could not be read.
+    """
+    if not isinstance(principal, dict):
+        return set()
+    groups = principal.get("groups")
+    if groups is None:
+        return set()
+    if not isinstance(groups, (list, tuple, set, frozenset)):
+        raise ValueError("principal.groups must be a list of group ids")
+    ids: set[str] = set()
+    for member in groups:
+        if not isinstance(member, str):
+            raise ValueError("principal.groups must contain only strings")
+        cleaned = normalise_group_id(member)
+        if cleaned is not None:
+            ids.add(cleaned)
+    return ids
+
+
+def _rule_group_ids_logged(rule: dict, principal: dict) -> set[str]:
+    """:func:`rule_group_ids`, logging a fixed token with the rule id only (no group ids) when it refuses."""
+    try:
+        return rule_group_ids(principal)
+    except ValueError:
+        rule_id = rule.get("rule_id")
+        logger.error(
+            "cloud_access.ruleset.malformed_rule rule_id=%s", rule_id if isinstance(rule_id, str) else "unknown"
+        )
+        raise
+
+
+def named_group_ids(rules: object) -> set[str]:
+    """Every non-empty group id named by ``principal.groups`` across the rules.
+
+    Raises ValueError for an ENABLED rule whose ``principal.groups`` has a shape
+    :func:`rule_group_ids` refuses, so a malformed document fails the whole
+    evaluation closed instead of dropping the group from the lookup (which
+    would skip a DENY), logging ``cloud_access.ruleset.malformed_rule
+    rule_id=<id>`` (the id only). A DISABLED rule (``enabled is False``, the
+    evaluator's own test) takes no part in evaluation and never refuses. A
+    non-list ``rules`` or a non-dict rule/principal is left to the evaluator's
+    own structural checks.
+    """
+    named: set[str] = set()
+    if not isinstance(rules, list):
+        return named
+    for rule in rules:
+        principal = rule.get("principal") if isinstance(rule, dict) else None
+        if not isinstance(principal, dict):
+            continue
+        if rule.get("enabled") is False:
+            # A disabled rule takes no part in evaluation (the walk skips it), so malformed groups on
+            # it must not refuse every request; well-formed ids are still collected for authoring.
+            try:
+                named |= rule_group_ids(principal)
+            except ValueError:
+                pass
+            continue
+        named |= _rule_group_ids_logged(rule, principal)
+    return named
 
 
 class RulesetSnapshot:
@@ -426,7 +583,7 @@ class RulesetSnapshot:
             raise self._live_error
         if self._live is None:
             try:
-                self._live = get_scim_group_ids()
+                self._live = get_scim_group_ids(named_group_ids(self.ruleset.get("rules")))
             except Exception as error:
                 self._live_error = error
                 raise
@@ -473,7 +630,7 @@ def _any_enabled_rule_names_groups(ruleset: dict) -> bool:
         if not isinstance(rule, dict) or rule.get("enabled") is not True:
             continue
         principal = rule.get("principal")
-        if isinstance(principal, dict) and (principal.get("groups") or []):
+        if isinstance(principal, dict) and _rule_group_ids_logged(rule, principal):
             return True
     return False
 
@@ -725,6 +882,23 @@ def save_ruleset(
     return item
 
 
+def ruleset_document_bytes(document: dict, *, content_only: bool = False) -> int:
+    """Compact UTF-8 JSON size of a ruleset document.
+
+    ``content_only`` drops the stamps every build rewrites (``updated_at``/``updated_by``/
+    ``version``, and per rule ``created_at``/``updated_at``/``updated_by``), so an edit by an
+    admin with a longer email cannot measure as growth.
+    """
+    if content_only:
+        document = {k: v for k, v in document.items() if k not in _VOLATILE_DOCUMENT_KEYS}
+        if isinstance(document.get("rules"), list):
+            document["rules"] = [
+                {k: v for k, v in rule.items() if k not in _VOLATILE_RULE_KEYS} if isinstance(rule, dict) else rule
+                for rule in document["rules"]
+            ]
+    return len(json.dumps(document, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8"))
+
+
 def build_ruleset_document(
     default_action: str,
     rules: list[dict],
@@ -768,7 +942,7 @@ def build_ruleset_document(
         entry["updated_by"] = updated_by
         stamped.append(entry)
     validate_ruleset(default_action, stamped, live_group_ids=live_group_ids)
-    return {
+    result = {
         "policy_id": RULESET_KEY,
         "version": (expected_version or 0) + 1,
         "default_action": default_action,
@@ -776,3 +950,13 @@ def build_ruleset_document(
         "updated_at": now,
         "updated_by": updated_by,
     }
+    new_full = ruleset_document_bytes(result)
+    logger.info("ruleset.document_bytes=%d version=%d", new_full, result["version"])
+    # Only GROWTH past the cap is refused: an admin must always be able to shrink an oversize ruleset.
+    if new_full > MAX_RULESET_DOCUMENT_BYTES:
+        old_content = ruleset_document_bytes(current, content_only=True) if current else 0
+        if ruleset_document_bytes(result, content_only=True) > old_content:
+            raise ValueError(
+                f"ruleset is too large ({new_full} bytes; limit {MAX_RULESET_DOCUMENT_BYTES}); remove or merge rules"
+            )
+    return result

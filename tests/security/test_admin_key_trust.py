@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import boto3
@@ -54,6 +55,7 @@ def test_public_forgery_cannot_author_configuration(stores):
             "salt": key.salt,
             "hashed_secret": key.hashed_secret,
             "owner_email": "admin@example.com",
+            "created_at": datetime.now(timezone.utc).isoformat(),
             "scopes": ["requests:read", "config:write"],
             "first_party": True,
             "revoked": False,
@@ -91,6 +93,7 @@ def test_public_shadow_cannot_override_protected_revocation(stores):
         "salt": key.salt,
         "hashed_secret": key.hashed_secret,
         "owner_email": "admin@example.com",
+        "created_at": datetime.now(timezone.utc).isoformat(),
         "scopes": ["config:write"],
         "first_party": True,
     }

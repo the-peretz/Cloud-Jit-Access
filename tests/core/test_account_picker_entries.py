@@ -77,8 +77,12 @@ def test_permanent_role_sets_the_marker_and_does_not_exclude():
     ]
     result = classify_rows([_account(account_id="1", roles=roles)], "aws")
     assert len(result.entries) == 1
-    assert result.entries[0].permanent is True
+    # Mixed catalog: the account stays offered (only its permanent role is refused), so no marker.
+    assert result.entries[0].permanent is False
     assert result.excluded == {}
+
+    only_permanent = classify_rows([_account(account_id="3", roles=[{"name": "Admin", "time_limited": False}])], "aws")
+    assert only_permanent.entries[0].permanent is True
 
     timed = classify_rows([_account(account_id="2")], "aws")
     assert timed.entries[0].permanent is False

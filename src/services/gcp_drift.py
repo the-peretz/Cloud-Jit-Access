@@ -197,13 +197,22 @@ def _send(client, reason: str, headline: str, lines: list[str]) -> bool:
 
 def run(*, client, now: datetime) -> dict:
     """One drift comparison. Never sends a write to Google."""
-    result = {"provider": PROVIDER_ID, "complete": False, "read": 0, "found": 0, "resolved": 0}
+    result = {
+        "provider": PROVIDER_ID,
+        "complete": False,
+        "read": 0,
+        "found": 0,
+        "resolved": 0,
+        "open": 0,
+        "not_running": False,
+        "budget_exhausted": False,
+    }
     deadline_ms = int(time.time() * 1000) + lane_drift.DRIFT_RUN_SECONDS * 1000
     try:
         previous = _previous(lane_drift.load_state(PROVIDER_ID))
     except Exception as error:
         logger.error("gcp_drift.state_read_failed exception_class=%s", type(error).__name__)
-        return result
+        return {**result, "not_running": True}
 
     try:
         live_rows, live_ok = lane_cleanup.iter_lane_live_rows(
@@ -215,7 +224,7 @@ def run(*, client, now: datetime) -> dict:
         ended_rows, ended_ok = _ended_rows((now - LOOKBACK).isoformat(), deadline_ms)
     except Exception as error:
         logger.error("gcp_drift.rows_failed exception_class=%s", type(error).__name__)
-        return result
+        return {**result, "not_running": True}
     walk_ok = live_ok and ended_ok
 
     by_project: dict[str, dict[str, object]] = {}
@@ -246,6 +255,7 @@ def run(*, client, now: datetime) -> dict:
     found: set[str] = set()
     resolved: set[str] = set()
     read = 0
+    attempted = 0
     try:
         provider = get_provider(PROVIDER_ID) if order else None
     except Exception as error:
@@ -254,6 +264,7 @@ def run(*, client, now: datetime) -> dict:
     for name in order:
         if _expired(deadline_ms):
             break
+        attempted += 1
         try:
             entries = provider.list_entries(name, deadline_ms=deadline_ms)
             if not isinstance(entries, list):
@@ -275,7 +286,31 @@ def run(*, client, now: datetime) -> dict:
     not_running = stale or empty_runs >= EMPTY_RUNS_ALERT
     not_running_alerted = previous["not_running_alerted"] and not_running
     complete = walk_ok and read == len(scope)
-    result.update(complete=complete, read=read, found=len(found), resolved=len(resolved))
+    budget_exhausted = walk_ok and attempted < len(order)
+    stalest_age_s = max(
+        (int((now - (body["last_ok"] or body["first_seen"])).total_seconds()) for body in projects.values()),
+        default=0,
+    )
+    logger.info(
+        "gcp_drift.coverage scope=%d read=%d attempted=%d budget_exhausted=%s stalest_age_s=%d",
+        len(scope),
+        read,
+        attempted,
+        "true" if budget_exhausted else "false",
+        stalest_age_s,
+    )
+    open_keys = set(found)
+    for body in projects.values():
+        open_keys |= body["alerted"]
+    result.update(
+        complete=complete,
+        read=read,
+        found=len(found),
+        resolved=len(resolved),
+        open=len(open_keys),
+        not_running=not_running,
+        budget_exhausted=budget_exhausted,
+    )
 
     generation = previous["generation"] + 1
     try:
@@ -284,10 +319,26 @@ def run(*, client, now: datetime) -> dict:
         )
     except Exception as error:
         logger.error("gcp_drift.state_write_failed exception_class=%s", type(error).__name__)
-        return {**result, "complete": False, "found": 0, "resolved": 0}
+        return {
+            **result,
+            "complete": False,
+            "found": 0,
+            "resolved": 0,
+            "open": 0,
+            "not_running": True,
+            "budget_exhausted": False,
+        }
     if not written:
         logger.warning("gcp_drift.state_write_refused")
-        return {**result, "complete": False, "found": 0, "resolved": 0}
+        return {
+            **result,
+            "complete": False,
+            "found": 0,
+            "resolved": 0,
+            "open": 0,
+            "not_running": True,
+            "budget_exhausted": False,
+        }
 
     delivered_found = bool(found) and _send(
         client,

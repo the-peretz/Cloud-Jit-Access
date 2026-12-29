@@ -158,7 +158,14 @@ MANIFEST = EntrypointManifest(
         "SSM_TENCENT_SECRET_KEY",
     ),
     required_protected_docs=(),
-    flags_read=("provider.aws_gov", "provider.oci", "provider.gcp"),
+    flags_read=(
+        "provider.aws_gov",
+        "provider.oci",
+        "provider.gcp",
+        "provider.azure_primary",
+        "provider.azure_dev",
+        "provider.azure_research",
+    ),
 )
 
 

@@ -399,6 +399,9 @@ def _create_and_verify(
     return arn, recovered
 
 
+#: For the team grant worker, which schedules its own payload under its own name.
+create_and_verify_schedule = _create_and_verify
+
 __all__ = [
     "EXPIRY_PAYLOAD_SCHEMA_VERSION",
     "DeadlineNotAnchored",
@@ -408,6 +411,7 @@ __all__ = [
     "IntentNotAuthorized",
     "ScheduleMismatch",
     "SchedulingError",
+    "create_and_verify_schedule",
     "expiry_schedule_name",
     "read_reservation_for_action",
     "reserve_expiry_delivery",

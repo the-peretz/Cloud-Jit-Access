@@ -5,6 +5,9 @@ import os
 from src.core.flags import is_enabled
 from src.core.provider_catalog import (
     AWS_GOV_FLAG,
+    AZURE_PRIMARY_FLAG,
+    AZURE_DEV_FLAG,
+    AZURE_RESEARCH_FLAG,
     GCP_FLAG,
     OCI_FLAG,
     ProviderEntry,
@@ -25,6 +28,9 @@ from src.core.provider_catalog import (
 
 __all__ = [
     "AWS_GOV_FLAG",
+    "AZURE_PRIMARY_FLAG",
+    "AZURE_DEV_FLAG",
+    "AZURE_RESEARCH_FLAG",
     "GCP_FLAG",
     "OCI_FLAG",
     "ProviderEntry",
@@ -66,7 +72,35 @@ def _gcp_enabled() -> bool:
     return is_enabled(_GCP_FLAG_NAME)
 
 
-_FLAG_READERS = {AWS_GOV_FLAG: _aws_gov_enabled, OCI_FLAG: _oci_enabled, GCP_FLAG: _gcp_enabled}
+_AZURE_PRIMARY_FLAG_NAME = "provider.azure_primary"
+
+
+def _azure_primary_enabled() -> bool:
+    return is_enabled(_AZURE_PRIMARY_FLAG_NAME)
+
+
+_AZURE_DEV_FLAG_NAME = "provider.azure_dev"
+
+
+def _azure_dev_enabled() -> bool:
+    return is_enabled(_AZURE_DEV_FLAG_NAME)
+
+
+_AZURE_RESEARCH_FLAG_NAME = "provider.azure_research"
+
+
+def _azure_research_enabled() -> bool:
+    return is_enabled(_AZURE_RESEARCH_FLAG_NAME)
+
+
+_FLAG_READERS = {
+    AWS_GOV_FLAG: _aws_gov_enabled,
+    OCI_FLAG: _oci_enabled,
+    AZURE_PRIMARY_FLAG: _azure_primary_enabled,
+    AZURE_DEV_FLAG: _azure_dev_enabled,
+    AZURE_RESEARCH_FLAG: _azure_research_enabled,
+    GCP_FLAG: _gcp_enabled,
+}
 
 
 def is_enabled_entry(entry: ProviderEntry) -> bool:

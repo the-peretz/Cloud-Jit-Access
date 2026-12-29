@@ -110,6 +110,12 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from src.security.decision_keys import (
+    DECISION_EVIDENCE_ID,
+    DECISION_KEY_PREFIX,  # noqa: F401 (re-export)
+    decision_replay_key,
+)
+
 if TYPE_CHECKING:
     from src.github_jit.authority_store import StoredIntent
     from src.security.deadline import Deadline
@@ -162,12 +168,6 @@ def lookup_approver_email(client: Any, slack_user_id: str) -> str | None:
 #: claim (M3). One constant so the five call sites cannot drift in wording.
 _BUSY_MESSAGE = "Busy, please click again."
 
-#: The replay/claim key. Action-agnostic: one DECISION per intent, ever.
-DECISION_KEY_PREFIX = "DECISION#"
-
-#: The evidence row's id under that intent, matching the key's granularity.
-DECISION_EVIDENCE_ID = "decision"
-
 
 def _decision_actions() -> frozenset:
     """The only two actions that may CONSUME the decision key.
@@ -201,10 +201,6 @@ def _approve_action():
     from src.security.evidence import Action
 
     return Action.APPROVE
-
-
-def decision_replay_key(intent_id: str) -> str:
-    return f"{DECISION_KEY_PREFIX}{intent_id}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -351,6 +347,7 @@ def dispatch_decision(
     whose own cost is not bounded per-call (P3/PF8): ``authorize_request`` and
     ``begin_claim``. ``None`` (every existing caller) skips both checks.
     """
+    from src.github_jit.authority_store import UnsupportedTargetKind
     from src.security.evidence import CanonicalizationError, EvidenceRejected, bind_action
     from src.security.slack_gateway import GatewayDenied
     from src.security.store import ClaimInProgress, CoCommitRejected
@@ -369,7 +366,14 @@ def dispatch_decision(
         raise DecisionRefused("not_a_decision", "this action is not an approval decision")
 
     # 1. The authority's OWN snapshot, read consistently. Never the requester's.
-    stored_intent = authority_store.read_intent_for_action(intent_id)
+    try:
+        stored_intent = authority_store.read_intent_for_action(intent_id)
+    except UnsupportedTargetKind as unsupported:
+        logger.warning("security.decision.unsupported_kind intent_id=%s", intent_id)
+        raise DecisionRefused(
+            "unsupported_request_kind",
+            "This request can't be decided right now. Nothing was recorded. Please try again later.",
+        ) from unsupported
     if stored_intent is None:
         logger.warning("security.decision.unknown_intent intent_id=%s", intent_id)
         raise DecisionRefused("unknown_intent", "this request is no longer available")
@@ -443,9 +447,9 @@ def dispatch_decision(
     if bound.action == _approve_action():
         verify_not_requester = getattr(policy_authority, "verify_not_requester", None)
         if verify_not_requester is None:
-            from src.github_jit.self_approval import is_web_actor
+            from src.github_jit.requester_ids import is_email_actor
 
-            if is_web_actor(stored_intent.intent.actor_id):
+            if is_email_actor(stored_intent.intent.actor_id):
                 logger.warning("security.decision.approver_lookup_unwired intent_id=%s", intent_id)
                 raise DecisionRefused("busy", _BUSY_MESSAGE)
         else:
@@ -505,7 +509,13 @@ def dispatch_decision(
         if not allowed:
             reason = detail.get("reason") or "request_not_authorized"
             logger.warning("security.decision.request_refused reason=%s intent_id=%s", reason, intent_id)
-            raise DecisionRefused(reason, "this request is no longer authorized")
+            message = "this request is no longer authorized"
+            if reason == "team_unavailable":
+                from src.github_jit.team_models import TEAM_GONE, TEAM_LIST_UNAVAILABLE, TeamIntent
+
+                if isinstance(stored_intent.intent, TeamIntent):
+                    message = TEAM_GONE if detail.get("team_gone") else TEAM_LIST_UNAVAILABLE
+            raise DecisionRefused(reason, message)
         approved_detail = detail
 
     # 4c. READ PENDING (Task 12, §6.4a). An APPROVE arriving after the row's
@@ -659,14 +669,21 @@ def dispatch_decision(
     # through: "this decision is recorded" and "the PENDING row reflects it"
     # must share one atomic fate.
     from src.github_jit import pending as pending_mod
+    from src.github_jit.target_kinds import TEAM
+    from src.github_jit.team_models import TeamIntent
 
+    # A full-item write: a team row has to keep saying that it is one.
+    team = {"target_kind": TEAM} if isinstance(stored_intent.intent, TeamIntent) else {}
     if bound.action == _approve_action():
         transact_items.append(
             pending_mod.dispatch_put_on_approve(
                 authority_store.table_name,
                 intent_id,
                 now=now,
-                approval_deadline=pending_row["approval_deadline"] if pending_row else "",
+                # A row that already left the approval phase may have no
+                # deadline; the condition then refuses the write.
+                approval_deadline=(pending_row or {}).get("approval_deadline", ""),
+                **team,
             )
         )
     else:
@@ -677,6 +694,7 @@ def dispatch_decision(
                 now=now,
                 closed_reason="denied",
                 condition="deny",
+                **team,
             )
         )
 
@@ -881,9 +899,10 @@ class ApproverPolicy:
             compare it against the web approver's OWN email, symmetrically
             to what this method already does for the Slack-clicker case.
         """
-        from src.github_jit.self_approval import is_web_actor, norm_email, requester_emails
+        from src.github_jit.requester_ids import is_email_actor
+        from src.github_jit.self_approval import norm_email, requester_emails
 
-        if not is_web_actor(intent.actor_id):
+        if not is_email_actor(intent.actor_id):
             return None
 
         # Opus review I2: an UNVERIFIABLE requester -- `requester_emails`

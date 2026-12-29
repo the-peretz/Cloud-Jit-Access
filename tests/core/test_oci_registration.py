@@ -23,6 +23,7 @@ def test_every_family_outside_the_first_three_declares_a_lane():
 
 def test_oci_entry_shape_and_position():
     entry = all_providers()[4]
+    assert (entry.group, entry.group_label) == (None, None)
     assert entry is get("oci")
     assert (
         entry.id,

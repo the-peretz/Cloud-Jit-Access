@@ -61,7 +61,7 @@ def build_enqueue_client():
 class PropagatingLambdaLazyListenerRunner(LambdaLazyListenerRunner):
     """Preserve Lambda self-invocation while propagating lazy listener errors.
 
-    This matches the argument injection used by slack-bolt 1.21.3 without its
+    This matches the argument injection used by slack-bolt 1.31.0 without its
     ``build_runnable_function`` exception wrapper. The surrounding Bolt app
     converts the exception to a 500 response, which ``src.app.lambda_handler``
     turns into a failed async Lambda invocation for AWS retry/backoff.

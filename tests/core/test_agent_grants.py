@@ -184,11 +184,11 @@ class TestProviderAccountGuard:
         with (
             patch(
                 "src.core.agent_grants.get_account",
-                return_value={"account_id": "123456789012", "cloud_provider": "azure"},
+                return_value={"account_id": "123456789012", "cloud_provider": "il"},
             ),
             pytest.raises(PolicyViolation),
         ):
-            agent_grants.create_agent_request(**{**BASE, "provider": "azure"})
+            agent_grants.create_agent_request(**{**BASE, "provider": "il"})
 
     def test_scope_provider_disagreeing_with_the_claimed_provider_raises(self, fake_dynamo):
         """Task 21 fix: _validate_provider_for_account only checks `provider`

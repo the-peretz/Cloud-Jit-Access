@@ -15,7 +15,8 @@ RID = "0a1b2c3d-0000-4000-8000-000000000001"
 
 def test_gcp_entry_shape():
     entry = get("gcp")
-    assert all_providers()[-1] is entry
+    assert (entry.group, entry.group_label) == (None, None)
+    assert all_providers()[5] is entry
     assert (
         entry.id,
         entry.key,
