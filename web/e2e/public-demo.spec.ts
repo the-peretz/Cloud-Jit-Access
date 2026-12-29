@@ -65,7 +65,7 @@ test("mobile provider drilldown, search and access decisions", async ({
   await page.getByLabel("Toggle color theme").click();
   await page.getByText("7 days", { exact: true }).click();
   await expect(page.locator(".ring b")).toHaveText("190");
-  await page.locator(".legend button").last().click();
+  await page.locator(".legend button").filter({ hasText: "GitHub" }).click();
   await expect(page.getByLabel("Provider", { exact: true })).toHaveValue("6");
   await page.getByRole("searchbox").fill("missing");
   await expect(page.getByText(/No records match/)).toBeVisible();
@@ -199,4 +199,84 @@ test("mobile install guide keeps stable publication blocked after rehearsal", as
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(360);
+});
+
+test("Azure roles follow the subscription and stay bound through expiry", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 780 });
+  await page.getByText(/Request access/).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Provider and role").selectOption("Azure");
+  await dialog.getByLabel("Tenant").selectOption("azure-dev");
+  await dialog.getByLabel("Subscription").selectOption("Integration");
+  await dialog.getByLabel("Azure role").selectOption("Contributor");
+  await expect(dialog.getByLabel("Duration").locator("option")).toHaveText(["60 min"]);
+  await expect(dialog).toContainText("Human approval required");
+  expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await dialog.getByText(/Submit request/).click();
+  await dialog.getByText("Approve", { exact: true }).click();
+  await dialog.getByText("Simulate expiry").click();
+  for (const value of ["azure-dev", "Integration", "Contributor", "Expired · Timer"])
+    await expect(dialog).toContainText(value);
+  await dialog.getByText(/View audit log/).click();
+  await page.getByRole("searchbox").fill("Integration");
+  await page.locator("button.row").first().click();
+  await dialog.getByText("SIEM preview").click();
+  expect(JSON.parse(await dialog.locator("pre").innerText()).provider).toBe("azure-dev");
+});
+
+test("GitHub approval retains the second organization and repository", async ({
+  page,
+}) => {
+  await page.getByText(/Request access/).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Provider and role").selectOption("GitHub · Repository or team");
+  await dialog.getByLabel("Organization").selectOption("sample-labs");
+  await dialog.getByLabel("Repository", { exact: true }).selectOption("notebooks");
+  await dialog.getByLabel("Permission", { exact: true }).selectOption("triage");
+  await dialog.getByText(/Submit request/).click();
+  await expect(dialog).toContainText("sample-labs");
+  await expect(dialog).toContainText("notebooks");
+  await dialog.getByText("Approve", { exact: true }).click();
+  for (const value of ["Active grant", "sample-labs", "notebooks", "triage"])
+    await expect(dialog).toContainText(value);
+});
+
+test("GitHub scopes repositories by organization and teams by eligibility", async ({ page }) => {
+  await page.getByText(/Request access/).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Provider and role").selectOption({ index: 6 });
+  const org = dialog.getByLabel("Organization");
+  await org.selectOption("sample-labs");
+  await expect(dialog.getByLabel("Repository", { exact: true }).locator("option")).toHaveText(["models", "notebooks"]);
+  await expect(dialog.getByLabel("Access type").locator("option")).toHaveText(["Repository"]);
+  await org.selectOption("sample-platform");
+  await dialog.getByLabel("Access type").selectOption("Team");
+  await expect(dialog.getByLabel("Eligible team").locator("option")).toHaveText(["incident-response", "build-support"]);
+  await dialog.getByLabel("Eligible team").selectOption("build-support");
+  await dialog.getByText(/Submit request/).click();
+  await dialog.getByText("Approve", { exact: true }).click();
+  await expect(dialog).toContainText("sample-platform");
+  await expect(dialog).toContainText("build-support");
+  await expect(dialog).toContainText("member");
+  await dialog.getByText("Simulate expiry").click();
+  await expect(dialog).toContainText("Expired · Timer");
+});
+
+test("delegated API key editing and expiry are separate from audit read", async ({ page }) => {
+  await page.getByText("Console permissions").click();
+  const dialog = page.getByRole("dialog");
+  const issue = dialog.getByText("Issue sample key");
+  await expect(dialog.getByLabel("Permission", { exact: true })).toHaveValue("read");
+  await expect(issue).toBeDisabled();
+  await dialog.getByLabel("Console area").selectOption("API keys");
+  await expect(dialog.getByLabel("Permission", { exact: true })).toHaveValue("none");
+  await dialog.getByLabel("Permission", { exact: true }).selectOption("read");
+  await expect(issue).toBeDisabled();
+  await dialog.getByLabel("Permission", { exact: true }).selectOption("edit");
+  await issue.click();
+  await expect(dialog).toContainText("Active · requests:read");
+  await dialog.getByText("Advance 90 days").click();
+  await expect(dialog).toContainText("Expired · Access denied");
+  await dialog.getByLabel("Console area").selectOption("Audit");
+  await expect(dialog.getByLabel("Permission", { exact: true })).toHaveValue("read");
 });

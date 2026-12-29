@@ -7,6 +7,7 @@ const providers = [
   "Tencent",
   "Alibaba Cloud",
   "GitHub",
+  "Azure",
 ];
 const colors = [
   "#41cde9",
@@ -16,6 +17,7 @@ const colors = [
   "#669aff",
   "#f38098",
   "#b4c3dc",
+  "#4285ff",
 ];
 const roles = [
   "Incident reader",
@@ -24,7 +26,8 @@ const roles = [
   "DB operator",
   "Storage reader",
   "Cluster viewer",
-  "Repo maintainer",
+  "read",
+  "Reader",
 ];
 const people = [
   "Maya Chen",
@@ -37,7 +40,7 @@ const people = [
 ];
 const tabs = ["Overview", "Requests", "Active grants", "Audit log"];
 const descriptions = [
-  "Track temporary access across your cloud accounts and repositories.",
+  "Explore temporary access to cloud accounts, Azure subscriptions and GitHub repositories or teams.",
   "Select a request to review its justification and history.",
   "Review confirmed grants, simulate expiry or revoke access early.",
   "Select an event to inspect its redacted SIEM preview.",
@@ -94,6 +97,12 @@ function request(person, cloud, duration, reason, age = 0) {
     id: records.length + 1,
     person,
     cloud,
+    scope: providers[cloud] === "Azure"
+      ? { Tenant: "azure-primary", Subscription: "Platform" }
+      : providers[cloud] === "GitHub"
+        ? { Organization: "sample-platform", Repository: "gateway" }
+        : {},
+    role: roles[cloud],
     duration,
     reason,
     age,
@@ -111,13 +120,13 @@ function seed() {
   volume.forEach((n, day) => {
     for (let j = 0; j < n; j++) {
       const hash = (day * 37 + j * 13) % 100;
-      const cloud = [33, 55, 69, 81, 89, 95, 100].findIndex(
+      const cloud = [33, 55, 69, 81, 89, 93, 97, 100].findIndex(
         (end) => hash < end,
       );
       const r = request(
-        people[(day + j) % 7],
+        people[(day + j) % people.length],
         cloud,
-        durations[j % durations.length],
+        ["GitHub", "Azure"].includes(providers[cloud]) ? 60 : durations[j % durations.length],
         reasons[j % 3],
         29 - day,
       );
@@ -296,7 +305,8 @@ function list() {
     [
       r.person,
       providers[r.cloud],
-      roles[r.cloud],
+      r.role,
+      ...Object.values(r.scope),
       event.status,
       event.actor,
       action[event.status],
@@ -316,11 +326,11 @@ function list() {
       .map(({ r, event }) => {
         const name = audit ? event.actor : r.person;
         return `<button class="row" data-id="${r.id}" data-order="${event.order}">
-      <span class="person"><span class="avatar" style="--tone:${colors[r.id % 7]}">${name
+      <span class="person"><span class="avatar" style="--tone:${colors[r.id % colors.length]}">${name
         .split(" ")
         .map((s) => s[0])
         .join("")}</span><b>${name}</b></span>
-      <span>${dot(r.cloud)}</span><span>${audit ? "#" + r.id + " · " + r.person : roles[r.cloud]}</span>
+      <span>${dot(r.cloud)}</span><span>${audit ? "#" + r.id + " · " + r.person : r.role}</span>
       <span>${r.duration} min</span><span class="status" style="--tone:var(--${tones[event.status]})"><i></i>${audit ? action[event.status] : event.status}</span>
       <span>${date(r.age)}</span><span>›</span></button>`;
       })
@@ -392,6 +402,7 @@ function field(label, id, values) {
     ...values.map((value) => element("option", value)),
   );
   select.id = id;
+  select.setAttribute("aria-label", label);
   return element("label", label, select);
 }
 function tools(...buttons) {
@@ -405,48 +416,120 @@ function risk(duration) {
     ? "Human approval required · Sensitive requests over two hours bypass automatic approval."
     : "Try 240 min to trigger the sensitive request policy.";
 }
+const tenants = {
+  "azure-primary": { Platform: ["Reader"], Operations: ["Reader"] },
+  "azure-dev": { Sandbox: ["Reader"], Integration: ["Reader", "Contributor"] },
+  "azure-research": { Experiments: ["Reader"] },
+};
+const organizations = {
+  "sample-platform": {
+    repositories: ["gateway", "build-tools"],
+    teams: [
+      { name: "incident-response", repository: "gateway" },
+      { name: "build-support", repository: "build-tools" },
+    ],
+  },
+  "sample-labs": { repositories: ["models", "notebooks"], teams: [] },
+};
+
+// Rebuild dependent pickers on scope changes. Only the synthetic catalog
+// supplies values for a grant, including the role rendered in the table.
+function configureTarget(container, cloud, setDuration) {
+  container.replaceChildren();
+  const pick = (label, id, choices, update) => {
+    const wrapper = field(label, id, choices);
+    const select = wrapper.lastChild;
+    container.append(wrapper);
+    select.onchange = () => {
+      while (wrapper.nextSibling) wrapper.nextSibling.remove();
+      update(choices[select.selectedIndex]);
+    };
+    select.onchange();
+  };
+  if (providers[cloud] === "Azure") {
+    pick("Tenant", "tenant", Object.keys(tenants), (Tenant) => {
+      const subscriptions = tenants[Tenant];
+      pick("Subscription", "subscription", Object.keys(subscriptions), (Subscription) => {
+        pick("Azure role", "role", subscriptions[Subscription], (role) => {
+          setDuration({ Tenant, Subscription }, role, role === "Reader" ? [60, 120] : [60]);
+        });
+      });
+    });
+  } else if (providers[cloud] === "GitHub") {
+    pick("Organization", "organization", Object.keys(organizations), (Organization) => {
+      const { repositories, teams } = organizations[Organization];
+      const types = teams.length ? ["Repository", "Team"] : ["Repository"];
+      pick("Access type", "kind", types, (kind) => {
+        if (kind === "Team") {
+          pick("Eligible team", "team", teams.map(t => t.name), (Team) => {
+            const { repository } = teams.find(t => t.name === Team);
+            container.append(element("p", "Membership grants access to " + repository + "."));
+            setDuration({ Organization, Team, Repository: repository }, "member", [60]);
+          });
+        } else {
+          pick("Repository", "repository", repositories, (Repository) => {
+            pick("Permission", "permission", ["read", "triage", "write"], (role) => {
+              setDuration({ Organization, Repository }, role, [60, 120]);
+            });
+          });
+        }
+      });
+    });
+  } else setDuration({}, roles[cloud], durations);
+}
+function policy(scope, minutes) {
+  if (scope.Tenant)
+    return "Human approval required · Durations follow the selected Azure role limit.";
+  if (scope.Organization)
+    return "Human approval required · Only eligible targets are shown.";
+  return risk(minutes);
+}
 function create(tour) {
-  const notice = element("p", risk(30));
+  const notice = element("p");
   notice.className = "notice";
   notice.setAttribute("role", "status");
   const submit = element("button", "Submit request →");
   submit.id = "submit";
+  const scopeFields = element("div");
+  const durationField = element("div");
+  const target = field(
+    "Provider and role",
+    "target",
+    providers.map((name, i) =>
+      name === "Azure" ? name : name === "GitHub" ? "GitHub · Repository or team" : name + " · " + roles[i],
+    ),
+  );
+  target.lastChild.onchange = () => {
+    const cloud = target.lastChild.selectedIndex;
+    configureTarget(scopeFields, cloud, (scope, role, limits) => {
+      const duration = field("Duration", "duration", limits.map(n => n + " min"));
+      durationField.replaceChildren(duration);
+      const minutes = () => limits[duration.lastChild.selectedIndex];
+      duration.lastChild.onchange = () => {
+        notice.textContent = policy(scope, minutes());
+      };
+      duration.lastChild.onchange();
+      submit.onclick = () => {
+        const r = request("Alex Morgan", cloud, minutes(), reasons[$("#reason").selectedIndex]);
+        r.scope = scope;
+        r.role = role;
+        navigate(1);
+        details(r, tour);
+      };
+    });
+  };
+  target.lastChild.onchange();
   show(
     tour ? "Walkthrough · 1 of 4" : "Simulated request",
     "Request access",
-    element(
-      "p",
-      "As Alex Morgan, choose a temporary role. No account or credentials are needed.",
-    ),
-    field(
-      "Provider and role",
-      "target",
-      providers.map(
-        (v, i) => v + " · " + roles[i] + (i === 6 ? " (experimental)" : ""),
-      ),
-    ),
-    field(
-      "Duration",
-      "duration",
-      durations.map((minutes) => minutes + " min"),
-    ),
+    element("p", "As Alex Morgan, choose a cloud role, Azure subscription or GitHub repository or team."),
+    target,
+    scopeFields,
+    durationField,
     field("Justification", "reason", reasons),
     notice,
     tools(submit),
   );
-  $("#duration").onchange = (event) => {
-    notice.textContent = risk(parseInt(event.target.value, 10));
-  };
-  $("#submit").onclick = () => {
-    const r = request(
-      "Alex Morgan",
-      $("#target").selectedIndex,
-      durations[$("#duration").selectedIndex],
-      reasons[$("#reason").selectedIndex],
-    );
-    navigate(1);
-    details(r, tour);
-  };
 }
 function review(r, tour) {
   // This dataset models confirmed human grants only. GitHub is out of scope.
@@ -500,7 +583,7 @@ function preview(r, event) {
     event_id: event.id,
     event_time: siemTime(event.time),
     action: actions[event.status],
-    provider: ["aws", "gcp", "aws-gov", "oci", "tencent", "alicloud", "github"][
+    provider: r.scope.Tenant ?? ["aws", "gcp", "aws-gov", "oci", "tencent", "alicloud", "github"][
       r.cloud
     ],
   };
@@ -536,14 +619,16 @@ function details(r, tour = false, event = null) {
     tour ? "Walkthrough · " + step + " of 4" : "Request #" + r.id,
     r.status === "Active" ? "Active grant" : r.status,
     element("p", hint),
-    pending && r.duration > 120 ? element("b", risk(r.duration)) : "",
+    pending && (r.duration > 120 || r.scope.Tenant || r.scope.Organization)
+      ? element("b", policy(r.scope, r.duration)) : "",
     event ? preview(r, event) : "",
     line("Requester", r.person),
     line(
       "Provider",
-      providers[r.cloud] + (r.cloud === 6 ? " (experimental)" : ""),
+      providers[r.cloud] + (providers[r.cloud] === "GitHub" ? " (experimental)" : ""),
     ),
-    line("Role", roles[r.cloud]),
+    ...Object.entries(r.scope).map(([key, value]) => line(key, value)),
+    line("Role", r.role),
     line("Duration", r.duration + " min"),
     element("p", r.reason),
     element("b", "History · #" + r.id),
@@ -628,14 +713,14 @@ function release() {
   const checks = [
     "Protect main and verify offline checks and security review for the exact commit.",
     "Test fresh install, OIDC, SCIM and Slack decisions in isolation.",
-    "Verify expiry and early revocation directly at all seven providers.",
+    "Verify expiry and early revocation directly for every provider, including Azure tenants, GitHub repositories and teams.",
     "Rehearse recovery, rollback and teardown. Obtain independent review of the private report.",
   ].map(check);
   const status = element("p");
   status.setAttribute("role", "status");
   function update() {
     status.textContent =
-      checks.filter((c) => c.firstChild.checked).length + " of 4 rehearsed";
+      checks.filter((c) => c.firstChild.checked).length + " of " + checks.length + " rehearsed";
   }
   checks.forEach((c) => (c.onchange = update));
   update();
@@ -654,6 +739,76 @@ function release() {
     tools(back),
   );
 }
+function consolePermissions() {
+  const permissions = {
+    Audit: "read",
+    "API keys": "none",
+    Rules: "none",
+    "SCIM tokens": "none",
+    "Account sync": "none",
+    Workflows: "none",
+    Requests: "none",
+    Sandboxes: "none",
+  };
+  const area = field("Console area", "area", Object.keys(permissions));
+  const level = field("Permission", "level", ["none", "read", "edit"]);
+  const result = element("p");
+  result.setAttribute("role", "status");
+  const key = element("p");
+  key.className = "notice";
+  key.setAttribute("role", "status");
+  const issue = element("button", "Issue sample key");
+  const advance = element("button", "Advance 90 days");
+  let issued = false;
+  let expired = false;
+  function render() {
+    const name = area.lastChild.value;
+    const permission = permissions[name];
+    level.lastChild.value = permission;
+    result.textContent = name + " · " + {
+      none: "Access denied",
+      read: "View only",
+      edit: "View and edit",
+    }[permission];
+    const keys = permissions["API keys"];
+    issue.disabled = keys !== "edit" || issued;
+    advance.disabled = !issued;
+    key.textContent = keys === "none"
+      ? "API keys hidden · Select API keys and grant edit to issue a sample key."
+      : issued
+        ? "Active · requests:read · Expires in 90 days"
+        : expired
+          ? "Expired · Access denied"
+          : "No keys issued · Edit permission required to issue keys.";
+  }
+  area.lastChild.onchange = render;
+  level.lastChild.onchange = () => {
+    permissions[area.lastChild.value] = level.lastChild.value;
+    render();
+  };
+  issue.onclick = () => {
+    issued = true;
+    expired = false;
+    render();
+  };
+  advance.onclick = () => {
+    issued = false;
+    expired = true;
+    render();
+  };
+  render();
+  show(
+    "Delegation · Simulation only",
+    "Console permissions",
+    element("p", "Start with an auditor. Change one area at a time and test a sample key with the maximum 90-day lifetime. Closing resets this exercise."),
+    area,
+    level,
+    result,
+    key,
+    tools(advance, issue),
+  );
+}
+$("#permissions").onclick = consolePermissions;
 $("#guide").onclick = install;
 $("nav").innerHTML = tabs.map((t) => `<button>${t}</button>`).join("");
 document
