@@ -38,7 +38,7 @@ def test_codeql_reporting_only():
 
 def test_weekly_updates_cover_each_root():
     updates = config(GH / "dependabot.yml")["updates"]
-    expected = {("github-actions", "/"), ("docker", "/"), ("pip", "/"), ("npm", "/web")}
+    expected = {("github-actions", "/"), ("docker", "/"), ("docker", "/.github/scanner"), ("pip", "/"), ("npm", "/web")}
     expected.update(("terraform", "/" + str(p.parent.relative_to(ROOT)))
                     for p in (ROOT / "infrastructure").rglob("*.tf") if ".terraform" not in p.parts)
     for item in updates:

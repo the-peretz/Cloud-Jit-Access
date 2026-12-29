@@ -4,11 +4,8 @@ GHSA-6q48-6c7w-9gw2: certifi < 2026.10.19 ships that root (2026.10.18 dropped
 every emSign root, 2026.10.19 restored the unaffected ones).
 GHSA-hq85-5cpj-mr62: uv < 0.13.4 trusts it in its vendored bundle.
 
-Production was clean only because every build happened to resolve a fresh
-certifi and download a fresh uv. Neither was pinned, so a stale cache or an
-old tag would have shipped the root silently. These tests make the floor
-explicit: a floor (not an exact pin) for certifi so the bundle keeps getting
-new roots and revocations, and a fixed uv for the Dockerfile and for CI.
+The build checks the base image pip trust bundle before resolving wheels.
+Keep the certifi floor for application traffic and check any future CI uv setup.
 """
 
 import re
@@ -42,14 +39,12 @@ def test_requirements_floor_certifi_above_the_emsign_g3_advisory():
     )
 
 
-def test_dockerfile_installs_a_fixed_uv_above_the_emsign_g3_advisory():
-    sources = re.findall(r"^COPY\s+--from=(ghcr\.io/astral-sh/uv\S*)\s", DOCKERFILE.read_text(), flags=re.MULTILINE)
-
-    assert len(sources) == 1, f"expected exactly one uv COPY --from in the Dockerfile, found {sources!r}"
-    match = re.fullmatch(r"ghcr\.io/astral-sh/uv:(\d+\.\d+\.\d+)(@sha256:[0-9a-f]{64})?", sources[0])
-    assert match, f"uv must be a fixed X.Y.Z tag (not `latest` or a floating tag): {sources[0]!r}"
-    assert _version(match.group(1)) >= UV_FLOOR, f"uv {match.group(1)} < {UV_FLOOR} (GHSA-hq85-5cpj-mr62)"
-    assert match.group(2), f"pin the digest as well as the tag, a tag can be moved: {sources[0]!r}"
+def test_dockerfile_checks_the_installer_before_contacting_the_package_index():
+    text = DOCKERFILE.read_text()
+    assert "astral-sh/uv" not in text
+    assert text.index("from pip._vendor import certifi") < text.index("python -m pip install")
+    assert "certifi.__version__" in text and " < (2026, 10, 19)" in text
+    assert text.index("python -m pip check") < text.index("python -m pip uninstall")
 
 
 def test_every_setup_uv_step_pins_a_uv_above_the_emsign_g3_advisory():
@@ -76,4 +71,4 @@ def test_lambda_image_patches_amazon_linux_and_removes_vendored_build_tools():
     dockerfile = DOCKERFILE.read_text().replace("\\\n", " ")
     assert "FROM public.ecr.aws/lambda/python:3.15\n" in dockerfile
     assert re.search(r"^RUN dnf --releasever=latest upgrade -y\s+&& dnf clean all", dockerfile, re.MULTILINE)
-    assert re.search(r"uv pip install [^\n]+&& uv pip uninstall --system setuptools pip", dockerfile)
+    assert re.search(r"python -m pip install [^\n]+&& python -m pip uninstall -y setuptools pip", dockerfile)

@@ -16,11 +16,26 @@ Before any apply, you can return to the previous checkout and run `terraform ini
 
 The Python refresh (#25 and #27) updates boto3, the Alibaba Cloud SDKs, FastAPI, MCP and development tools, and raises the certifi floor to 2026.11.20. Install both requirements files together in a fresh environment and run `uv pip check` and the Python suite. Check the runtime image separately.
 
-**Blocked upgrade (#26)**. Keep cryptography 50.0.2 while alibabacloud-tea-openapi 0.4.9 requires cryptography below 51. Revisit 51.0.1 once the SDK permits it. Check for newer compatible patches and security advisories on every refresh. Resolve both requirements files together on Python 3.11 and 3.15. Run `python -m pip check` and `python -m pytest -q tests/terraform/test_toolchain_pinned.py` in each environment to verify the pin against the installed SDK’s active requirements.
+**Blocked upgrade (#26)**. Keep cryptography 50.0.2 while alibabacloud-tea-openapi 0.4.10 requires cryptography below 51. Revisit 51.0.1 once the SDK permits it. Check for newer compatible patches and security advisories on every refresh. Resolve both requirements files together on Python 3.11 and 3.15. Run `python -m pip check` and `python -m pytest -q tests/terraform/test_toolchain_pinned.py` in each environment to verify the pin against the installed SDK’s active requirements.
 
 The web refresh (#28–#32) updates the UI dependencies, Tailwind, Testing Library, jest-dom, jsdom and Vite. Run `npm ci --strict-peer-deps`, `npm audit`, `npm run lint`, `npm run build` and `npm run test:run -- --maxWorkers=1` from `web/` before the browser checks.
 
-The web root runs TypeScript 7.1.2 with `tsc -b` (#31). The private `lint` workspace uses TypeScript 5.9.3 because typescript-eslint 8.78.0 requires the JavaScript API below 6.1. Keep one lockfile in `web/`. When updating lint dependencies, use `npm install --workspace lint --install-strategy=nested --strict-peer-deps` from `web/`. Check `npm ls typescript` to confirm the parser, plugin and `ts-api-utils` all resolve 5.9.3. The latter declares a broad peer range and can load the wrong API if hoisted. Remove the workspace once the full lint stack supports TypeScript 7 and the strict install, lint and build pass together.
+The web root runs TypeScript 7.1.2 with `tsc -b` (#31). The private `lint` workspace uses TypeScript 5.9.3 because typescript-eslint 8.79.0 requires the JavaScript API below 6.1. Keep one lockfile in `web/`. When updating lint dependencies, use `npm install --workspace lint --install-strategy=nested --strict-peer-deps` from `web/`. Check `npm ls typescript` to confirm the parser, plugin and `ts-api-utils` all resolve 5.9.3. The latter declares a broad peer range and can load the wrong API if hoisted. Remove the workspace once the full lint stack supports TypeScript 7 and the strict install, lint and build pass together.
+
+### Check the runtime and infrastructure tools
+
+On a Linux x86-64 runner with Docker, build and scan the same image locally before publishing it.
+
+```bash
+sha=$(git rev-parse HEAD)
+docker build --platform linux/amd64 --provenance=false --build-arg GIT_SHA="$sha" -t "lambda:sha-$sha" .
+python3 -m scripts.image_smoke run "lambda:sha-$sha"
+bash scripts/scan-runtime.sh "lambda:sha-$sha"
+```
+
+The scan reports all severities and fails on high or critical findings. The image workflow runs it before requesting AWS credentials. Review lower-severity findings as well. Repeat the scan when the base image or vulnerability database changes.
+
+Scan the Terraform CLI, each unpacked provider and CI scanners separately with `trivy rootfs --scanners vuln --ignorefile /dev/null <directory>`. Record the platform, binary version, affected component, advisory and available fixes. A clean Lambda scan covers only the contents of that image.
 
 ## Prepare a release
 
