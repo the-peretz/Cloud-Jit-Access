@@ -172,7 +172,7 @@ def test_lazy_handler_owns_view_update():
     client.views_update.assert_called_once()
 
 
-def test_pick_caps_permission_options_at_100_and_logs_total(monkeypatch):
+def test_external_permission_picker_limits_results_to_100_and_finds_later_matches(monkeypatch):
     monkeypatch.setenv("FLAG_SLACK_ACCOUNT_SCOPED_PERMISSION_PICKER", "true")
     names = [f"Permission{i:03}" for i in range(101)]
     client = MagicMock()

@@ -342,12 +342,13 @@ def test_resolve_by_ts_works_for_teams(harness):
 
 
 @pytest.mark.parametrize("refusing", ["store", "unwired"])
-def test_repost_checks_before_releasing(harness, refusing):
+def test_repost_checks_before_releasing(harness, refusing, caplog):
     key = _unresolved(harness)
     harness.slack.script["history"] = [_landed()]
     before, calls = harness.replay.read_claim(key), len(harness.slack.calls)
     changes = {"authority_store": harness.store()} if refusing == "store" else {"read_team_grant": None}
     deps = harness.deps(**changes)
+    caplog.clear()
 
     assert authorize_repost(INTENT_ID, deps) == "unsupported"
     assert resolve_unresolved_by_ts(INTENT_ID, "555.000001", deps) == "unsupported"
@@ -355,6 +356,8 @@ def test_repost_checks_before_releasing(harness, refusing):
     assert harness.replay.read_claim(key) == before
     assert len(harness.slack.calls) == calls
     assert run_followup(INTENT_ID, deps) == {"status": "unsupported_kind"}
+    assert caplog.messages.count("github_jit.followup.kind_unsupported") == 3
+    assert INTENT_ID not in caplog.text
 
 
 def test_the_snapshot_holds_the_grant(harness):

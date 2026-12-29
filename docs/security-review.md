@@ -2,7 +2,8 @@
 
 This review covers the supplied alert list. The changes below have local
 regression coverage. A fresh CodeQL run on the changed commit is still
-needed to confirm which alerts clear. No alerts were suppressed or dismissed.
+needed to confirm which alerts clear. No alerts were suppressed or dismissed
+in the original review of alerts 1–43.
 
 | Alerts | Change |
 | --- | --- |
@@ -50,3 +51,21 @@ or verify production KMS configuration.
   digests provide no confidentiality or independent authentication.
   Reopen if transport decoding, query normalization, signature coverage
   or verification order changes.
+
+## Follow-up review of alerts 46–49
+
+* **46 — Web submission replay.** Dismissed as a false positive for
+  password hashing. `src/app_identity_boundary.py:1592` fingerprints the
+  validated request body with SHA-256. After checking the actor,
+  `src/security/github_email_submit.py:608` compares that fingerprint with
+  the stored submission on replay. `tests/security/test_web_github_submit.py:247–264`
+  verifies that identical requests return HTTP 200 with the same request
+  ID and that changing the body under the same key returns HTTP 409.
+* **47 — Azure lane trust policy.** The role test in
+  `tests/terraform/test_azure_lane_terraform.py` matches the entire
+  principal assignment, including the quoted Lambda service name.
+  A hostname with an extra prefix or suffix fails the assertion.
+* **48–49 — Unsupported GitHub follow-up.** Both operator checks and the
+  worker in `src/security/github_followup.py` retain the warning event
+  and omit the intent ID. `tests/security/test_github_followup_teams.py`
+  checks the three warnings and the absence of the ID for both refusal paths.

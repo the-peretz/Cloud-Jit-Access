@@ -158,7 +158,7 @@ def test_lane_role_limits_policy_access_to_the_ruleset_version():
 
 def test_lane_role_is_assumed_by_lambda_only_and_has_no_attached_managed_policy():
     body = block(_clean()[FILE], "aws_iam_role", ROLE)
-    assert "lambda.amazonaws.com" in body
+    assert re.search(r'^\s*Principal\s*=\s*\{\s*Service\s*=\s*"lambda\.amazonaws\.com"\s*\}\s*$', body, re.MULTILINE)
     for text in _clean().values():
         assert not re.search(rf"aws_iam_role_policy_attachment[^}}]*aws_iam_role\.{ROLE}\b", text)
 

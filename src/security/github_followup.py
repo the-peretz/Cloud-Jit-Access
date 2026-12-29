@@ -1155,7 +1155,7 @@ def _is_unsupported_kind(intent_id: str, deps: FollowupDeps) -> bool:
     else:
         unsupported = stored is not None and isinstance(stored.intent, TeamIntent) and deps.read_team_grant is None
     if unsupported:
-        logger.warning("github_jit.followup.kind_unsupported intent_id=%s", intent_id)
+        logger.warning("github_jit.followup.kind_unsupported")
     return unsupported
 
 
@@ -1453,7 +1453,7 @@ def run_followup(intent_id: str, deps: FollowupDeps) -> dict:
     try:
         state = read_snapshot(intent_id, deps)
     except UnsupportedTargetKind:
-        logger.warning("github_jit.followup.kind_unsupported intent_id=%s", intent_id)
+        logger.warning("github_jit.followup.kind_unsupported")
         return {"status": "unsupported_kind"}
 
     resolve_approval_post(state, deps)

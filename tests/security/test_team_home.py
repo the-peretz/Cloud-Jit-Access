@@ -168,7 +168,7 @@ def test_a_kill_takes_effect_on_the_next_visit(stage):
     ],
     ids=["messages_tab", "direct_message", "url_verification", "broken_body"],
 )
-def test_other_events_are_forwarded(stage, monkeypatch, build):
+def test_url_verification_is_answered_locally_and_other_events_are_forwarded(stage, monkeypatch, build):
     event = build()
     # No other Slack event may cost a kill-switch read.
     monkeypatch.setattr(web_github, "team_requests_enabled", Mock(side_effect=AssertionError("flag read")))
