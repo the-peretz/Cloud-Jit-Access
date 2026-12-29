@@ -20,6 +20,10 @@ FLAGS = {
         "flag_revoke_alicloud_exact_absent_codes",
         {"src.app_revoke", "src.app", "src.api.handler"},
     ),
+    "revoke.aws_confirm_deletion": (
+        "flag_revoke_aws_confirm_deletion",
+        {"src.app_revoke", "src.app", "src.api.handler"},
+    ),
 }
 ENVIRONMENTS = {
     "src.app_revoke": ("lambda.tf", "revoke"),

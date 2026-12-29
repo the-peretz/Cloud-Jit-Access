@@ -18,6 +18,7 @@ prefixes whose environment reads are genuinely that entrypoint's own.
 from __future__ import annotations
 
 import ast
+from functools import lru_cache
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).parents[2]
@@ -46,6 +47,12 @@ def first_party_imports(tree: ast.AST) -> set[str]:
     return found
 
 
+@lru_cache(maxsize=512)
+def _module_imports(source: str) -> frozenset[str]:
+    """Reuse immutable import lists when several handlers share a module."""
+    return frozenset(first_party_imports(ast.parse(source)))
+
+
 def import_closure(handler_rel: str, scan_prefixes: tuple[str, ...]) -> tuple[set[str], set[str]]:
     """``(closure, scanned)`` for one handler.
 
@@ -63,7 +70,7 @@ def import_closure(handler_rel: str, scan_prefixes: tuple[str, ...]) -> tuple[se
         if not path.is_file():
             continue
         closure.add(rel)
-        for candidate in first_party_imports(ast.parse(path.read_text(), filename=str(path))):
+        for candidate in _module_imports(path.read_text()):
             if (SRC_DIR / candidate).is_file() and candidate not in closure:
                 frontier.append(candidate)
 

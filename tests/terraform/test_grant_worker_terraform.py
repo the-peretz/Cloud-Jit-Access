@@ -1,5 +1,4 @@
-"""Terraform invariants for the private grant worker (2026-09-01 minimal
-public-exposure reduction, spec step 2 and section 6).
+"""Terraform invariants for the private grant worker.
 
 Text assertions over the HCL, following tests/test_terraform_security.py's
 established pattern -- they run offline, with no AWS credentials, which is the
@@ -104,7 +103,7 @@ def test_the_grant_worker_function_exists_with_the_right_handler():
 
     assert 'command = ["src.app_grant_worker.lambda_handler"]' in block
     assert "aws_iam_role.grant_worker_exec.arn" in block
-    assert "reserved_concurrent_executions = 13" in block
+    assert "reserved_concurrent_executions = 25" in block
     # Plan 3 Task 6: terraform now owns the image (var.image_digest,
     # publish = true); ignore_changes on image_uri is gone -- see
     # tests/terraform/test_grant_worker_release.py for the replacement
@@ -264,10 +263,10 @@ def test_both_workers_get_the_grant_worker_and_revoke_function_names():
     main/main_live, never itself, so that self-invoke would always
     AccessDenied -- correctly, since a self-invoke grant is a
     reserved-concurrency deadlock hazard on a function whose
-    reserved_concurrent_executions=13 is its floor guarantee against being
+    reserved_concurrent_executions=25 is its floor guarantee against being
     starved by public traffic. The fix is omission, not a new grant.
 
-    LIVE-PLAN FINDING (2026-09-02): revoke's own REVOKE_LAMBDA_NAME assignment
+    Assigning the revoke function's name in its own environment
     (`REVOKE_LAMBDA_NAME = aws_lambda_function.revoke.function_name` inside
     aws_lambda_function.revoke's own environment block) is a terraform
     self-reference -- "Configuration for aws_lambda_function.revoke may not

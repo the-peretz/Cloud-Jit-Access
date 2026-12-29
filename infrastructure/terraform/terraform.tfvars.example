@@ -31,6 +31,9 @@ slack_workspace_id = "REPLACE_WITH_TEAM_ID"
 jit_providers                   = []
 flag_provider_grant_via_worker  = true
 flag_provider_revoke_via_worker = true
+# Fresh installs refuse permanent roles individually. Existing installations
+# should review their role catalogs before enabling this rollout flag.
+flag_grants_refuse_permanent_roles = true
 
 # Provision each executor first, then configure credentials or federation and
 # verify readiness before enabling requests. To stop new requests, disable
@@ -64,13 +67,35 @@ initial_access = {
 # Export TF_VAR_release_commit as the 40-character Git SHA used in the image.
 # For JumpCloud set mode = "jumpcloud" inside identity.
 # Experimental repository access. Start with grants and intake disabled.
-# github_app_id                     = "100001"
-# github_organization_id            = "100002"
-# github_organization_login         = "example-org"
-# github_installation_id            = "100003"
-# github_app_private_key_secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:example"
+# github_organizations = [{
+#   app_id                 = "100001"
+#   organization_id        = "100002"
+#   login                  = "example-org"
+#   installation_id        = "100003"
+#   private_key_secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:example-AbCdEf"
+# }]
+# github_team_organization_id = "100002"
+# github_blocked_team_ids     = ["100004"]
+# github_blocked_team_names   = { "100004" = "Protected" }
+# flag_github_jit_team_requests = false
 # flag_github_jit_workers_enabled   = true
 
 # Optional. Set exact organization issuers trusted to authenticate users.
 # Values list any additional trusted hosts for the provider's discovered endpoints.
 # console_oidc_issuers = { "https://identity.example.com" = [] }
+
+# Keep the executor, tenants and source domains during cleanup.
+# provision_azure_lane = true
+# azure_source_domains = ["users.example.com"]
+# azure_tenants = {
+#   azure-primary = {
+#     tenant_id   = "11111111-1111-1111-1111-111111111111"
+#     client_id   = "22222222-2222-2222-2222-222222222222"
+#     user_domain = "tenant.example.com"
+#   }
+# }
+# provider_settings = {
+#   azure_primary_role_ids    = "{\"Reader\":\"acdd72a7-3385-48ef-bd42-f606fba81ae7\"}"
+#   azure_primary_role_limits = "{\"Reader\":{\"max_hours\":1}}"
+# }
+# flag_provider_azure_primary = false

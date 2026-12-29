@@ -67,8 +67,8 @@ def _role_statements(role: str) -> list[str]:
     return out
 
 
-def test_the_lane_set_is_oci_and_gcp():
-    assert LANES == ["gcp", LANE]
+def test_the_lane_set_is_oci_gcp_and_azure():
+    assert LANES == ["azure", "gcp", LANE]
 
 
 def test_lane_function_shape():

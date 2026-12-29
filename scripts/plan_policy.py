@@ -182,6 +182,10 @@ GITHUB_WORKERS = frozenset(
         "broker_grant",
         "broker_revoke",
         "broker_sync",
+        "team_broker_grant",
+        "team_broker_revoke",
+        "team_grant_worker",
+        "team_revoke_worker",
     )
 )
 

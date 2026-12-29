@@ -309,6 +309,9 @@ def test_the_boundary_env_pin_covers_every_module_the_boundary_IMPORTS():
         # github_jit.web_boundary_deps(), which IS covered (its own env-var pin
         # is derived from its AST in tests/terraform/test_github_jit_web.py).
         "security/web_github.py",  # path predicate + payload shaping; no I/O
+        # Reads no env var and no table: every store, claim and seam arrives through
+        # EmailSubmitServices, resolved by the boundary (the same shape as github_followup.py).
+        "security/github_email_submit.py",
         "github_jit/projection.py",  # pure: "reads no store and can write nothing"
         # TASK 18a. The handler-wide deadline/ack-path clients: bounded
         # botocore Config objects and a monotonic clock, no table name or
@@ -332,6 +335,10 @@ def test_the_boundary_env_pin_covers_every_module_the_boundary_IMPORTS():
         # Console roles resolver: the store arrives from web_ingress._policy_authority(),
         # which IS listed and owns the POLICY_AUTHORITY_TABLE read; this module reads no env var.
         "security/console_roles.py",
+        # Stdlib-only logging filter (SCIM alarm-token neutraliser): no table, no env var.
+        "security/log_token_guard.py",
+        # Request-path helpers (route normalisation, canonical path): stdlib only, no table, no env var.
+        "security/web_request.py",
     }
 
     missing = sorted(relevant - listed - EXCLUDED)

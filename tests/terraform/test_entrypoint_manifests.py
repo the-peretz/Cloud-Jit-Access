@@ -39,6 +39,7 @@ table_env_vars docstring documents.
 """
 
 import ast
+from functools import cache
 
 import pytest
 
@@ -64,6 +65,7 @@ TERRAFORM_FUNCTIONS = {
     "src.app_identity_boundary": ("trusted_authority.tf", "slack_boundary"),
     "src.app_lane_oci": ("oci_lane.tf", "oci_lane"),
     "src.app_lane_gcp": ("gcp_lane.tf", "gcp_lane"),
+    "src.app_lane_azure": ("azure_lane.tf", "azure_lane"),
 }
 
 #: Set by the Lambda runtime itself, so it can never be missing and
@@ -93,6 +95,7 @@ SCAN_BOUNDARIES = {
     "src.app_identity_boundary": ("app_identity_boundary.py", ("core/", "security/")),
     "src.app_lane_oci": ("app_lane_oci.py", ("core/", "lanes/")),
     "src.app_lane_gcp": ("app_lane_gcp.py", ("core/", "lanes/")),
+    "src.app_lane_azure": ("app_lane_azure.py", ("core/", "lanes/")),
 }
 
 #: Leaf modules whose ``get_table_name(...)`` calls are followed via
@@ -131,7 +134,13 @@ NOT_REQUIRED = {
         # job. lambda.tf's own comment: "GITHUB_CATALOG_TABLE reappeared on
         # aws_lambda_function.main. That is still the wrong fix."
         # Only the trusted identity boundary handles console setup and OIDC exchange.
-        "CONSOLE_OIDC_PATH",
+        "GITHUB_REVOKE_QUEUE_URL",
+        "GITHUB_TEAM_ENTITLEMENTS_TABLE",
+        "GITHUB_TEAM_REVOKE_QUEUE_URL",
+        "OAUTH_CLIENTS_TABLE",
+        "OAUTH_FLOWS_TABLE",
+        "OAUTH_TOKENS_TABLE",
+        "TOKEN_FAMILY_TOMBSTONES_TABLE",
         "API_KEYS_TABLE",
         "AUDIT_LOG_TABLE",
         "EVIDENCE_REPLAY_TABLE",
@@ -139,17 +148,8 @@ NOT_REQUIRED = {
         "GITHUB_AUTHORITY_TABLE",
         "GITHUB_CATALOG_TABLE",
         "GITHUB_ENTITLEMENTS_TABLE",
-        "GITHUB_ORGANIZATION_ID",
-        "GITHUB_REVOKE_QUEUE_URL",
-        "SCIM_TOKENS_TABLE",
+        "GITHUB_ORGANIZATIONS",
         "WORKFLOWS_TABLE",
-        # OAuth lives on the API/boundary Lambdas (src/api/app.py's own
-        # comment: served by src/security/oauth_boundary.py in the trusted
-        # boundary, deliberately not mounted on the API Lambda either); main
-        # never mentions oauth at all.
-        "OAUTH_CLIENTS_TABLE",
-        "OAUTH_FLOWS_TABLE",
-        "OAUTH_TOKENS_TABLE",
         # security/*.py's POLICY_AUTHORITY_TABLE reads are for the admin
         # authoring/workflow surfaces the trusted boundary and API serve;
         # main imports those modules transitively but does not call them.
@@ -163,7 +163,6 @@ NOT_REQUIRED = {
         # import-reachable from main (core/grants.py, core/agent_grants.py
         # are both under core/) but neither function main calls.
         "GRANT_TOMBSTONES_TABLE",
-        "TOKEN_FAMILY_TOMBSTONES_TABLE",
     },
     "src.app_revoke": {
         # Same shared-module pattern as main: services/scim_deprovision.py's
@@ -171,12 +170,10 @@ NOT_REQUIRED = {
         # the ENQUEUE half is not -- REVOKE_LAMBDA_NAME is read by that
         # helper, not by anything app_revoke calls), OAuth tables (not this
         # Lambda's job at all).
-        "API_KEYS_TABLE",
         "OAUTH_CLIENTS_TABLE",
         "OAUTH_FLOWS_TABLE",
         "OAUTH_TOKENS_TABLE",
         "REVOKE_LAMBDA_NAME",
-        "SCIM_TOKENS_TABLE",
         "WORKFLOWS_TABLE",
         # Fix round 1: GRANT_TOMBSTONES_TABLE is reached only via
         # core/grants.py's revoke() / core/agent_grants.py's
@@ -236,11 +233,9 @@ NOT_REQUIRED = {
     # longer finds that name AT ALL for this worker -- there is nothing left
     # to exclude, so the entry is empty rather than stale.
     #
-    # Task 6 (readiness action) reopens this entry: src/core/readiness.py's
-    # _default_store() reads POLICY_AUTHORITY_TABLE, import-reachable via
-    # core/ (this entrypoint's scan prefix), but never called because
-    # app_grant_worker's own MANIFEST declares required_protected_docs=().
-    "src.app_grant_worker": {"POLICY_AUTHORITY_TABLE"},
+    # Azure grants use only the protected ruleset. The worker passes that document
+    # directly to the evaluator, never calling the imported public ruleset loader.
+    "src.app_grant_worker": {"ROLE_POLICIES_TABLE"},
     "src.app_identity_boundary": {
         # SLACK_USERS_TABLE, GRANT_TOMBSTONES_TABLE (route corrected in fix
         # round 4 -- the old text named a groups.py -> core/grants.py hop
@@ -283,6 +278,7 @@ NOT_REQUIRED = {
     "src.app_lane_oci": {"POLICY_AUTHORITY_TABLE"},
     # The Google lane's skeleton answers readiness only; the one derived name is the same readiness default store as above.
     "src.app_lane_gcp": {"POLICY_AUTHORITY_TABLE"},
+    "src.app_lane_azure": set(),
 }
 
 #: Reads that no file-scoped AST scan can find, hand-declared with the exact
@@ -334,17 +330,11 @@ NOT_DERIVABLE = {
         # This is a second, scan-invisible call site of an ALREADY-required
         # variable, not a new requirement -- there is nothing for this
         # dictionary to hand-declare.
-        "GITHUB_ORGANIZATION_ID": (
+        "GITHUB_ORGANIZATIONS": (
             "handlers/github_jit.py",
             "boundary_deps",
             (("app_identity_boundary.py", "boundary_deps"),),
-            "handle_repository_suggestion calls github_jit.boundary_deps(), which reads os.environ['GITHUB_ORGANIZATION_ID'] directly",
-        ),
-        "GITHUB_CATALOG_TABLE": (
-            "handlers/github_jit.py",
-            "boundary_deps",
-            (("app_identity_boundary.py", "boundary_deps"),),
-            "handle_repository_suggestion calls github_jit.boundary_deps(), which reads os.environ['GITHUB_CATALOG_TABLE'] directly",
+            "handle_repository_suggestion calls github_jit.boundary_deps(), which reads os.environ['GITHUB_ORGANIZATIONS'] directly",
         ),
         # src/config.py's _get_ssm_secret does
         # os.environ.get(param_name_env_var) -- a VARIABLE, not a string
@@ -714,6 +704,7 @@ CONSEQUENCE_A_BACKLOG: dict[str, frozenset[str]] = {
 }
 
 
+@cache
 def _derive(dotted: str) -> set[str]:
     """The full DERIVED requirement for one entrypoint: direct reads plus
     table names, over the scan boundary with the delegate leaf modules
@@ -803,6 +794,14 @@ def test_the_manifest_is_not_vacuous(dotted):
     manifest = all_manifests()[dotted]
 
     assert manifest.required_env, f"{dotted}'s manifest is empty -- derive it, do not ship a placeholder"
+
+
+def test_the_revoke_closure_reads_github_organizations():
+    """SCIM offboarding enumerates leases in every configured organization, so
+    the revoke Lambda's services/ scan must derive ``GITHUB_ORGANIZATIONS`` --
+    from a literal subscript, never an allowlist entry."""
+    assert "GITHUB_ORGANIZATIONS" in _derive("src.app_revoke")
+    assert "GITHUB_ORGANIZATIONS" in all_manifests()["src.app_revoke"].required_env
 
 
 @pytest.mark.parametrize("dotted", sorted(TERRAFORM_FUNCTIONS))

@@ -67,6 +67,7 @@ SHARED_IMAGE_FUNCTIONS = {
     "slack_boundary": "trusted_authority.tf",
     "oci_lane": "oci_lane.tf",
     "gcp_lane": "gcp_lane.tf",
+    "azure_lane": "azure_lane.tf",
 }
 
 #: The terraform variable name each flag drives, landed in Plan 4 Task 10
@@ -80,6 +81,20 @@ SHARED_IMAGE_FUNCTIONS = {
 #: any other source of truth -- this dict is what pins the naming the
 #: moment Plan 4 lands it.
 FUTURE_FLAG_VARIABLES = {
+    "provider.azure_primary": "flag_provider_azure_primary",
+    "provider.azure_dev": "flag_provider_azure_dev",
+    "provider.azure_research": "flag_provider_azure_research",
+    "lanes.gcp_prune_expired_bindings": "flag_lanes_gcp_prune_expired_bindings",
+    "revoke.aws_confirm_deletion": "flag_revoke_aws_confirm_deletion",
+    "revoke.expiry_sweep": "flag_revoke_expiry_sweep",
+    "revoke.expiry_sweep_auto_revoke": "flag_revoke_expiry_sweep_auto_revoke",
+    "revoke.coverage_truncation_holds": "flag_revoke_coverage_truncation_holds",
+    "agent_sessions.close_expired": "flag_agent_sessions_close_expired",
+    "api_keys.revoke_on_offboarding": "flag_api_keys_revoke_on_offboarding",
+    "github_jit.multi_org_picker": "flag_github_jit_multi_org_picker",
+    "github_jit.web_requests": "flag_github_jit_web_requests",
+    "github_jit.mcp_requests": "flag_github_jit_mcp_requests",
+    "github_jit.team_requests": "flag_github_jit_team_requests",
     "provider.revoke_via_worker": "flag_provider_revoke_via_worker",
     "provider.grant_via_worker": "flag_provider_grant_via_worker",
     "provider.aws_gov": "flag_provider_aws_gov",
@@ -386,7 +401,7 @@ def test_every_image_packaged_lambda_outside_github_jit_is_classified():
     correctly, but nothing would force a human to have DECIDED which side of
     the line it belongs on.
 
-    github_jit.tf's 8 functions are excluded with the same rationale
+    github_jit.tf's 12 functions are excluded with the same rationale
     SHARED_IMAGE_FUNCTIONS' own comment and test_every_lambda_invoker_names_
     an_alias's docstring already use: that lane is explicitly out of this
     plan's scope and disabled by default (github_jit_*_enabled = false in
@@ -711,7 +726,7 @@ def test_every_release_function_the_script_knows_is_a_deployment_group_key():
     # The lane's group is its own resource (deliberately not a release_functions entry, so the deploy hook can
     # never be granted the lane), so the map-key regex cannot see it. Its group name is the lane function's name
     # by reference, so resolve it through that function's literal function_name.
-    for lane in ("oci", "gcp"):
+    for lane in ("oci", "gcp", "azure"):
         lane_group = re.search(
             rf'resource\s+"aws_codedeploy_deployment_group"\s+"{lane}_lane"[\s\S]*?deployment_group_name\s*=\s*([^\n]+)',
             groups,

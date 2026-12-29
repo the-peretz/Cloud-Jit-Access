@@ -18,7 +18,7 @@ def test_intake_requires_opt_in_executor(provider):
     assert re.search(rf"condition\s*=\s*!var\.flag_provider_{provider}\s*\|\|\s*var\.{switch}\b", intake)
 
 
-@pytest.mark.parametrize("provider", ["oci", "gcp"])
+@pytest.mark.parametrize("provider", ["oci", "gcp", "azure"])
 def test_cleanup_resources_follow_provisioning_even_with_intake_disabled(provider):
     lane = f"{provider}_lane"
     resources = [

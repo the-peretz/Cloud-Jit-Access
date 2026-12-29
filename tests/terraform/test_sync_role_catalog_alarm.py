@@ -89,3 +89,10 @@ def test_namespace_and_metric_name_are_read_from_the_filter_attributes():
         r"namespace\s*=\s*aws_cloudwatch_log_metric_filter\.sync_role_catalog_problem\.metric_transformation\[0\]\.namespace",
         a,
     )
+
+
+def test_alarm_description_sends_ops_to_credentials_before_the_kill_switch():
+    desc = re.search(r'alarm_description\s*=\s*"(.*)"', _alarm()).group(1)
+
+    assert "sync-listing-failed" in desc and "credentials" in desc
+    assert "make kill FLAG=sync.provider_role_catalogs" in desc

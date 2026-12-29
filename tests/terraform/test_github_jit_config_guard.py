@@ -64,11 +64,29 @@ HOST_INPUTS = [
 # so the enabled-path tests cannot hand it "latest".
 VALID_DIGEST = "sha256:" + "0" * 64
 
+_ARN = "arn:aws:secretsmanager:us-east-1:123456789012:secret:github-app-key-AbCdEf"
+
+
+def _org(**overrides: str) -> dict[str, str]:
+    entry = {
+        "organization_id": "87654321",
+        "installation_id": "98765432",
+        "login": "example-org",
+        "app_id": "1234567",
+        "private_key_secret_arn": _ARN,
+    }
+    entry.update(overrides)
+    return entry
+
+
+def _hcl_list(entries: list[dict[str, str]]) -> str:
+    """HCL ``-var`` syntax for a list of objects."""
+    rendered = ",".join("{" + ",".join(f'{key}="{value}"' for key, value in entry.items()) + "}" for entry in entries)
+    return f"[{rendered}]"
+
+
 COMPLETE_CONFIG = {
-    "github_app_id": "1234567",
-    "github_organization_id": "87654321",
-    "github_organization_login": "example-org",
-    "github_app_private_key_secret_arn": ("arn:aws:secretsmanager:us-east-1:123456789012:secret:github-app-key-AbCdEf"),
+    "github_organizations": _hcl_list([_org()]),
     "image_digest": VALID_DIGEST,
 }
 
@@ -177,31 +195,87 @@ def test_enabling_any_flag_without_configuration_fails_plan(plan_dir: Path, flag
     result = _plan(plan_dir, **{flag: "true"})
     assert result.returncode != 0, f"enabling {flag} with no configuration was accepted:\n{result.stdout}"
     combined = result.stdout + result.stderr
-    for name in COMPLETE_CONFIG:
+    for name in ("github_organizations", "image_digest"):
         assert name in combined, f"the error message does not name {name}:\n{combined}"
 
 
-@pytest.mark.parametrize("omitted", sorted(COMPLETE_CONFIG))
+@pytest.mark.parametrize("emptied", ["<empty list>", "installation_id", "organization_id", "login", "app_id", "private_key_secret_arn"])
+@pytest.mark.parametrize(
+    "flag",
+    ["flag_github_jit_workers_enabled", "flag_github_jit_accept_requests", "flag_github_jit_grant_enabled"],
+)
 @requires_terraform
-def test_each_missing_value_alone_fails_plan(plan_dir: Path, omitted: str) -> None:
-    """Any ONE of the five missing is enough to fail, not just all five.
+def test_an_empty_list_or_any_empty_field_fails_plan(plan_dir: Path, flag: str, emptied: str) -> None:
+    """An empty list, or ONE empty field of ONE entry, is enough to fail.
 
-    The empty string is passed explicitly for the omitted key (and the digest
-    is dropped entirely, since its own validation rejects ""), so this proves
-    the guard checks each conjunct rather than, say, only the first.
+    An empty field is passed explicitly as "" in the second entry of an
+    otherwise valid two-entry list, so the guard must check every element and
+    every conjunct rather than, say, only the first entry.
     """
-    values = dict(COMPLETE_CONFIG)
-    if omitted == "image_digest":
-        del values[omitted]
+    if emptied == "<empty list>":
+        organizations = "[]"
     else:
-        values[omitted] = ""
-    result = _plan(plan_dir, flag_github_jit_workers_enabled="true", **values)
-    assert result.returncode != 0, f"omitting {omitted} was accepted:\n{result.stdout}"
+        second = _org(organization_id="11111111", installation_id="11111112", login="other-org")
+        second[emptied] = ""
+        organizations = _hcl_list([_org(), second])
+    result = _plan(plan_dir, **{flag: "true"}, github_organizations=organizations, image_digest=VALID_DIGEST)
+    assert result.returncode != 0, f"{flag} with {emptied} empty was accepted:\n{result.stdout}"
+    assert "github_organizations" in result.stdout + result.stderr
 
 
-# ---------------------------------------------------------------------------
-# Unconditional shape validations
-# ---------------------------------------------------------------------------
+@requires_terraform
+def test_enabling_a_flag_without_an_image_digest_fails_plan(plan_dir: Path) -> None:
+    """The digest conjunct is checked on its own, with a valid list."""
+    result = _plan(
+        plan_dir, flag_github_jit_workers_enabled="true", github_organizations=COMPLETE_CONFIG["github_organizations"]
+    )
+    assert result.returncode != 0, f"enabling without an image digest was accepted:\n{result.stdout}"
+    assert "image_digest" in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [_org(), _org(login="other-org", installation_id="11111112")],
+        [_org(), _org(organization_id="11111111", installation_id="11111112", login="EXAMPLE-ORG")],
+    ],
+    ids=["same-id", "same-login-different-case"],
+)
+@requires_terraform
+def test_duplicate_organization_ids_or_logins_are_rejected_even_while_inert(
+    plan_dir: Path, entries: list[dict[str, str]]
+) -> None:
+    result = _plan(plan_dir, github_organizations=_hcl_list(entries))
+    assert result.returncode != 0, f"duplicates were accepted:\n{result.stdout}"
+    assert "github_organizations" in result.stdout + result.stderr
+
+
+def test_the_terraform_locals_serialise_to_what_the_parsers_accept() -> None:
+    """The env values terraform builds must round-trip through org_config.
+
+    The locals' per-entry templates are read from github_jit.tf and rendered
+    here in Python; the result is fed to the real parsers, so a delimiter or
+    field-order drift between terraform and the parser fails here.
+    """
+    from tests.terraform._hcl import no_comments
+    from src.github_jit.org_config import parse_apps, parse_organizations
+
+    text = no_comments((TERRAFORM_DIR / "github_jit.tf").read_text())
+    organizations_template = '"${o.organization_id}:${o.login}"'
+    apps_template = '"${o.organization_id}:${o.app_id}:${o.private_key_secret_arn}"'
+    assert f'join(",", [for o in var.github_organizations : {organizations_template}])' in text
+    assert f'join(",", [for o in var.github_organizations : {apps_template}])' in text
+
+    entries = [_org(), _org(organization_id="11111111", installation_id="11111112", login="other-org", app_id="7654321")]
+    organizations_env = ",".join(f"{e['organization_id']}:{e['login']}" for e in entries)
+    apps_env = ",".join(f"{e['organization_id']}:{e['app_id']}:{e['private_key_secret_arn']}" for e in entries)
+
+    config = parse_organizations(organizations_env)
+    apps = parse_apps(apps_env, organizations=config)
+
+    assert config.ids == ("87654321", "11111111")
+    assert apps["11111111"].secret_arn == _ARN
+    assert apps["87654321"].app_id == "1234567"
 
 
 @requires_terraform
@@ -227,35 +301,40 @@ def test_slack_workspace_placeholder_is_rejected(plan_dir: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("variable", "bad_value"),
+    ("field", "bad_value"),
     [
         # The node id is the trap: it is a real GitHub identifier for the org,
         # so it looks right, but catalog.py compares it to the numeric owner.id
         # and would drop every repository as a foreign owner.
-        ("github_organization_id", "O_kgDOAbCdEf"),
-        ("github_organization_id", "example-org"),
-        ("github_app_id", "not-a-number"),
-        ("github_organization_login", "https://github.com/example-org"),
+        ("organization_id", "O_kgDOAbCdEf"),
+        ("organization_id", "example-org"),
+        ("installation_id", "0"),
+        ("installation_id", "98765432"),
+        ("app_id", "not-a-number"),
+        ("login", "https://github.com/example-org"),
         # A PEM pasted where the ARN belongs -- the exact "no secrets in
         # Terraform" mistake the ARN indirection exists to prevent.
         # Runtime-concatenated (not adjacent literals -- ruff format joins
         # those back into one string) so detect-private-key's substring match
         # doesn't trip on this deliberate negative-test value.
-        ("github_app_private_key_secret_arn", "-----BEGIN RSA PRIVATE" + " KEY-----"),
-        ("github_app_private_key_secret_arn", "github-app-key"),
+        ("private_key_secret_arn", "-----BEGIN RSA PRIVATE" + " KEY-----"),
+        ("private_key_secret_arn", "github-app-key"),
     ],
 )
 @requires_terraform
-def test_malformed_values_are_rejected_even_while_inert(plan_dir: Path, variable: str, bad_value: str) -> None:
+def test_malformed_values_are_rejected_even_while_inert(plan_dir: Path, field: str, bad_value: str) -> None:
     """Shape is checked unconditionally, so a typo cannot lie dormant.
 
     These run with every rollout flag FALSE: a wrong value committed today must
     fail the moment it is written, not months later when someone enables the
-    lane and the guard finally looks at it.
+    lane and the guard finally looks at it. The bad value is placed in the
+    SECOND entry so the check is proven to cover every element.
     """
-    result = _plan(plan_dir, **{variable: bad_value})
-    assert result.returncode != 0, f"{variable}={bad_value!r} was accepted:\n{result.stdout}"
-    assert variable in result.stdout + result.stderr
+    second = _org(organization_id="11111111", installation_id="11111112", login="other-org")
+    second[field] = bad_value
+    result = _plan(plan_dir, github_organizations=_hcl_list([_org(), second]))
+    assert result.returncode != 0, f"{field}={bad_value!r} was accepted:\n{result.stdout}"
+    assert "github_organizations" in result.stdout + result.stderr
 
 
 @requires_terraform

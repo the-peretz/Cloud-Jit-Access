@@ -21,6 +21,7 @@ LAMBDA_WRITERS = {
     "grant_worker": "grant_worker_exec",
     "oci_lane": "oci_lane_exec",
     "gcp_lane": "gcp_lane_exec",
+    "azure_lane": "azure_lane_exec",
     "slack_boundary": "slack_boundary_exec",
     "api": "api_role",
     "deploy_hook": "deploy_hook_exec",
@@ -29,6 +30,15 @@ LAMBDA_WRITERS = {
     "github_authority": "github_authority_exec",
     "github_revoke_worker": "github_revoke_worker_exec",
     "github_reconcile": "github_reconciliation_exec",
+    "github_sync": "github_sync_exec",
+    "github_grant_worker": "github_grant_worker_exec",
+    "github_broker_grant": "github_broker_grant_exec",
+    "github_broker_revoke": "github_broker_revoke_exec",
+    "github_broker_sync": "github_broker_sync_exec",
+    "github_team_broker_grant": "github_team_broker_grant_exec",
+    "github_team_broker_revoke": "github_team_broker_revoke_exec",
+    "github_team_grant_worker": "github_team_grant_worker_exec",
+    "github_team_revoke_worker": "github_team_revoke_worker_exec",
 }
 # slack_access is the REST stage access log, written with the account-level
 # API Gateway CloudWatch role (aws_api_gateway_account.main).

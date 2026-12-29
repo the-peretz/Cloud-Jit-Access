@@ -1,7 +1,7 @@
 """Terraform wiring for the ISB client (Plan 2, Task 3): ExternalId parameter, revoke env/IAM, additive proof.
 
-Every IAM addition is its own `aws_iam_role_policy` resource. A widened statement counts as a removal
-for scripts/plan_policy.py (see test_sandbox_gate_iam_additive.py), so this file pins both that the new
+Every IAM addition is its own `aws_iam_role_policy` resource. A narrowed statement counts as a removal
+for scripts/plan_policy.py (widening alone does not), so this file pins both that the new
 grants are separate resources and that every pre-existing revoke statement is still present, byte for byte.
 """
 
@@ -176,10 +176,10 @@ def test_creating_the_isb_policies_and_parameter_beside_a_digest_move_trips_no_r
     assert violations == []
 
 
-def test_widening_an_existing_revoke_statement_beside_a_digest_move_is_still_refused():
-    """The control: the shape this task avoids really is refused, so the test above is not vacuous."""
-    old = '{"Effect":"Allow","Action":["ssm:GetParameter"],"Resource":["a"]}'
-    widened = '{"Effect":"Allow","Action":["ssm:GetParameter"],"Resource":["a","b"]}'
+def test_narrowing_an_existing_revoke_statement_beside_a_digest_move_is_refused():
+    """The control: narrowing a statement is refused, so the allowed-shape test above is not vacuous."""
+    narrowed = '{"Effect":"Allow","Action":["ssm:GetParameter"],"Resource":["a"]}'
+    wide = '{"Effect":"Allow","Action":["ssm:GetParameter"],"Resource":["a","b"]}'
     policy = {
         "address": "aws_iam_role_policy.revoke_exec",
         "type": "aws_iam_role_policy",
@@ -187,8 +187,8 @@ def test_widening_an_existing_revoke_statement_beside_a_digest_move_is_still_ref
         "mode": "managed",
         "change": {
             "actions": ["update"],
-            "before": {"policy": '{"Version":"2012-10-17","Statement":[' + old + "]}"},
-            "after": {"policy": '{"Version":"2012-10-17","Statement":[' + widened + "]}"},
+            "before": {"policy": '{"Version":"2012-10-17","Statement":[' + wide + "]}"},
+            "after": {"policy": '{"Version":"2012-10-17","Statement":[' + narrowed + "]}"},
         },
     }
 

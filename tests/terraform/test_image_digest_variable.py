@@ -48,7 +48,7 @@ def test_worker_override_is_optional_and_validated():
     assert re.search(r"default\s*=\s*null", block)
     assert "var.github_jit_image_digest == null" in block
     assert "^sha256:[0-9a-f]{64}$" in block
-    assert len(GITHUB_FUNCTION_IMAGE_URI_LINES) == 8
+    assert len(GITHUB_FUNCTION_IMAGE_URI_LINES) == 12
     for line in GITHUB_FUNCTION_IMAGE_URI_LINES:
         assert "@${coalesce(var.github_jit_image_digest, var.image_digest)}" in line
     assert "local.github_jit_image" not in ALL_TF

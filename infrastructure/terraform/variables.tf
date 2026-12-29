@@ -172,6 +172,16 @@ variable "provision_gcp_lane" {
   nullable    = false
 }
 
+variable "flag_lanes_gcp_prune_expired_bindings" {
+  description = <<-EOT
+    ROLLOUT FLAG. Registered as lanes.gcp_prune_expired_bindings and projected onto the Google lane alone.
+    On lets an add refused at Google's 20-bindings-per-role-and-member limit first delete the bot's own
+    bindings that expired more than 24 hours ago, then retry once. Default false refuses the add as today.
+  EOT
+  type        = bool
+  default     = false
+}
+
 variable "flag_provider_gcp" {
   description = "Enable provider gcp."
   type        = bool
@@ -250,6 +260,46 @@ variable "flag_revoke_expiry_retry" {
   default     = false
 }
 
+variable "flag_revoke_expiry_sweep" {
+  description = <<-EOT
+    ROLLOUT FLAG. Registered as revoke.expiry_sweep and projected onto the revoke Lambda.
+    Enables the alert-only sweep_grant_invariants action to detect expiry state inconsistencies.
+    It ships alert-only; any automatic action is controlled by a separate flag. Default false keeps the action dark.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "flag_revoke_expiry_sweep_auto_revoke" {
+  description = <<-EOT
+    ROLLOUT FLAG. Registered as revoke.expiry_sweep_auto_revoke and projected onto the revoke Lambda.
+    With flag_revoke_expiry_sweep also on, the sweep re-drives the scheduled-expiry revoke for overdue approved
+    grants (bounded per tick). Default false keeps the sweep alert-only.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "flag_revoke_coverage_truncation_holds" {
+  description = <<-EOT
+    ROLLOUT FLAG. Registered as revoke.coverage_truncation_holds and projected onto the revoke Lambda.
+    On makes a scheduled expiry whose coverage walk was truncated hold the delete (retry, then page)
+    instead of deleting. Default false keeps today's delete.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "flag_agent_sessions_close_expired" {
+  description = <<-EOT
+    ROLLOUT FLAG. Registered as agent_sessions.close_expired and projected onto the revoke Lambda.
+    On makes the sync_accounts run move expired agent_session rows from approved to expired.
+    Default false leaves them approved.
+  EOT
+  type        = bool
+  default     = false
+}
+
 variable "flag_revoke_tencent_absent_codes" {
   description = "Enable revoke tencent absent codes."
   type        = bool
@@ -262,8 +312,28 @@ variable "flag_revoke_alicloud_exact_absent_codes" {
   default     = false
 }
 
+variable "flag_revoke_aws_confirm_deletion" {
+  description = <<-EOT
+    ROLLOUT FLAG. Registered as revoke.aws_confirm_deletion and projected onto revoke, main, and api.
+    An AWS or AWS GovCloud revoke succeeds only after DescribeAccountAssignmentDeletionStatus confirms
+    the deletion; OFF preserves today's accept-and-succeed behavior.
+  EOT
+  type        = bool
+  default     = false
+}
+
 variable "flag_grants_keep_schedule_on_decline" {
   description = "Enable grants keep schedule on decline."
+  type        = bool
+  default     = false
+}
+
+variable "flag_api_keys_revoke_on_offboarding" {
+  description = <<-EOT
+    ROLLOUT FLAG. Registered as api_keys.revoke_on_offboarding and projected onto slack_boundary.
+    On revokes the API keys of a SCIM user on a deactivate or delete edge (a JumpCloud group
+    unbind/rebind therefore revokes members' keys; keys are never un-revoked). Off does nothing.
+  EOT
   type        = bool
   default     = false
 }
@@ -281,7 +351,12 @@ variable "flag_grants_create_conflict_retry" {
 }
 
 variable "flag_grants_refuse_permanent_roles" {
-  description = "Enable grants refuse permanent roles."
+  description = <<-EOT
+    ROLLOUT FLAG. Registered as grants.refuse_permanent_roles and projected onto main and api.
+    On refuses each permanent cloud role individually: it is left out of the account's catalog and picker and a request for it fails;
+    the account's other roles stay usable, and an account whose roles are all permanent has none.
+    Off preserves today's permanent-role validation behavior.
+  EOT
   type        = bool
   default     = false
 }
@@ -310,6 +385,31 @@ variable "picker_projection_heartbeat_alarm" {
   default     = false
 }
 
+variable "lane_picker_projection_heartbeat_alarm" {
+  description = <<-EOT
+    STAGED-ACTIVATION SWITCH for the gcp and oci picker projection heartbeat alarms in alarms.tf. NOT a
+    rollout flag and NOT in the flag registry. Each lane needs its own successful publication before
+    missing data can signal a failure. Keep flag_slack_account_search_projection and its flag_provider_*
+    on. Enable it by a reviewed terraform.tfvars PR only AFTER a picker_projection_publish
+    provider=<lane> outcome=written line has been observed for each enabled lane; before that, the alarm
+    would page on a metric that has never had a datapoint.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "scim_liveness_alarm" {
+  description = <<-EOT
+    STAGED-ACTIVATION SWITCH for the "no authenticated SCIM request in 24 hours" alarm in alarms.tf.
+    NOT a rollout flag and NOT in the flag registry. Set it true by a reviewed terraform.tfvars PR only
+    AFTER the cloud_access.scim.request_authenticated line has been seen hourly for 48 h; the alarm treats
+    missing data as breaching, so arming it before that would page on a metric with no history. A
+    `make kill` does not silence it (it reads this variable): set it back to false in a tfvars PR.
+  EOT
+  type        = bool
+  default     = false
+}
+
 variable "api_key_authority_cutover_stage" {
   description = "0 preserves legacy API key issuance during additive setup; 1 removes general-handler key writes after boundary routing is verified."
   type        = number
@@ -328,9 +428,9 @@ variable "flag_github_jit_workers_enabled" {
   validation {
     # THE GUARD FROM github_jit_config_guard.tf, now expressible directly.
     # Inert (this flag false) is always valid -- it is the state the branch
-    # ships in. Enabling this lane requires the full five-value
-    # configuration, because all three lanes reach GitHub through the same
-    # broker and the same organization scope.
+    # ships in. Enabling this lane requires a complete organization list
+    # and an image digest, because all three lanes reach GitHub through the
+    # same broker and the same organization scope.
     #
     # Repeated on all three gating variables rather than written once: a
     # validation block can only fail its OWN variable, so a single copy
@@ -339,24 +439,24 @@ variable "flag_github_jit_workers_enabled" {
     condition = (
       !var.flag_github_jit_workers_enabled
       ) || (
-      var.github_app_id != ""
-      && var.github_organization_id != ""
-      && var.github_organization_login != ""
-      && var.github_app_private_key_secret_arn != ""
+      length(var.github_organizations) > 0
+      && alltrue([for o in var.github_organizations : o.organization_id != "" && o.installation_id != "" && o.login != "" && o.app_id != "" && o.private_key_secret_arn != ""])
       && var.image_digest != null
     )
     error_message = <<-EOT
       flag_github_jit_workers_enabled is true but the GitHub JIT deployment
-      configuration is incomplete. ALL FIVE of these must be set in
-      infrastructure/terraform/terraform.tfvars first:
+      configuration is incomplete. BOTH of these must be set first:
 
-        github_app_id                      the App's numeric App ID
-        github_organization_id             the organization's NUMERIC database id
-        github_organization_login          the same organization's login
-        github_app_private_key_secret_arn  ARN of the secret holding the App
-                                           private key -- the ARN only; the
-                                           PEM is stored out of band and
-                                           never appears in Terraform
+        github_organizations               a non-empty list in
+                                           infrastructure/terraform/terraform.tfvars;
+                                           every entry needs installation_id,
+                                           organization_id (the NUMERIC database
+                                           id), login, app_id (the App's numeric
+                                           App ID) and private_key_secret_arn
+                                           (ARN of the secret holding the App
+                                           private key -- the ARN only; the PEM
+                                           is stored out of band and never
+                                           appears in Terraform)
         image_digest                       sha256:<64 hex>, from `make github-digest`
                                            (set via CI `-var image_digest=...`,
                                            never in terraform.tfvars)
@@ -378,47 +478,102 @@ variable "slack_workspace_id" {
   }
 }
 
-variable "github_app_private_key_secret_arn" {
-  description = "Secrets Manager ARN of the GitHub App key. Supply only its ARN."
-  type        = string
-  default     = ""
+variable "github_organizations" {
+  description = <<-EOT
+    The GitHub organizations this deployment may sync and grant against, in
+    SYNC ORDER. The FIRST entry is the primary organization only for the sync
+    order and the sync's top-level result; every organization has its own
+    per-org keys and its own App.
+
+    Each entry is one organization and the one GitHub App installed on it:
+
+      installation_id          the reviewed numeric App installation ID
+      organization_id          the organization's NUMERIC database id (digits
+                               only, from `gh api orgs/<login> --jq .id`), not
+                               its login and not the O_-prefixed GraphQL node
+                               id. THIS IS AN AUTHORIZATION INPUT, not
+                               plumbing: it is compared to the REST payload's
+                               `owner.id` and the GraphQL
+                               `organization.databaseId`, both numeric. A node
+                               id would not error -- it would drop every
+                               enumerated row as a foreign owner and return
+                               complete-and-empty.
+      login                    the same organization's login. Used only to
+                               BUILD the enumeration path; every ownership
+                               decision is made on the numeric id. A RENAMED
+                               organization silently breaks enumeration until
+                               this is updated.
+      app_id                   the App's numeric App ID, the `iss` claim of the
+                               short-lived App JWT the broker mints. Not a
+                               secret: public metadata on the App's page.
+      private_key_secret_arn   ARN of the Secrets Manager secret holding the
+                               App private key.
+
+    AN ARN, AND ONLY AN ARN. The key material is NEVER in Terraform: not in
+    this variable's value, not in a tfvars file that would be committed, and
+    not in state. Spec section 5: "Do not store keys or tokens in Terraform
+    variables/state, logs, queue bodies, UI, or request records." There is
+    deliberately NO Secrets Manager secret resource and no secret VERSION
+    resource anywhere in this configuration -- an inline secret value in HCL
+    is a secret in state, in every plan output, and in every operator's
+    terminal scrollback. (Those type names are described rather than spelled
+    out: tests/terraform/test_github_jit.py asserts the literal strings
+    appear in no .tf file.) The secret is created and populated OUT OF BAND
+    by an operator; its payload is JSON:
+
+        {"current":  {"pem": "<the PEM-encoded App key>"},
+         "retiring": {"pem": "...", "retire_after": "<iso8601>"}}
+
+    `retiring` is optional and exists only for a BOUNDED rotation window:
+    src/github_jit/broker.py falls back to it on a rejected authentication,
+    and only while `now < retire_after`.
+
+    Default [] so the configuration is valid before an organization is
+    onboarded; the three rollout flags refuse to be enabled with an empty
+    list, and an empty GITHUB_ORGANIZATIONS refuses at runtime rather than
+    meaning "any organization". The per-field shape checks below are
+    unconditional, and ids and logins must be unique (logins case-insensitively).
+  EOT
+  type = list(object({
+    installation_id        = string
+    organization_id        = string
+    login                  = string
+    app_id                 = string
+    private_key_secret_arn = string
+  }))
+  default = []
 
   validation {
-    condition     = var.github_app_private_key_secret_arn == "" || can(regex("^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+$", var.github_app_private_key_secret_arn))
-    error_message = "github_app_private_key_secret_arn must be an ARN of a secret (arn:aws:secretsmanager:<region>:<account>:secret:<name>), or \"\" before the App exists. It is a REFERENCE -- never paste the PEM here."
+    condition     = alltrue([for o in var.github_organizations : can(regex("^[1-9][0-9]{0,18}$", o.installation_id))]) && length(distinct([for o in var.github_organizations : o.installation_id])) == length(var.github_organizations)
+    error_message = "Use a distinct reviewed numeric installation ID for each organization."
   }
-}
-
-variable "github_app_id" {
-  description = "Numeric GitHub App ID."
-  type        = string
-  default     = ""
 
   validation {
-    condition     = var.github_app_id == "" || can(regex("^[0-9]+$", var.github_app_id))
-    error_message = "github_app_id must be the App's numeric App ID (digits only), or \"\" while the App does not exist yet."
+    condition     = alltrue([for o in var.github_organizations : can(regex("^[1-9][0-9]{0,18}$", o.organization_id))])
+    error_message = "github_organizations: every organization_id must be the organization's NUMERIC database id (digits only, e.g. 12345678 from `gh api orgs/<login> --jq .id`), not its login and not the O_-prefixed GraphQL node id."
   }
-}
-
-variable "github_organization_id" {
-  description = "Numeric ID of the authorized GitHub organization."
-  type        = string
-  default     = ""
 
   validation {
-    condition     = var.github_organization_id == "" || can(regex("^[0-9]+$", var.github_organization_id))
-    error_message = "github_organization_id must be the organization's NUMERIC database id (digits only, e.g. 12345678 from `gh api orgs/<login> --jq .id`), not its login and not the O_-prefixed GraphQL node id."
+    condition     = alltrue([for o in var.github_organizations : can(regex("^[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}$", o.login))])
+    error_message = "github_organizations: every login must be a GitHub organization login (alphanumerics and single inner hyphens, <= 39 chars), not a numeric id and not a URL."
   }
-}
-
-variable "github_organization_login" {
-  description = "Login of the GitHub organization allowed to receive access."
-  type        = string
-  default     = ""
 
   validation {
-    condition     = var.github_organization_login == "" || can(regex("^[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}$", var.github_organization_login))
-    error_message = "github_organization_login must be a GitHub organization login (alphanumerics and single inner hyphens, <= 39 chars), not a numeric id and not a URL."
+    condition     = alltrue([for o in var.github_organizations : can(regex("^[1-9][0-9]{0,18}$", o.app_id))])
+    error_message = "github_organizations: every app_id must be the App's numeric App ID (digits only)."
+  }
+
+  validation {
+    condition     = alltrue([for o in var.github_organizations : can(regex("^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$", o.private_key_secret_arn))])
+    error_message = "github_organizations: every private_key_secret_arn must be an ARN of a secret (arn:aws:secretsmanager:<region>:<account>:secret:<name>). It is a REFERENCE -- never paste the PEM here."
+  }
+
+  validation {
+    condition = (
+      length(distinct([for o in var.github_organizations : o.organization_id])) == length(var.github_organizations)
+      && length(distinct([for o in var.github_organizations : lower(o.login)])) == length(var.github_organizations)
+    )
+    error_message = "github_organizations: organization_id values must be unique, and login values must be unique ignoring case."
   }
 }
 
@@ -473,9 +628,9 @@ variable "flag_github_jit_accept_requests" {
   validation {
     # THE GUARD FROM github_jit_config_guard.tf, now expressible directly.
     # Inert (this flag false) is always valid -- it is the state the branch
-    # ships in. Enabling this lane requires the full five-value
-    # configuration, because all three lanes reach GitHub through the same
-    # broker and the same organization scope.
+    # ships in. Enabling this lane requires a complete organization list
+    # and an image digest, because all three lanes reach GitHub through the
+    # same broker and the same organization scope.
     #
     # Repeated on all three gating variables rather than written once: a
     # validation block can only fail its OWN variable, so a single copy
@@ -484,24 +639,24 @@ variable "flag_github_jit_accept_requests" {
     condition = (
       !var.flag_github_jit_accept_requests
       ) || (
-      var.github_app_id != ""
-      && var.github_organization_id != ""
-      && var.github_organization_login != ""
-      && var.github_app_private_key_secret_arn != ""
+      length(var.github_organizations) > 0
+      && alltrue([for o in var.github_organizations : o.organization_id != "" && o.installation_id != "" && o.login != "" && o.app_id != "" && o.private_key_secret_arn != ""])
       && var.image_digest != null
     )
     error_message = <<-EOT
       flag_github_jit_accept_requests is true but the GitHub JIT deployment
-      configuration is incomplete. ALL FIVE of these must be set in
-      infrastructure/terraform/terraform.tfvars first:
+      configuration is incomplete. BOTH of these must be set first:
 
-        github_app_id                      the App's numeric App ID
-        github_organization_id             the organization's NUMERIC database id
-        github_organization_login          the same organization's login
-        github_app_private_key_secret_arn  ARN of the secret holding the App
-                                           private key -- the ARN only; the
-                                           PEM is stored out of band and
-                                           never appears in Terraform
+        github_organizations               a non-empty list in
+                                           infrastructure/terraform/terraform.tfvars;
+                                           every entry needs installation_id,
+                                           organization_id (the NUMERIC database
+                                           id), login, app_id (the App's numeric
+                                           App ID) and private_key_secret_arn
+                                           (ARN of the secret holding the App
+                                           private key -- the ARN only; the PEM
+                                           is stored out of band and never
+                                           appears in Terraform)
         image_digest                       sha256:<64 hex>, from `make github-digest`
                                            (set via CI `-var image_digest=...`,
                                            never in terraform.tfvars)
@@ -511,6 +666,75 @@ variable "flag_github_jit_accept_requests" {
       inert configuration.
     EOT
   }
+}
+
+variable "flag_github_jit_web_requests" {
+  description = <<-EOT
+    ROLLOUT FLAG. Registered in src/core/flags.py as
+    "github_jit.web_requests" and projected as
+    FLAG_GITHUB_JIT_WEB_REQUESTS onto the Slack boundary only.
+
+    Whether the web console may create and list GitHub repository access requests. The intake flag (flag_github_jit_accept_requests) is checked
+    first. No worker, revoke, expiry, reconciliation or sync path reads this
+    flag, so turning it off leaves outstanding leases untouched.
+
+    Default false.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "flag_github_jit_mcp_requests" {
+  description = <<-EOT
+    ROLLOUT FLAG. Registered in src/core/flags.py as
+    "github_jit.mcp_requests" and projected as
+    FLAG_GITHUB_JIT_MCP_REQUESTS onto the Slack boundary only.
+
+    Whether MCP clients may use the GitHub request tools. The intake flag (flag_github_jit_accept_requests) is checked
+    first. No worker, revoke, expiry, reconciliation or sync path reads this
+    flag, so turning it off leaves outstanding leases untouched.
+
+    Default false.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "flag_github_jit_team_requests" {
+  description = <<-EOT
+    ROLLOUT FLAG. Registered in src/core/flags.py as
+    "github_jit.team_requests" and projected as
+    FLAG_GITHUB_JIT_TEAM_REQUESTS onto the Slack boundary, the GitHub authority
+    and the GitHub team grant worker.
+
+    Whether the bot offers team requests and adds people to GitHub teams. Read
+    before a new request and before an add, never by removal, expiry,
+    verification or the brokers. It gates no resource.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "flag_github_jit_multi_org_picker" {
+  description = <<-EOT
+    ROLLOUT FLAG. Registered in src/core/flags.py as
+    "github_jit.multi_org_picker" and projected as
+    FLAG_GITHUB_JIT_MULTI_ORG_PICKER onto the Slack boundary, the GitHub
+    authority and the GitHub grant worker.
+
+    With several organizations in var.github_organizations, whether Slack
+    shows the organization step. Off, the authority and the grant worker
+    refuse every NON-PRIMARY organization (the first list entry); the primary
+    organization behaves exactly as before.
+
+    Revoke, expiry, reconciliation and the catalog sync never read this flag,
+    so turning it off stops new non-primary access and leaves every
+    outstanding lease on its way out.
+
+    Default false.
+  EOT
+  type        = bool
+  default     = false
 }
 
 variable "flag_github_jit_grant_enabled" {
@@ -526,9 +750,9 @@ variable "flag_github_jit_grant_enabled" {
   validation {
     # THE GUARD FROM github_jit_config_guard.tf, now expressible directly.
     # Inert (this flag false) is always valid -- it is the state the branch
-    # ships in. Enabling this lane requires the full five-value
-    # configuration, because all three lanes reach GitHub through the same
-    # broker and the same organization scope.
+    # ships in. Enabling this lane requires a complete organization list
+    # and an image digest, because all three lanes reach GitHub through the
+    # same broker and the same organization scope.
     #
     # Repeated on all three gating variables rather than written once: a
     # validation block can only fail its OWN variable, so a single copy
@@ -537,24 +761,24 @@ variable "flag_github_jit_grant_enabled" {
     condition = (
       !var.flag_github_jit_grant_enabled
       ) || (
-      var.github_app_id != ""
-      && var.github_organization_id != ""
-      && var.github_organization_login != ""
-      && var.github_app_private_key_secret_arn != ""
+      length(var.github_organizations) > 0
+      && alltrue([for o in var.github_organizations : o.organization_id != "" && o.installation_id != "" && o.login != "" && o.app_id != "" && o.private_key_secret_arn != ""])
       && var.image_digest != null
     )
     error_message = <<-EOT
       flag_github_jit_grant_enabled is true but the GitHub JIT deployment
-      configuration is incomplete. ALL FIVE of these must be set in
-      infrastructure/terraform/terraform.tfvars first:
+      configuration is incomplete. BOTH of these must be set first:
 
-        github_app_id                      the App's numeric App ID
-        github_organization_id             the organization's NUMERIC database id
-        github_organization_login          the same organization's login
-        github_app_private_key_secret_arn  ARN of the secret holding the App
-                                           private key -- the ARN only; the
-                                           PEM is stored out of band and
-                                           never appears in Terraform
+        github_organizations               a non-empty list in
+                                           infrastructure/terraform/terraform.tfvars;
+                                           every entry needs installation_id,
+                                           organization_id (the NUMERIC database
+                                           id), login, app_id (the App's numeric
+                                           App ID) and private_key_secret_arn
+                                           (ARN of the secret holding the App
+                                           private key -- the ARN only; the PEM
+                                           is stored out of band and never
+                                           appears in Terraform)
         image_digest                       sha256:<64 hex>, from `make github-digest`
                                            (set via CI `-var image_digest=...`,
                                            never in terraform.tfvars)
@@ -632,14 +856,18 @@ variable "ops_chatbot_slack_channel_id" {
   }
 }
 
+# Provisioned concurrency on each function's PUBLISHED version (never an alias).
+# During a CodeDeploy shift the old and new versions both hold PC, and PC is
+# allocated out of reserved_concurrent_executions, so 2 * value must fit the
+# reservation: api 2*17=34 < 60, main 2*24=48 < 50.
 variable "api_provisioned_concurrency" {
-  description = "Provisioned concurrency on api's published version. 2x must stay <= api's reserved_concurrent_executions (35) during a release overlap."
+  description = "Provisioned concurrency on api's published version. 2x must stay <= api's reserved_concurrent_executions (60) during a release overlap."
   type        = number
   default     = 5
 
   validation {
     condition     = var.api_provisioned_concurrency >= 1 && var.api_provisioned_concurrency <= 17 && floor(var.api_provisioned_concurrency) == var.api_provisioned_concurrency
-    error_message = "api_provisioned_concurrency must be an integer in 1..17 (2x < reserved 35 during a release overlap)."
+    error_message = "api_provisioned_concurrency must be an integer in 1..17 (2x < reserved 60 during a release overlap)."
   }
 }
 
@@ -721,5 +949,163 @@ variable "risk_approvals" {
       ]), false
     )
     error_message = "Supply a nonempty object up to 384 JSON bytes with permissions (patterns), accounts (exact string IDs) or max_hours (positive integer). Omit unused fields."
+  }
+}
+
+variable "ops_alert_team_email" {
+  description = "Optional team mailbox subscribed to the ops email topic in addition to the personal address. Empty (the default) adds no subscription. The address must click AWS's confirmation email."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.ops_alert_team_email == "" || can(regex("^[^@\\s]+@[^@\\s]+$", var.ops_alert_team_email))
+    error_message = "ops_alert_team_email must be empty or a single email address."
+  }
+}
+
+variable "continuous_hold_report_schedule" {
+  description = <<-EOT
+    STAGED-ACTIVATION SWITCH for the weekly continuous-hold report schedule (scheduler.tf). NOT a rollout flag and
+    NOT in the flag registry. The revoke handler for the `continuous_hold_report` action ships first; arm this by a
+    reviewed terraform.tfvars PR one release later, so the schedule never fires at a Lambda version without the
+    handler. Default false: no schedule exists.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "flag_provider_azure_primary" {
+  description = "Offer Azure · Primary on request surfaces and allow new grants"
+  type        = bool
+  default     = false
+}
+
+variable "flag_provider_azure_dev" {
+  description = "Offer Azure · Dev on request surfaces and allow new grants"
+  type        = bool
+  default     = false
+}
+
+variable "flag_provider_azure_research" {
+  description = "Offer Azure · Research on request surfaces and allow new grants"
+  type        = bool
+  default     = false
+}
+
+variable "azure_tenants" {
+  description = "Entra tenant, member domain and app registration per Azure provider"
+  type = map(object({
+    tenant_id   = string
+    user_domain = string
+    client_id   = string
+  }))
+  default = {}
+
+  validation {
+    condition     = alltrue([for key in keys(var.azure_tenants) : contains(["azure-primary", "azure-dev", "azure-research"], key)])
+    error_message = "Each Azure tenant must use a registered Azure provider ID."
+  }
+
+  validation {
+    condition = alltrue(flatten([
+      for tenant in values(var.azure_tenants) : [
+        for id in [tenant.tenant_id, tenant.client_id] :
+        id != "00000000-0000-0000-0000-000000000000" && can(regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", id))
+      ]
+    ]))
+    error_message = "Tenant IDs and client IDs must be lowercase GUIDs."
+  }
+
+  validation {
+    condition     = length(distinct([for tenant in values(var.azure_tenants) : tenant.tenant_id])) == length(var.azure_tenants)
+    error_message = "Each Azure provider must have a distinct tenant ID."
+  }
+}
+
+
+variable "github_team_organization_id" {
+  description = "Numeric ID of the configured organization allowed for team membership. Keep for removals."
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.github_team_organization_id == "" ? !var.flag_github_jit_team_requests : contains([for o in var.github_organizations : o.organization_id], var.github_team_organization_id)
+    error_message = "Team access must target a configured organization."
+  }
+}
+
+variable "github_blocked_team_ids" {
+  type    = set(string)
+  default = []
+  validation {
+    condition = (
+      (!var.flag_github_jit_team_requests || length(var.github_blocked_team_ids) > 0) &&
+      alltrue([for id in var.github_blocked_team_ids : can(regex("^[1-9][0-9]{0,18}$", id))])
+    )
+    error_message = "Team requests require an explicit block list of positive numeric team IDs."
+  }
+}
+
+variable "github_blocked_team_names" {
+  description = "Optional display names for blocked team IDs used by catalog sync."
+  type        = map(string)
+  default     = {}
+  validation {
+    condition     = alltrue([for id, name in var.github_blocked_team_names : contains(var.github_blocked_team_ids, id) && trimspace(name) != ""])
+    error_message = "Provide nonempty names only for blocked teams."
+  }
+}
+
+variable "provision_azure_lane" {
+  description = "Create the shared Azure executor. Retain it and its tenant configuration until all leases are closed."
+  type        = bool
+  default     = false
+  validation {
+    condition = alltrue([for key, enabled in {
+      azure-primary  = var.flag_provider_azure_primary
+      azure-dev      = var.flag_provider_azure_dev
+      azure-research = var.flag_provider_azure_research
+      } : !enabled || (
+      var.provision_azure_lane && contains(keys(var.azure_tenants), key) &&
+      length(var.azure_source_domains) > 0 &&
+      alltrue([for suffix in ["role_ids", "role_limits"] :
+        try(length(keys(jsondecode(var.provider_settings["${replace(key, "-", "_")}_${suffix}"]))) > 0, false)
+      ])
+    )])
+    error_message = "Before enabling Azure, provision the lane and configure the tenant, source domains, role IDs and limits."
+  }
+}
+
+variable "azure_source_domains" {
+  description = "Trusted source email domains for mapping users into Azure."
+  type        = set(string)
+  default     = []
+  validation {
+    condition = alltrue([for domain in concat(tolist(var.azure_source_domains), [for tenant in values(var.azure_tenants) : tenant.user_domain]) :
+      length(domain) <= 253 && can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?([.][a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$", domain))
+    ])
+    error_message = "Use lowercase DNS names for Azure source and member domains."
+  }
+}
+
+locals {
+  azure_tenant_ids = jsonencode({ for key, tenant in var.azure_tenants : key => tenant.tenant_id })
+}
+
+variable "provider_settings" {
+  description = "Non-secret provider configuration as JSON strings. Use SSM for credentials."
+  type        = map(string)
+  default     = {}
+  validation {
+    condition = alltrue([for key, value in var.provider_settings :
+      contains(["aws_identity_store_id", "aws_sso_instance_arn", "aws_region", "aws_gov_region",
+        "aws_gov_identity_store_id", "aws_gov_sso_instance_arn", "aws_gov_org_role_arn",
+        "azure_primary_role_ids", "azure_primary_role_limits", "azure_dev_role_ids", "azure_dev_role_limits",
+        "azure_research_role_ids", "azure_research_role_limits",
+        "gcp_role_ids", "gcp_role_limits", "oci_group_ids", "sandbox_pool_root_ou_id",
+        "role_config_ids", "alicloud_access_config_ids", "aws_permission_set_ids", "aws_gov_permission_set_ids",
+        "isb_hub_account_id", "isb_api_url", "isb_lease_template_id", "ops_channel"
+      ], key) && can(jsondecode(value))
+    ])
+    error_message = "Use only documented provider setting names with valid JSON values."
   }
 }

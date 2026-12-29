@@ -1,29 +1,7 @@
 """Error-alarm coverage for the GitHub JIT count-gated Lambdas.
 
-THE GAP THIS CLOSES: live on 2026-09-18, ``github-sync`` failed 389 times in
-24 hours (111 consecutive runs, every one ``identity=failed_incomplete``) with
-NO alarm firing -- it was found by reading logs by hand. Of the seven
-``aws_cloudwatch_metric_alarm`` resources this file's neighbour
-(``github_jit.tf``) already declares, exactly ONE
-(``github_reconcile_errors``) carries a ``FunctionName`` dimension. The other
-six count-gated Lambdas -- ``github_sync``, ``github_authority``,
-``github_broker_grant``, ``github_broker_revoke``, ``github_broker_sync``,
-``github_grant_worker``, ``github_revoke_worker`` -- had no ``Errors`` alarm
-at all.
-
-THE MOST IMPORTANT FINDING IN THIS FILE: an ``Errors``-metric alarm on
-``github_sync`` would NOT have caught the incident that motivated it.
-``src/app_github_sync.py::lambda_handler`` never raises on a partial failure
--- ``sync_identities`` and ``sync_catalog`` both catch their own enumeration
-failures, log ``github_jit.identity.sync_failed`` /
-``github_jit.catalog.sync_failed`` and return a structured outcome, and the
-handler returns ``{"outcome": "completed", ...}`` regardless. The Lambda
-``Errors`` metric only increments on an escaping exception or a runtime
-fault, neither of which happened 389 times -- so
-``test_the_sync_errors_alarm_alone_would_not_have_caught_the_incident``
-below proves the negative directly against the handler's source, and
-``test_github_sync_has_a_partial_failure_metric_filter_matching_source``
-proves the log-metric-filter alarm this PR adds instead is real.
+Partial enumeration failures return normally. Test the filter against the
+failure tokens that catalog and identity sync emit on this path.
 
 Text-scan idiom, matching this package's own rule (see
 ``tests/terraform/_hcl.py``'s module docstring): comments stripped before any
@@ -51,10 +29,12 @@ WORKER_ONLY_ERRORS_FUNCTIONS = (
     "github_broker_sync",
     "github_authority",
     "github_revoke_worker",
+    "github_team_broker_revoke",
+    "github_team_revoke_worker",
 )
 
-#: The two functions gated on BOTH the master switch and the grant flag.
-GRANT_GATED_FUNCTIONS = tuple(_GRANT_FUNCTIONS)
+#: The functions gated on BOTH the master switch and the grant flag.
+GRANT_GATED_FUNCTIONS = (*_GRANT_FUNCTIONS, "github_team_broker_grant", "github_team_grant_worker")
 
 #: Every count-gated GitHub Lambda that gets a NEW Errors alarm in this PR
 #: (github_reconcile is excluded: github_reconcile_errors already covered it
@@ -78,6 +58,10 @@ FUNCTION_NAME_SUFFIX = {
     "github_revoke_worker": "github-revoke-worker",
     "github_broker_grant": "github-broker-grant",
     "github_grant_worker": "github-grant-worker",
+    "github_team_broker_grant": "github-team-broker-grant",
+    "github_team_broker_revoke": "github-team-broker-revoke",
+    "github_team_grant_worker": "github-team-grant-worker",
+    "github_team_revoke_worker": "github-team-revoke-worker",
 }
 
 
@@ -260,9 +244,7 @@ def test_the_sync_handler_never_raises_on_a_partial_enumeration_failure():
     completion path returns {"outcome": "completed", ...} regardless of what
     either lane reports. There is no `raise` on this path, so the Lambda
     `Errors` metric (which only counts an escaping exception or a runtime
-    fault) never increments for it. This is why the 389 identical failures
-    on 2026-09-18 produced zero alarms: every one of those 389 invocations
-    returned HTTP-200-equivalent success to the scheduler.
+    fault) never increments for it.
     """
     source = _no_comments((SRC_DIR / "app_github_sync.py").read_text())
     handler = source.split("def lambda_handler(event, context):", maxsplit=1)[1]
@@ -413,3 +395,105 @@ def test_no_new_alarm_was_added_outside_github_jit_tf():
     all_alarms_in_github_jit = _all_metric_alarms(_github_jit_tf())
     assert known_before <= all_alarms_in_github_jit
     assert new_alarm_names <= all_alarms_in_github_jit, sorted(new_alarm_names - all_alarms_in_github_jit)
+
+
+# ---------------------------------------------------------------------------
+# 5. THE TEAM LIST. The team step of the sync never raises, so only its log
+#    lines can say that the list is stale or a blocked team has changed.
+# ---------------------------------------------------------------------------
+
+
+def _attribute(body: str, name: str) -> str:
+    return re.search(rf"^\s*{name}\s*=\s*(.+?)\s*$", body, re.M).group(1)
+
+
+def test_the_team_list_failure_alarm():
+    tf = _github_jit_tf()
+    found = _no_comments(_block(tf, "aws_cloudwatch_log_metric_filter", "github_sync_teams_failed"))
+    alarm = _no_comments(_block(tf, "aws_cloudwatch_metric_alarm", "github_sync_teams_failed"))
+    partial_filter = _no_comments(_block(tf, "aws_cloudwatch_log_metric_filter", "github_sync_partial_failure"))
+    partial = _no_comments(_block(tf, "aws_cloudwatch_metric_alarm", "github_sync_partial_failure"))
+
+    handler = (SRC_DIR / "app_github_sync.py").read_text()
+    catalog = (SRC_DIR / "github_jit" / "team_catalog.py").read_text()
+    sources = {
+        "github_jit.sync.teams_failed": handler,
+        "github_jit.sync.pinned_team_changed": catalog,
+        "github_jit.sync.teams_skipped reason=budget": handler,
+    }
+    terms = re.findall(r'\?\\"([^"\\]+)\\"', _attribute(found, "pattern"))
+    assert sorted(terms) == sorted(sources)
+    for token, source in sources.items():
+        assert token in source, token
+
+    # The prune line is one format string; team_catalog passes the kind.
+    assert 'kind="teams"' in catalog
+    assert "github_jit.%s.prune_failed " in (SRC_DIR / "github_jit" / "catalog.py").read_text()
+    prune = _no_comments(_block(tf, "aws_cloudwatch_log_metric_filter", "github_snapshot_prune_failed"))
+    assert '?\\"github_jit.teams.prune_failed\\"' in prune
+    prune_alarm = _no_comments(_block(tf, "aws_cloudwatch_metric_alarm", "github_snapshot_prune_failed"))
+    assert "team" in _attribute(prune_alarm, "alarm_description")
+
+    for name in ("count", "log_group_name"):
+        assert _attribute(found, name) == _attribute(partial_filter, name), name
+    for name in (
+        "count",
+        "comparison_operator",
+        "evaluation_periods",
+        "datapoints_to_alarm",
+        "threshold",
+        "period",
+        "statistic",
+        "alarm_actions",
+        "ok_actions",
+        "treat_missing_data",
+    ):
+        assert _attribute(alarm, name) == _attribute(partial, name), name
+    assert _attribute(alarm, "evaluation_periods") == _attribute(alarm, "datapoints_to_alarm") == "2"
+
+    metric = re.search(r'metric_transformation \{\s*name\s*=\s*"(\w+)"', found).group(1)
+    assert metric not in re.findall(r'"(\w+)"', partial_filter)
+    assert "aws_cloudwatch_log_metric_filter.github_sync_teams_failed[0].metric_transformation[0].name" in alarm
+    description = _attribute(alarm, "alarm_description")
+    for words in ("old team list", "blocked team", "pinned list"):
+        assert words in description, words
+
+
+def test_the_team_overdue_alarm():
+    """The sustained-backlog alarm needs 10 of 12 bad passes. A removal retried
+    every 5 minutes is due only every other pass, so overdue access needs an
+    alarm of its own."""
+    tf = _github_jit_tf()
+    found = _no_comments(_block(tf, "aws_cloudwatch_log_metric_filter", "github_team_overdue"))
+    alarm = _no_comments(_block(tf, "aws_cloudwatch_metric_alarm", "github_team_overdue"))
+    degraded = _no_comments(_block(tf, "aws_cloudwatch_log_metric_filter", "github_reconcile_pass_degraded"))
+
+    assert _attribute(found, "pattern") == '"\\"github_jit.reconcile.team_overdue\\""'
+    source = (SRC_DIR / "github_jit" / "team_reconcile.py").read_text()
+    assert re.search(r'logger\.error\(\s*"github_jit\.reconcile\.team_overdue ', source)
+    for name in ("count", "log_group_name", "namespace", "value", "default_value"):
+        assert _attribute(found, name) == _attribute(degraded, name), name
+    metric = re.search(r'metric_transformation \{\s*name\s*=\s*"(\w+)"', found).group(1)
+    assert len(re.findall(rf'"{metric}"', tf)) == 1, "the metric name must be its own"
+
+    expected = {
+        "count": _attribute(found, "count"),
+        "comparison_operator": '"GreaterThanThreshold"',
+        "evaluation_periods": "1",
+        "threshold": "0",
+        "period": "900",
+        "statistic": '"Sum"',
+        "alarm_actions": "[aws_sns_topic.ops_email.arn]",
+        "treat_missing_data": '"notBreaching"',
+    }
+    for name, value in expected.items():
+        assert _attribute(alarm, name) == value, name
+    for name in ("metric_name", "namespace"):
+        kind = "name" if name == "metric_name" else "namespace"
+        assert _attribute(alarm, name) == (
+            f"aws_cloudwatch_log_metric_filter.github_team_overdue[0].metric_transformation[0].{kind}"
+        )
+    assert "ok_actions" not in alarm
+    description = _attribute(alarm, "alarm_description")
+    for words in ("temporary team membership", "outlasted its end", "team work is stuck"):
+        assert words in description, words

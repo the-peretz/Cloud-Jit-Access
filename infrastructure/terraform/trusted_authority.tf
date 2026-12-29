@@ -157,6 +157,13 @@ resource "aws_kms_key" "slack_assertion" {
   customer_master_key_spec = "ECC_NIST_P256"
   enable_key_rotation      = false # KMS does not rotate asymmetric keys
   deletion_window_in_days  = 30
+
+  # Retained versions sign with the key id in their own environment and verifiers use a single key id, so a replace
+  # splits signer and verifier for every retained version. Replacing it is a planned expand/contract change (add the
+  # new key, move the code, let old versions age out, then remove this guard and delete the old key), never one edit.
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_kms_alias" "slack_assertion" {
@@ -181,6 +188,13 @@ resource "aws_kms_key" "web_assertion" {
   customer_master_key_spec = "ECC_NIST_P256"
   enable_key_rotation      = false # KMS does not rotate asymmetric keys
   deletion_window_in_days  = 30
+
+  # Retained versions sign with the key id in their own environment and verifiers use a single key id, so a replace
+  # splits signer and verifier for every retained version. Replacing it is a planned expand/contract change (add the
+  # new key, move the code, let old versions age out, then remove this guard and delete the old key), never one edit.
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_kms_alias" "web_assertion" {
@@ -415,14 +429,24 @@ resource "aws_iam_role_policy" "slack_boundary_exec" {
         Resource = [aws_dynamodb_table.audit_log.arn]
       },
       {
-        # SCIM bearer tokens, READ-ONLY and a keyed GetItem at that:
-        # authenticate_scim_token parses the credential, then GetItems the one
-        # row by token_id. The boundary never mints or revokes a token -- that
-        # is scim_admin.router, still on the general API until the admin
-        # delegation lands (task-8-report section 10).
+        # SCIM bearer tokens: a keyed GetItem (authenticate_scim_token parses
+        # the credential, then GetItems the one row by token_id). The boundary
+        # never mints or revokes a token -- that is scim_admin.router, still on
+        # the general API until the admin delegation lands (task-8-report
+        # section 10) -- and writes only last_used (next statement).
         Effect   = "Allow"
         Action   = ["dynamodb:GetItem"]
         Resource = [aws_dynamodb_table.scim_tokens.arn]
+      },
+      {
+        # last_used only: the boundary records when a SCIM token was last used and can rewrite nothing else on the row.
+        Effect   = "Allow"
+        Action   = ["dynamodb:UpdateItem"]
+        Resource = [aws_dynamodb_table.scim_tokens.arn]
+        Condition = {
+          "ForAllValues:StringEquals" = { "dynamodb:Attributes" = ["token_id", "last_used"] }
+          StringEquals                = { "dynamodb:ReturnValues" = "NONE" }
+        }
       },
       {
         # TASK 8: the protected authorization inputs. The boundary is their
@@ -538,16 +562,32 @@ resource "aws_lambda_function" "slack_boundary" {
 
   environment {
     variables = merge({
+      GITHUB_TEAM_ORGANIZATION_ID = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS     = join(",", sort(tolist(var.github_blocked_team_ids)))
       # AWS sandbox lease table (src/services/sandbox_lease_store.py). Declared here
       # and in this entrypoint's MANIFEST; its IAM is a standalone policy resource
       # (see the sandbox_leases policy for this role), never a widened statement.
       SANDBOX_LEASES_TABLE = aws_dynamodb_table.sandbox_leases.name
 
-      JIT_PROVIDERS         = join(",", sort(tolist(var.jit_providers)))
-      FLAG_PROVIDER_AWS_GOV = tostring(var.flag_provider_aws_gov)
-      FLAG_PROVIDER_OCI     = tostring(var.flag_provider_oci)
-      FLAG_PROVIDER_GCP     = tostring(var.flag_provider_gcp)
-      FLAG_CONSOLE_ROLES    = tostring(var.flag_console_roles)
+      JIT_PROVIDERS                       = join(",", sort(tolist(var.jit_providers)))
+      FLAG_PROVIDER_AWS_GOV               = tostring(var.flag_provider_aws_gov)
+      FLAG_PROVIDER_OCI                   = tostring(var.flag_provider_oci)
+      FLAG_PROVIDER_GCP                   = tostring(var.flag_provider_gcp)
+      AZURE_TENANT_IDS                    = local.azure_tenant_ids
+      AZURE_SOURCE_DOMAINS                = join(",", sort(tolist(var.azure_source_domains)))
+      FLAG_PROVIDER_AZURE_PRIMARY         = tostring(var.flag_provider_azure_primary)
+      FLAG_PROVIDER_AZURE_DEV             = tostring(var.flag_provider_azure_dev)
+      FLAG_PROVIDER_AZURE_RESEARCH        = tostring(var.flag_provider_azure_research)
+      FLAG_CONSOLE_ROLES                  = tostring(var.flag_console_roles)
+      FLAG_GITHUB_JIT_MULTI_ORG_PICKER    = tostring(var.flag_github_jit_multi_org_picker)
+      FLAG_GITHUB_JIT_WEB_REQUESTS        = tostring(var.flag_github_jit_web_requests)
+      FLAG_GITHUB_JIT_MCP_REQUESTS        = tostring(var.flag_github_jit_mcp_requests)
+      FLAG_API_KEYS_REVOKE_ON_OFFBOARDING = tostring(var.flag_api_keys_revoke_on_offboarding)
+
+      # OAuth issuance is served by this function, so the agent allow-list must
+      # be set here (api_v1.tf keeps its own line). The GitHub MCP tools read it
+      # too: a client listed here is never a person for GitHub access.
+      AGENT_OAUTH_CLIENT_IDS = var.agent_oauth_client_ids
       # The credentials, here and in no other function's environment.
       SSM_SLACK_BOT_TOKEN      = "/cloud-access-bot/slack-bot-token"
       SSM_SLACK_SIGNING_SECRET = "/cloud-access-bot/slack-signing-secret"
@@ -601,6 +641,11 @@ resource "aws_lambda_function" "slack_boundary" {
       GITHUB_REVOKE_QUEUE_URL   = local.github_revoke_queue_url
       GITHUB_ENTITLEMENTS_TABLE = local.github_entitlements_table_nm
       GITHUB_CATALOG_TABLE      = local.github_catalog_table_nm
+      # Team requests: the follow-up reads a team grant, the form a person's
+      # open ones. Read-only (slack_boundary_authority).
+      GITHUB_TEAM_ENTITLEMENTS_TABLE = local.github_team_entitlements_table_nm
+      # Read by the same imported sweep. This role cannot send to the queue.
+      GITHUB_TEAM_REVOKE_QUEUE_URL = local.github_team_revoke_queue_url
 
       # Written by core.audit.emit on every SCIM provisioning mutation.
       AUDIT_LOG_TABLE = aws_dynamodb_table.audit_log.name
@@ -646,13 +691,17 @@ resource "aws_lambda_function" "slack_boundary" {
       # names the bare function, matching the IAM grant below.
       GITHUB_AUTHORITY_FUNCTION_NAME = "${var.project_name}-github-authority"
 
-      # TASK 22. The configured organization -- the one input the requester
+      # TASK 22. The configured organizations -- the one input the requester
       # does not control. This process creates the GitHub request snapshot
       # (design section 3 forbids the general Slack Lambda from writing
-      # authorization state), so it scopes every intent it builds. Read
-      # strictly by github_jit.boundary_deps: an empty organization id is not
-      # a degraded mode, it is a request scoped to nothing.
-      GITHUB_ORGANIZATION_ID = var.github_organization_id
+      # authorization state), so it scopes every intent it builds, to one
+      # organization from this list (the org picker and the per-org checks sit
+      # behind github_jit.multi_org_picker). Read strictly by
+      # github_jit.boundary_deps: an empty list is not a degraded mode, it is
+      # a request scoped to nothing. The single-organization
+      # GITHUB_ORGANIZATION_ID line is gone; this function is behind an alias,
+      # so code and environment ship together.
+      GITHUB_ORGANIZATIONS = local.github_organizations_env
 
       # TASK 24: THE INTAKE KILL SWITCH. Whether a new GitHub request may be
       # created at all.
@@ -680,6 +729,7 @@ resource "aws_lambda_function" "slack_boundary" {
       # Task 11 deleted the pre-rename legacy key GITHUB_JIT_ACCEPT_REQUESTS
       # once that reader moved onto this name.
       FLAG_GITHUB_JIT_ACCEPT_REQUESTS = tostring(var.flag_github_jit_accept_requests)
+      FLAG_GITHUB_JIT_TEAM_REQUESTS   = tostring(var.flag_github_jit_team_requests)
 
       # The workspace a github_jit decision must have been signed by. The
       # signing secret is per-APP, so a second workspace with the app

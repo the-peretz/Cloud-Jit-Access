@@ -52,12 +52,15 @@ run "inventory" {
       { cloud_provider = "alicloud", account_id = "1234567890123456", account_name = "Example" },
       { cloud_provider = "oci", account_id = "TEST", account_name = "Test" },
       { cloud_provider = "gcp", account_id = "example-demo", account_name = "Demo" },
+      { cloud_provider = "azure-primary", account_id = "33333333-3333-3333-3333-333333333330", account_name = "Example subscription" },
+      { cloud_provider = "azure-dev", account_id = "33333333-3333-3333-3333-333333333331", account_name = "Example subscription" },
+      { cloud_provider = "azure-research", account_id = "33333333-3333-3333-3333-333333333332", account_name = "Example subscription" },
       { cloud_provider = "github", account_id = "12345678", account_name = "example/demo" },
     ]
     provider_settings = { gcp_role_ids = "{}" }
   }
   assert {
-    condition     = length(terraform_data.seed_account) == 7 && aws_dynamodb_table_item.operator["gcp_role_ids"].hash_key == "config_key"
+    condition     = length(terraform_data.seed_account) == 10 && aws_dynamodb_table_item.operator["gcp_role_ids"].hash_key == "config_key"
     error_message = "Seed all providers and retain operator-owned settings."
   }
 }

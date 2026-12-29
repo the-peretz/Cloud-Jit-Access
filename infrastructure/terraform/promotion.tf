@@ -22,6 +22,7 @@ locals {
     },
     var.provision_oci_lane ? { (aws_lambda_function.oci_lane[0].function_name) = aws_lambda_function.oci_lane[0].version } : {},
     var.provision_gcp_lane ? { (aws_lambda_function.gcp_lane[0].function_name) = aws_lambda_function.gcp_lane[0].version } : {},
+    var.provision_azure_lane ? { (aws_lambda_function.azure_lane[0].function_name) = aws_lambda_function.azure_lane[0].version } : {},
   )
 }
 
@@ -30,10 +31,12 @@ resource "terraform_data" "promote" {
   depends_on = [
     aws_codedeploy_deployment_group.this,
     aws_codedeploy_deployment_group.gcp_lane,
+    aws_codedeploy_deployment_group.azure_lane,
     aws_codedeploy_deployment_group.oci_lane,
     aws_lambda_alias.main_live, aws_lambda_alias.api_live, aws_lambda_alias.slack_boundary_live,
     aws_lambda_alias.grant_worker_live, aws_lambda_alias.agent_vend_live, aws_lambda_alias.revoke_live,
     aws_lambda_alias.gcp_lane_live, aws_lambda_alias.oci_lane_live,
+    aws_lambda_alias.azure_lane_live,
     aws_dynamodb_table_item.initial_projection, aws_dynamodb_table_item.initial_ruleset,
     aws_dynamodb_table_item.operator, aws_lambda_function.deploy_hook
   ]

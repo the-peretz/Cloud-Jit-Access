@@ -1,9 +1,9 @@
-"""CloudFront + CLOUDFRONT-scope WAF in front of the HTTP API (2026-09-01
-minimal public-exposure reduction, spec step 7).
-"""
+"""CloudFront and WAF protection for the HTTP API."""
 
 import re
 from pathlib import Path
+
+from tests.terraform._hcl import block, no_comments, tf_text
 
 TERRAFORM_DIR = Path(__file__).parents[2] / "infrastructure" / "terraform"
 
@@ -112,17 +112,9 @@ def test_the_distribution_does_not_cache_api_responses():
 
 
 def test_the_default_behavior_forwards_the_full_viewer_request_via_all_viewer():
-    """Review fix (critical finding) + LIVE pre-cutover correction (2026-09-02):
-    what CloudFront forwards to a custom origin is the UNION of the cache
-    policy and the origin request policy -- Managed-CachingDisabled forwards
-    NOTHING on its own. Without an origin_request_policy_id, the origin loses
-    Authorization, Content-Type, Origin, and every query string.
-
-    Managed-AllViewer (NOT AllViewerExceptHostHeader) is the correct policy:
-    the runbook section-7 pre-cutover curl proved API Gateway resolves a
-    REGIONAL custom domain by the HOST HEADER (regional target + custom Host
-    -> 200; regional target + default Host -> 404), so the viewer's Host
-    (var.api_domain) must reach the origin. Except-Host 404'd every request.
+    """The cache and origin request policies together control forwarding.
+    CachingDisabled alone drops authorization, content type and query strings.
+    Managed-AllViewer also forwards Host for regional custom-domain mapping.
     No self-loop: the origin CONNECTION still targets the regional target's
     own DNS name regardless of where api_domain's public DNS points.
 
@@ -244,3 +236,56 @@ def test_the_distribution_domain_name_is_exposed_for_the_dns_cutover():
     outputs_tf = (TERRAFORM_DIR / "outputs.tf").read_text()
 
     assert "aws_cloudfront_distribution.api_edge.domain_name" in outputs_tf
+
+
+def _rate_rule() -> str:
+    return no_comments(next(body for body in _acl_rules().values() if "rate_based_statement" in body))
+
+
+def test_the_edge_rate_rule_allows_6000_per_ip_per_five_minutes():
+    rule = _rate_rule()
+    assert re.search(r"\blimit\s*=\s*6000\b", rule)
+    assert re.search(r'aggregate_key_type\s*=\s*"IP"', rule)
+    assert "evaluation_window_sec" not in rule  # the 300 s default the limit is quoted against
+    assert re.search(r"metric_name\s*=\s*local\.api_edge_rate_rule_metric\b", rule)
+
+
+def test_one_ip_at_the_edge_limit_cannot_take_more_than_half_the_v1_stage_rate():
+    limit = int(re.search(r"\blimit\s*=\s*(\d+)", _rate_rule()).group(1))
+    stage = block(
+        no_comments(tf_text("api_v1.tf")),
+        "aws_apigatewayv2_stage",
+        "api_v1_default",
+    )
+    rate = int(re.search(r"default_route_settings\s*\{[^}]*throttling_rate_limit\s*=\s*(\d+)", stage).group(1))
+    assert limit / 300 <= rate / 2
+
+
+def test_the_acl_name_and_its_metric_name_are_the_same_string():
+    acl = block(no_comments(_edge_tf()), "aws_wafv2_web_acl", "api_edge")
+    name = re.search(r"^\s*name\s*=\s*(.+)$", acl, re.M).group(1).strip()
+    top_level_metric = re.findall(r"metric_name\s*=\s*(.+)", acl)[-1].strip()
+    assert name == top_level_metric == '"${var.project_name}-api-edge"'
+
+
+def test_a_rate_rule_block_pages_ops():
+    body = no_comments(block(_edge_tf(), "aws_cloudwatch_metric_alarm", "api_edge_rate_limit_blocks"))
+    expected = {
+        "alarm_name": '"${var.project_name}-api-edge-rate-limit-blocks"',
+        "namespace": '"AWS/WAFV2"',
+        "metric_name": '"BlockedRequests"',
+        "statistic": '"Sum"',
+        "period": "300",
+        "evaluation_periods": "1",
+        "comparison_operator": '"GreaterThanThreshold"',
+        "threshold": "0",
+        "treat_missing_data": '"notBreaching"',
+        "alarm_actions": "local.ops_alarm_actions",
+    }
+    for key, value in expected.items():
+        assert re.search(rf"^\s*{key}\s*=\s*{re.escape(value)}\s*$", body, re.M), key
+    assert "ok_actions" not in body  # test_alarm_signal_tuning pins the five alarms that may have it
+    dims = body.split("dimensions", 1)[1]
+    assert re.search(r"WebACL\s*=\s*aws_wafv2_web_acl\.api_edge\.name\b", dims)
+    assert re.search(r"Rule\s*=\s*local\.api_edge_rate_rule_metric\b", dims)
+    assert "Region" not in dims  # CLOUDFRONT-scope metrics carry WebACL + Rule only (metrics.md 2.1)

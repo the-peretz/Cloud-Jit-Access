@@ -6,17 +6,20 @@ variable "initial_accounts" {
 
   validation {
     condition = alltrue([for row in var.initial_accounts : try(
-      length(row) == 3 &&
+      length(row) == 3 && row.account_id != "00000000-0000-0000-0000-000000000000" &&
       trimspace(row.account_name) == row.account_name &&
       can(regex("^[^[:cntrl:]]{1,128}$", row.account_name)) &&
       can(regex({
-        aws      = "^[0-9]{12}$"
-        aws-gov  = "^[0-9]{12}$"
-        tencent  = "^[0-9]{6,20}$"
-        alicloud = "^[0-9]{6,20}$"
-        gcp      = "^[a-z][a-z0-9-]{4,28}[a-z0-9]$"
-        oci      = "^(DEFAULT|TEST)$"
-        github   = "^[1-9][0-9]{0,19}$"
+        aws            = "^[0-9]{12}$"
+        aws-gov        = "^[0-9]{12}$"
+        tencent        = "^[0-9]{6,20}$"
+        alicloud       = "^[0-9]{6,20}$"
+        gcp            = "^[a-z][a-z0-9-]{4,28}[a-z0-9]$"
+        oci            = "^(DEFAULT|TEST)$"
+        azure-primary  = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        azure-dev      = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        azure-research = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        github         = "^[1-9][0-9]{0,19}$"
       }[row.cloud_provider], row.account_id)), false
     )])
     error_message = "Supply only cloud_provider, its valid account_id and a nonempty account_name (max 128 characters)."

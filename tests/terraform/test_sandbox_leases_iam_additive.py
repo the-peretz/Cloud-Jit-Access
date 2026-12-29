@@ -162,40 +162,40 @@ def test_the_release_policy_cli_is_clean_for_the_new_shape(tmp_path):
     assert "plan policy: clean" in result.stdout
 
 
-def test_widening_an_existing_statement_instead_is_refused():
-    """The negative control. The same access delivered by editing a role's existing
-    statement is a removal of that statement, and the policy must refuse it."""
-    before = {
+def test_narrowing_an_existing_statement_is_refused():
+    """The negative control. Narrowing a role's existing statement removes an atom
+    (the old Resource), and the policy must refuse it. (Widening alone is allowed.)"""
+    narrow = {
         "Version": "2012-10-17",
         "Statement": [
             {"Effect": "Allow", "Action": ["dynamodb:GetItem"], "Resource": ["arn:aws:dynamodb:::table/Old"]}
         ],
     }
-    after = json.loads(json.dumps(before))
-    after["Statement"][0]["Resource"].append(TABLE_ARN)
-    widened = _change(
+    wide = json.loads(json.dumps(narrow))
+    wide["Statement"][0]["Resource"].append(TABLE_ARN)
+    narrowed = _change(
         "aws_iam_role_policy.grant_worker_exec",
         "aws_iam_role_policy",
         ["update"],
-        before={"policy": json.dumps(before)},
-        after={"policy": json.dumps(after)},
+        before={"policy": json.dumps(wide)},
+        after={"policy": json.dumps(narrow)},
     )
 
-    assert "expand_contract" in _rules(_plan([widened]))
+    assert "expand_contract" in _rules(_plan([narrowed]))
 
 
 def test_the_refusal_is_visible_through_the_cli(tmp_path):
-    before = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "x:y", "Resource": "a"}]}
-    after = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "x:y", "Resource": ["a", "b"]}]}
-    widened = _change(
+    narrow = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "x:y", "Resource": "a"}]}
+    wide = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "x:y", "Resource": ["a", "b"]}]}
+    narrowed = _change(
         "aws_iam_role_policy.revoke_exec",
         "aws_iam_role_policy",
         ["update"],
-        before={"policy": json.dumps(before)},
-        after={"policy": json.dumps(after)},
+        before={"policy": json.dumps(wide)},
+        after={"policy": json.dumps(narrow)},
     )
 
-    result = _run_cli(_plan([widened]), tmp_path)
+    result = _run_cli(_plan([narrowed]), tmp_path)
 
     assert result.returncode == 1
     assert "expand_contract: aws_iam_role_policy.revoke_exec" in result.stdout

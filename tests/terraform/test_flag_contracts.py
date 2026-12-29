@@ -112,13 +112,18 @@ FUNCTIONS_WITH_FLAGS = (
     ("github_broker_grant", "github_jit.tf"),
     ("github_broker_revoke", "github_jit.tf"),
     ("github_broker_sync", "github_jit.tf"),
+    ("github_team_broker_grant", "github_jit.tf"),
+    ("github_team_broker_revoke", "github_jit.tf"),
     ("github_sync", "github_jit.tf"),
     ("github_authority", "github_jit.tf"),
     ("github_grant_worker", "github_jit.tf"),
+    ("github_team_grant_worker", "github_jit.tf"),
     ("github_revoke_worker", "github_jit.tf"),
+    ("github_team_revoke_worker", "github_jit.tf"),
     ("github_reconcile", "github_jit.tf"),
     ("oci_lane", "oci_lane.tf"),
     ("gcp_lane", "gcp_lane.tf"),
+    ("azure_lane", "azure_lane.tf"),
 )
 
 #: Standalone workers excluded by name, paired with its file. Kept beside
@@ -135,16 +140,16 @@ def _declared_lambda_functions() -> dict[str, str]:
     """Every ``aws_lambda_function`` resource name in the root module, mapped
     to the file that declares it, DERIVED from the .tf files.
 
-    Derived rather than hardcoded so a seventeenth function cannot be added
+    Derived rather than hardcoded so a new function cannot be added
     without either being projected onto or being excluded by name -- a
-    hardcoded count of 16 would go stale silently and leave the new function's
+    hardcoded count would go stale silently and leave the new function's
     flags permanently un-killable.
 
     Comment-stripped first (RULE 1): this configuration's comments name
     resources at length, and an un-stripped scan invents functions out of
     prose. The name character class includes ``-``: terraform resource names
     may contain a hyphen, and a ``\\w+``-only scan would not see such a
-    function at all -- leaving the count at 16, set equality passing, and the
+    function at all -- leaving the count unchanged, set equality passing, and the
     new function's flags silently un-killable.
     """
     found: dict[str, str] = {}
@@ -160,7 +165,7 @@ class TestTheFunctionInventoryIsComplete:
         that nobody added to either tuple, whose flags would then be
         un-killable while every other test in this class still passed."""
         declared = _declared_lambda_functions()
-        assert len(declared) == 19, sorted(declared)
+        assert len(declared) == 24, sorted(declared)
 
         accounted = {name for name, _ in FUNCTIONS_WITH_FLAGS} | {name for name, _ in FUNCTIONS_WITHOUT_FLAGS}
         assert set(declared) == accounted, (
@@ -175,11 +180,11 @@ class TestTheFunctionInventoryIsComplete:
         for name, filename in FUNCTIONS_WITH_FLAGS + FUNCTIONS_WITHOUT_FLAGS:
             assert declared[name] == filename, f"{name} lives in {declared[name]}, not {filename}"
 
-    def test_sixteen_functions_carry_the_flags(self):
-        """Pins the split the spec states (16 of 19, with three standalone workers), so a deletion from
+    def test_twenty_one_functions_carry_the_flags(self):
+        """Pins the split the spec states (21 of 24, with three standalone workers), so a deletion from
         FUNCTIONS_WITH_FLAGS cannot pass by moving the name into the excluded
         tuple without that showing up here."""
-        assert len(FUNCTIONS_WITH_FLAGS) == 16
+        assert len(FUNCTIONS_WITH_FLAGS) == 21
         assert FUNCTIONS_WITHOUT_FLAGS == (
             ("deploy_hook", "deploy_hook.tf"),
             ("access_reviews", "access_reviews.tf"),
@@ -440,6 +445,19 @@ class TestKillSwitchIamIsReadOnlyAndEverywhere:
 COUNT_GATE_PROJECTION = {
     "github_authority": ("github_jit.workers_enabled", "github_jit.grant_enabled"),
     "github_grant_worker": ("github_jit.workers_enabled", "github_jit.grant_enabled"),
+    # Gated on both switches, but reads only the grant one at runtime.
+    "github_team_grant_worker": ("github_jit.grant_enabled",),
+}
+
+#: Flags projected onto a github_jit.tf function that gate NO count: a runtime
+#: read only. Kept apart from COUNT_GATE_PROJECTION, which is named for the two
+#: count gates. ``github_jit.multi_org_picker`` is read by the authority and the
+#: grant worker, and ``github_jit.team_requests`` by the authority and the team
+#: grant worker; none of them has a MANIFEST to derive it from.
+FLAG_ONLY_PROJECTION = {
+    "github_authority": ("github_jit.multi_org_picker", "github_jit.team_requests"),
+    "github_grant_worker": ("github_jit.multi_org_picker",),
+    "github_team_grant_worker": ("github_jit.team_requests",),
 }
 
 #: The six rollout flags' terraform variable names. Hand written for the same
@@ -452,6 +470,9 @@ ROLLOUT_VARIABLES = {
     "provider.aws_gov": "flag_provider_aws_gov",
     "provider.oci": "flag_provider_oci",
     "provider.gcp": "flag_provider_gcp",
+    "provider.azure_primary": "flag_provider_azure_primary",
+    "provider.azure_dev": "flag_provider_azure_dev",
+    "provider.azure_research": "flag_provider_azure_research",
     "slack.account_scoped_permission_picker": "flag_slack_account_scoped_permission_picker",
     "requests.replace_automated_pending": "flag_requests_replace_automated_pending",
     "requests.refuse_recent_identical_grant": "flag_requests_refuse_recent_identical_grant",
@@ -459,13 +480,24 @@ ROLLOUT_VARIABLES = {
     "github_jit.workers_enabled": "flag_github_jit_workers_enabled",
     "revoke.expiry_verify_close": "flag_revoke_expiry_verify_close",
     "revoke.expiry_retry": "flag_revoke_expiry_retry",
+    "revoke.expiry_sweep": "flag_revoke_expiry_sweep",
+    "revoke.expiry_sweep_auto_revoke": "flag_revoke_expiry_sweep_auto_revoke",
+    "revoke.coverage_truncation_holds": "flag_revoke_coverage_truncation_holds",
+    "agent_sessions.close_expired": "flag_agent_sessions_close_expired",
+    "lanes.gcp_prune_expired_bindings": "flag_lanes_gcp_prune_expired_bindings",
     "revoke.tencent_absent_codes": "flag_revoke_tencent_absent_codes",
     "revoke.alicloud_exact_absent_codes": "flag_revoke_alicloud_exact_absent_codes",
+    "revoke.aws_confirm_deletion": "flag_revoke_aws_confirm_deletion",
     "grants.keep_schedule_on_decline": "flag_grants_keep_schedule_on_decline",
     "console.roles": "flag_console_roles",
+    "api_keys.revoke_on_offboarding": "flag_api_keys_revoke_on_offboarding",
     "grants.create_conflict_retry": "flag_grants_create_conflict_retry",
     "grants.refuse_permanent_roles": "flag_grants_refuse_permanent_roles",
     "github_jit.grant_enabled": "flag_github_jit_grant_enabled",
+    "github_jit.multi_org_picker": "flag_github_jit_multi_org_picker",
+    "github_jit.web_requests": "flag_github_jit_web_requests",
+    "github_jit.mcp_requests": "flag_github_jit_mcp_requests",
+    "github_jit.team_requests": "flag_github_jit_team_requests",
     "slack.account_search_projection": "flag_slack_account_search_projection",
     "sync.provider_role_catalogs": "flag_sync_provider_role_catalogs",
     "sandbox.leases": "flag_sandbox_leases",
@@ -569,7 +601,9 @@ class TestTheProjectionMatchesTheManifests:
         from src.core.flags import env_var_name
 
         assert COUNT_GATE_PROJECTION
-        for resource, flag_names in COUNT_GATE_PROJECTION.items():
+        assert set(FLAG_ONLY_PROJECTION) <= set(COUNT_GATE_PROJECTION)
+        for resource, count_gates in COUNT_GATE_PROJECTION.items():
+            flag_names = count_gates + FLAG_ONLY_PROJECTION.get(resource, ())
             env = _env_block(_tf("github_jit.tf"), resource)
             declared = {n for n in _env_names(_tf("github_jit.tf"), resource) if n.startswith("FLAG_")}
             expected = {env_var_name(name) for name in flag_names}
@@ -688,6 +722,17 @@ def test_public_example_enables_worker_paths_but_no_provider_intake():
     for flag in ("provider_oci", "provider_gcp", "provider_aws_gov", "github_jit_workers_enabled",
                  "github_jit_accept_requests", "github_jit_grant_enabled"):
         assert not re.search(rf"^flag_{flag}\s*=\s*true", sample, re.M)
+
+
+def test_public_example_limits_new_rollouts():
+    sample = _no_comments((TERRAFORM_DIR / "terraform.tfvars.example").read_text())
+    assert re.search(r"^flag_grants_refuse_permanent_roles\s*=\s*true$", sample, re.M)
+    enabled = set(re.findall(r"^(flag_\w+)\s*=\s*true$", sample, re.M))
+    assert enabled == {
+        "flag_grants_refuse_permanent_roles",
+        "flag_provider_grant_via_worker",
+        "flag_provider_revoke_via_worker",
+    }
 
 
 def test_operator_guide_distinguishes_cleanup_from_intake():

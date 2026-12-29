@@ -16,17 +16,25 @@ nobody reviewed fails them.
 """
 
 import re
+from fnmatch import fnmatchcase
 
 import pytest
 
 from src.config import TABLE_DEFAULTS, TABLE_MAP
+from src.github_jit.team_entitlement_store import DUE_INDEX_NAME, SUBJECT_INDEX_NAME
 from tests.terraform._hcl import TERRAFORM_DIR
 from tests.terraform._hcl import block as _block
 from tests.terraform._hcl import no_comments as _no_comments
 from tests.test_terraform_security import _statements_granting
 
 #: Every store table this task introduces, by Terraform resource name.
-GITHUB_TABLES = ("github_authority", "github_entitlements", "github_catalog", "github_authority_audit")
+GITHUB_TABLES = (
+    "github_authority",
+    "github_entitlements",
+    "github_catalog",
+    "github_authority_audit",
+    "github_team_entitlements",
+)
 
 #: The internet-facing execution roles. Neither may touch any GitHub table.
 PUBLIC_ROLE_POLICIES = (
@@ -111,6 +119,7 @@ def test_the_table_names_agree_with_src_config():
         ("github_entitlements", "github_entitlements"),
         ("github_catalog", "github_catalog"),
         ("github_authority_audit", "github_authority_audit"),
+        ("github_team_entitlements", "github_team_entitlements"),
     ):
         assert logical in TABLE_MAP, logical
         assert f'name         = "{TABLE_DEFAULTS[logical]}"' in _table_block(resource), logical
@@ -140,6 +149,82 @@ def test_the_entitlement_table_declares_exactly_one_secondary_index():
     """AWS allows only ONE GSI creation per apply. Later tasks must REUSE
     due-index rather than each adding another, so this count is pinned."""
     assert _table_block("github_entitlements").count("global_secondary_index") == 1
+
+
+# ---------------------------------------------------------------------------
+# The team membership table and queues
+# ---------------------------------------------------------------------------
+
+TEAM_QUEUES = ("github_team_grant", "github_team_grant_dlq", "github_team_revoke", "github_team_revoke_dlq")
+TEAM_ALARMS = (
+    "github_team_grant_dlq_depth",
+    "github_team_revoke_dlq_depth",
+    "github_team_grant_queue_age",
+    "github_team_revoke_queue_age",
+)
+
+
+def test_the_team_table_has_both_indexes():
+    block = _no_comments(_table_block("github_team_entitlements"))
+    indexes = {
+        re.search(r'name\s*=\s*"([^"]+)"', body).group(1): body
+        for body in re.findall(r"global_secondary_index\s*\{([^}]*)\}", block)
+    }
+    types = dict(re.findall(r'attribute\s*\{\s*name\s*=\s*"(\w+)"\s*type\s*=\s*"(\w)"', block))
+
+    assert re.search(r'hash_key\s*=\s*"pk"', block) and re.search(r'range_key\s*=\s*"sk"', block)
+    assert types == {"pk": "S", "sk": "S", "due_shard": "S", "due_at": "N", "github_user_id": "S", "grant_id": "S"}
+    assert set(indexes) == {DUE_INDEX_NAME, SUBJECT_INDEX_NAME}
+    for name, hash_key, range_key in (
+        (DUE_INDEX_NAME, "due_shard", "due_at"),
+        (SUBJECT_INDEX_NAME, "github_user_id", "grant_id"),
+    ):
+        assert re.search(rf'hash_key\s*=\s*"{hash_key}"', indexes[name]), name
+        assert re.search(rf'range_key\s*=\s*"{range_key}"', indexes[name]), name
+        assert re.search(r'projection_type\s*=\s*"KEYS_ONLY"', indexes[name]), name
+    assert "count" not in block
+
+
+def test_team_queue_visibility():
+    for queue, seconds in (("github_team_grant", 600), ("github_team_revoke", 360)):
+        block = _no_comments(_block(_github_jit_tf(), "aws_sqs_queue", queue))
+        assert re.search(rf"visibility_timeout_seconds\s*=\s*{seconds}\b", block), queue
+        assert re.search(rf"aws_sqs_queue\.{queue}_dlq\[0\]\.arn", block), queue
+        assert re.search(r"maxReceiveCount\s*=\s*5\b", block), queue
+
+
+def test_the_team_queues_are_encrypted_and_dead_letters_are_kept_14_days():
+    for queue in TEAM_QUEUES:
+        block = _no_comments(_block(_github_jit_tf(), "aws_sqs_queue", queue))
+        assert re.search(r"sqs_managed_sse_enabled\s*=\s*true", block), queue
+        if queue.endswith("_dlq"):
+            assert re.search(r"message_retention_seconds\s*=\s*1209600\b", block), queue
+
+
+def test_no_team_resource_is_gated_on_the_team_flag():
+    """Infrastructure is never gated on the team flag, only on the worker flag."""
+    counts = [line for line in _no_comments(_github_jit_tf()).splitlines() if line.strip().startswith("count")]
+    assert not [line for line in counts if "flag_github_jit_team_requests" in line]
+
+    for resource_type, names in (("aws_sqs_queue", TEAM_QUEUES), ("aws_cloudwatch_metric_alarm", TEAM_ALARMS)):
+        for name in names:
+            block = _no_comments(_block(_github_jit_tf(), resource_type, name))
+            assert re.search(r"count\s*=\s*var\.flag_github_jit_workers_enabled \? 1 : 0\n", block), name
+
+
+def test_the_team_outputs_are_exported_and_survive_a_zero_count():
+    outputs = _no_comments((TERRAFORM_DIR / "outputs.tf").read_text())
+    for name, value in (
+        ("github_jit_team_entitlements_table_arn", "aws_dynamodb_table.github_team_entitlements.arn"),
+        ("github_jit_team_grant_queue_url", 'try(aws_sqs_queue.github_team_grant[0].url, "")'),
+        ("github_jit_team_revoke_queue_url", 'try(aws_sqs_queue.github_team_revoke[0].url, "")'),
+    ):
+        assert value in _block_of_output(outputs, name), name
+
+
+def _block_of_output(outputs: str, name: str) -> str:
+    assert f'output "{name}"' in outputs, name
+    return outputs.split(f'output "{name}"', maxsplit=1)[1].split("\n}", maxsplit=1)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -392,6 +477,13 @@ def test_each_github_lambda_has_its_own_execution_role():
         "github_broker_grant_exec",
         "github_broker_revoke_exec",
         "github_broker_sync_exec",
+        "github_team_broker_grant_exec",
+        "github_team_broker_revoke_exec",
+        "github_team_grant_worker_exec",
+        "github_team_revoke_worker_exec",
+        # Assumed by EventBridge Scheduler to enqueue a team membership's
+        # expiry on the team revoke queue; not a Lambda execution role.
+        "github_team_expiry_scheduler",
         # TASK 14: NOT a Lambda execution role. This one is assumed by
         # EventBridge Scheduler to INVOKE the sync function, and it exists
         # separately rather than widening iam.tf's shared scheduler_role,
@@ -428,6 +520,7 @@ def test_each_github_lambda_has_its_own_execution_role():
     assert scheduler_roles == {
         "github_sync_scheduler",
         "github_expiry_scheduler",
+        "github_team_expiry_scheduler",
         "github_reconcile_scheduler",
     }, sorted(scheduler_roles)
     for scheduler_role in scheduler_roles:
@@ -759,20 +852,27 @@ def test_the_broker_invoke_pins_are_not_passing_vacuously():
         ), f"the {lane} broker invoke pin found NO statements -- it is passing vacuously"
 
 
+def _per_resource(text: str) -> list[str]:
+    """One chunk per resource. Over a whole file ``_statements_granting`` loses a
+    statement written as ``Statement = [{``."""
+    return re.split(r"(?m)^(?=resource |data )", text)
+
+
 def test_no_role_may_invoke_a_broker_by_wildcard():
     """A per-function Resource is defeated by ``...-github-broker-*`` or a
     bare ``*``. Both are refused: a prefix wildcard would hand whichever
     worker holds it every lane, which is precisely what this task separates.
     """
     for text in _every_tf_file().values():
-        for statement in _statements_granting(text, "lambda:InvokeFunction"):
-            assert "github-broker-*" not in statement, statement
-        for action in ("lambda:*", "lambda:Invoke*"):
-            for statement in _statements_granting(text, action):
-                assert "github-broker" not in statement, statement
+        for chunk in _per_resource(_no_comments(text)):
+            for statement in _statements_granting(chunk, "lambda:InvokeFunction"):
+                assert "github-broker-*" not in statement, statement
+            for action in ("lambda:*", "lambda:Invoke*"):
+                for statement in _statements_granting(chunk, action):
+                    assert "github-broker" not in statement, statement
 
 
-def test_only_the_three_broker_roles_may_read_the_app_private_key():
+def test_only_the_broker_roles_may_read_the_app_private_key():
     """THE KEY IS THE WHOLE SYSTEM. Spec section 5: "The App key can mint
     tokens across the installation."
 
@@ -784,14 +884,16 @@ def test_only_the_three_broker_roles_may_read_the_app_private_key():
     """
     readers = _roles_holding(
         "secretsmanager:GetSecretValue",
-        on_resource="var.github_app_private_key_secret_arn",
+        on_resource="local.github_app_secret_arns",
     )
 
     assert readers == {
         "github_broker_grant_exec",
         "github_broker_revoke_exec",
         "github_broker_sync_exec",
-    }, f"only the three broker lanes may read the App key, got: {sorted(readers)}"
+        "github_team_broker_grant_exec",
+        "github_team_broker_revoke_exec",
+    }, f"only the broker roles may read the App key, got: {sorted(readers)}"
 
 
 def test_no_role_holds_a_secretsmanager_wildcard_anywhere():
@@ -806,7 +908,7 @@ def test_no_role_holds_a_secretsmanager_wildcard_anywhere():
 
 
 def test_the_key_reader_pin_is_not_passing_vacuously():
-    assert _roles_holding("secretsmanager:GetSecretValue", on_resource="var.github_app_private_key_secret_arn"), (
+    assert _roles_holding("secretsmanager:GetSecretValue", on_resource="local.github_app_secret_arns"), (
         "the GetSecretValue pin found NO statements -- it is passing vacuously"
     )
 
@@ -829,18 +931,87 @@ def test_no_secret_value_is_ever_declared_in_terraform():
         assert "PRIVATE KEY" not in text, name
 
 
-def test_the_key_arn_variable_carries_no_default_value():
+def test_the_organizations_variable_defaults_to_an_empty_list():
     """A default that was a real ARN would be one commit away from a default
-    that was a real key. The default is the empty string, which is why the
+    that was a real key. The default is the empty list, which is why the
     functions are gated."""
     variables = (TERRAFORM_DIR / "variables.tf").read_text()
-    block = variables.split('variable "github_app_private_key_secret_arn"', maxsplit=1)[1].split(
-        "\nvariable ", maxsplit=1
-    )[0]
+    block = variables.split('variable "github_organizations"', maxsplit=1)[1].split("\nvariable ", maxsplit=1)[0]
 
-    assert 'default     = ""' in block
-    assert "type        = string" in block
+    assert re.search(r"default\s*=\s*\[\]", block)
+    assert "list(object({" in block
+    for field in ("organization_id", "login", "app_id", "private_key_secret_arn"):
+        assert re.search(rf"\b{field}\s*=\s*string", block), field
     assert "PRIVATE KEY" not in block
+
+
+def test_github_apps_is_set_on_the_five_brokers_and_nowhere_else():
+    """GITHUB_APPS carries the secret ARNs, so it reaches exactly the five
+    functions whose roles may read the App key. Every .tf file is scanned,
+    comment-free, so a copy added anywhere else is caught."""
+    from tests.terraform._hcl import env_names
+
+    holders: set[str] = set()
+    for text in _every_tf_file().values():
+        for match in re.finditer(r'resource\s+"aws_lambda_function"\s+"(\w+)"', _no_comments(text)):
+            if "GITHUB_APPS" in env_names(text, match.group(1)):
+                holders.add(match.group(1))
+    assert holders == {
+        "github_broker_grant",
+        "github_broker_revoke",
+        "github_broker_sync",
+        "github_team_broker_grant",
+        "github_team_broker_revoke",
+    }, sorted(holders)
+
+    allowed_lines = 0
+    for name, text in _every_tf_file().items():
+        for line in _no_comments(text).splitlines():
+            if re.match(r"\s*GITHUB_APPS\s*=", line):
+                allowed_lines += 1
+                assert line.split("=", 1)[1].strip() == "local.github_apps_env", (name, line)
+    assert allowed_lines == 5, "GITHUB_APPS must be assigned exactly five times"
+
+
+@pytest.mark.parametrize("lane", ["grant", "revoke", "sync"])
+def test_the_broker_blocks_carry_no_single_app_env_lines(lane):
+    """Contract release 1: the primary App's id and key ARN ride only in GITHUB_APPS."""
+    from tests.terraform._hcl import env_names
+
+    names = env_names(_github_jit_tf(), f"github_broker_{lane}")
+
+    assert "GITHUB_APP_ID" not in names
+    assert "GITHUB_APP_PRIVATE_KEY_SECRET_ARN" not in names
+    assert "GITHUB_APPS" in names
+
+
+def test_github_organizations_is_set_on_the_eleven_functions():
+    from tests.terraform._hcl import env_names
+
+    expected = {
+        "github_sync",
+        "github_grant_worker",
+        "github_revoke_worker",
+        "github_authority",
+        "github_broker_grant",
+        "github_broker_revoke",
+        "github_broker_sync",
+        "github_team_broker_grant",
+        "github_team_broker_revoke",
+        "slack_boundary",
+        "revoke",
+    }
+    holders: set[str] = set()
+    for text in _every_tf_file().values():
+        for match in re.finditer(r'resource\s+"aws_lambda_function"\s+"(\w+)"', _no_comments(text)):
+            if "GITHUB_ORGANIZATIONS" in env_names(text, match.group(1)):
+                holders.add(match.group(1))
+    assert holders == expected, sorted(holders ^ expected)
+
+    for text in _every_tf_file().values():
+        for line in _no_comments(text).splitlines():
+            if re.match(r"\s*GITHUB_ORGANIZATIONS\s*=", line):
+                assert line.split("=", 1)[1].strip() == "local.github_organizations_env", line
 
 
 def test_the_broker_roles_cannot_write_any_github_table():
@@ -973,8 +1144,8 @@ def test_every_env_var_the_broker_handler_reads_is_set_on_all_three_functions():
     required.discard("AWS_REGION")
 
     assert required == {
-        "GITHUB_APP_ID",
-        "GITHUB_APP_PRIVATE_KEY_SECRET_ARN",
+        "GITHUB_APPS",
+        "GITHUB_ORGANIZATIONS",
         "POLICY_AUTHORITY_TABLE",
     }, f"the broker handler reads an environment variable nobody reviewed: {sorted(required)}"
 
@@ -993,8 +1164,8 @@ def test_no_broker_function_receives_a_credential_in_its_environment():
         assert "SSM_" not in block, lane
         assert "SLACK" not in block.upper(), lane
         assert "PRIVATE_KEY = " not in block, lane
-        # The ARN variable, yes; a `pem`/`key` VALUE, never.
-        assert "github_app_private_key_secret_arn" in block, lane
+        # The ARN list rides in GITHUB_APPS, yes; a `pem`/`key` VALUE, never.
+        assert "GITHUB_APPS" in block, lane
 
 
 def test_the_broker_does_not_touch_the_pinned_main_alias():
@@ -1267,7 +1438,7 @@ def test_every_env_var_the_sync_handler_transitively_reads_is_set_on_its_functio
     # walk that silently failed would produce a small set that trivially
     # passes.
     assert "GITHUB_CATALOG_TABLE" in required, "the get_table_name derivation has gone blind"
-    assert "GITHUB_ORGANIZATION_ID" in required, "the configured-scope read is not being seen"
+    assert "GITHUB_ORGANIZATIONS" in required, "the configured-scope read is not being seen"
     assert "POLICY_AUTHORITY_TABLE" in required, "the policy-table read is not being seen"
     assert len(required) >= 4, f"only found {sorted(required)} -- the scan has gone stale"
 
@@ -1296,6 +1467,7 @@ def test_the_sync_function_never_receives_the_app_credential():
 
     assert "GITHUB_APP_PRIVATE_KEY_SECRET_ARN" not in assignments
     assert "GITHUB_APP_ID" not in assignments
+    assert "GITHUB_APPS" not in assignments
     assert not [name for name in assignments if name.startswith("SSM_") or "SLACK" in name], assignments
     assert "GITHUB_CATALOG_TABLE" in assignments, "the pin is not reading the variables block at all"
     # And no secretsmanager grant anywhere on its role.
@@ -1509,6 +1681,16 @@ def test_the_sync_function_timeout_covers_the_clients_budget_and_fits_the_interv
     assert "reserved_concurrent_executions = 1" in block
 
 
+def test_the_sync_org_budget_fits_inside_the_function_timeout():
+    """One organization's worst case must fit the function's own timeout, or
+    the budget check would admit an org the Lambda cannot finish."""
+    from src.app_github_sync import SYNC_ORG_BUDGET_SECONDS
+
+    timeout = int(re.search(r"timeout\s*=\s*(\d+)", _sync_function_block()).group(1))
+
+    assert SYNC_ORG_BUDGET_SECONDS < timeout
+
+
 def test_the_scheduler_invoke_target_matches_the_real_sync_function():
     """The companion pin the CONSTRUCTED scheduler target requires.
 
@@ -1540,15 +1722,31 @@ def test_the_configured_organization_reaches_the_handler_and_is_not_hardcoded():
     block = _sync_function_block()
     variables = (TERRAFORM_DIR / "variables.tf").read_text()
 
-    assert re.search(r"GITHUB_ORGANIZATION_ID\s*=\s*var\.github_organization_id\b", block)
-    assert re.search(r"GITHUB_ORGANIZATION_LOGIN\s*=\s*var\.github_organization_login\b", block)
+    # Contract release 1: the two single-organization lines are gone.
+    assert not re.search(r"^\s*GITHUB_ORGANIZATION_(ID|LOGIN)\s*=", _no_comments(block), re.MULTILINE)
+    assert "GITHUB_ORGANIZATIONS = local.github_organizations_env" in block, (
+        "the organization list does not reach the sync handler"
+    )
 
-    for name in ("github_organization_id", "github_organization_login"):
-        declared = variables.split(f'variable "{name}"', 1)[1].split("\nvariable ", 1)[0]
-        assert "type        = string" in declared
-        # Empty default, so a gated-off deployment stays valid; the handler
-        # refuses rather than treating "" as a wildcard.
-        assert 'default     = ""' in declared
+    declared = variables.split('variable "github_organizations"', 1)[1].split("\nvariable ", 1)[0]
+    assert "list(object({" in declared
+    # Empty default, so a gated-off deployment stays valid; the handler
+    # refuses rather than treating an empty list as a wildcard.
+    assert re.search(r"default\s*=\s*\[\]", declared)
+
+    # The four scalars are gone: the list is the only configuration surface.
+    for name in (
+        "github_installation_id",
+        "github_organization_id",
+        "github_organization_login",
+        "github_app_id",
+        "github_app_private_key_secret_arn",
+    ):
+        assert f'variable "{name}"' not in variables, name
+
+    locals_text = _no_comments(_github_jit_tf())
+    assert "github_primary_organization" not in locals_text
+    assert "github_organizations_env" in locals_text
 
 
 def test_the_sync_function_is_gated_and_creates_no_public_surface():
@@ -1880,7 +2078,13 @@ def test_every_github_dead_letter_queue_has_an_alarm_that_fires_on_ONE_message()
     text = _github_jit_tf()
     dlqs = {name for name in re.findall(r'resource "aws_sqs_queue" "(\w+_dlq)"', text)}
 
-    assert dlqs == {"github_grant_dlq", "github_revoke_dlq", "github_authorize_dlq"}, sorted(dlqs)
+    assert dlqs == {
+        "github_grant_dlq",
+        "github_revoke_dlq",
+        "github_authorize_dlq",
+        "github_team_grant_dlq",
+        "github_team_revoke_dlq",
+    }, sorted(dlqs)
 
     alarms = re.findall(r'resource "aws_cloudwatch_metric_alarm" "(\w+)"', text)
     alarmed = set()
@@ -2090,6 +2294,7 @@ def test_every_env_var_the_grant_worker_transitively_reads_is_set_on_its_functio
     assert "GITHUB_ENTITLEMENTS_TABLE" in required, "the get_table_name derivation has gone blind"
     assert "GITHUB_CATALOG_TABLE" in required, "the catalog get_table_name derivation has gone blind"
     assert "GITHUB_REVOKE_QUEUE_ARN" in required, "the expiry-target read is not being seen"
+    assert "GITHUB_ORGANIZATIONS" in required, "the organization-list read is not being seen"
     assert len(required) >= 8, f"only found {sorted(required)} -- the scan has gone stale"
 
     environment = _grant_worker_block().split("environment {", maxsplit=1)[1]
@@ -2115,6 +2320,7 @@ def test_the_grant_worker_never_receives_the_app_credential():
 
     assert "GITHUB_APP_PRIVATE_KEY_SECRET_ARN" not in assignments
     assert "GITHUB_APP_ID" not in assignments
+    assert "GITHUB_APPS" not in assignments
     # TASK 21: SLACK_GATEWAY_FUNCTION_NAME is the one allowed exception, the
     # same narrow carve-out as the revoke worker's equivalent pin -- it is a
     # function NAME, not a credential; the boundary Lambda holds the bot
@@ -2510,6 +2716,34 @@ def test_the_authority_sends_to_the_real_grant_queue():
     )
 
 
+def test_the_authority_is_wired_for_team_requests():
+    """The team path's table is read one row at a time, its envelope goes to the
+    real team queue and its environment names all three.
+    """
+    policy = _no_comments(_policy_block("github_authority_exec"))
+    statements = _iam_statements(policy)
+
+    [table] = [s for s in statements if "github_team_entitlements" in s]
+    assert _values(table, "Action|actions") == ["dynamodb:GetItem"]
+    assert re.findall(r"Resource\s*=\s*(.+)", table) == ["[aws_dynamodb_table.github_team_entitlements.arn]"]
+
+    [send] = [s for s in statements if "github-team-grant" in s]
+    assert _values(send, "Action|actions") == ["sqs:SendMessage"]
+    assert _values(send, "Resource|resources") == [
+        "arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-team-grant"
+    ]
+
+    queue = _block(_github_jit_tf(), "aws_sqs_queue", "github_team_grant")
+    assert 'name                       = "cloud-access-bot-github-team-grant"' in queue
+    function = _block(_github_jit_tf(), "aws_lambda_function", "github_authority")
+    for name, value in (
+        ("GITHUB_CATALOG_TABLE", "aws_dynamodb_table.github_catalog.name"),
+        ("GITHUB_TEAM_ENTITLEMENTS_TABLE", "aws_dynamodb_table.github_team_entitlements.name"),
+        ("GITHUB_TEAM_GRANT_QUEUE_URL", "local.github_team_grant_queue_url"),
+    ):
+        assert re.search(rf"^\s*{name}\s*=\s*{re.escape(value)}\s*$", function, re.MULTILINE), name
+
+
 def test_the_grant_worker_timeout_and_the_queue_visibility_stay_in_the_six_times_relationship():
     """RE-DERIVED AGAINST THE DECLARED TIMEOUT, as Task 16 required once this
     function existed.
@@ -2602,7 +2836,7 @@ def test_every_env_var_the_revoke_worker_transitively_reads_is_set_on_its_functi
     # that trivially passes.
     assert "GITHUB_ENTITLEMENTS_TABLE" in required, "the get_table_name derivation has gone blind"
     assert "GITHUB_REVOKE_BROKER_FUNCTION_NAME" in required, "the broker-name read is not being seen"
-    assert "GITHUB_ORGANIZATION_LOGIN" in required, "the configured-scope read is not being seen"
+    assert "GITHUB_ORGANIZATIONS" in required, "the configured-scope read is not being seen"
     assert len(required) >= 3, f"only found {sorted(required)} -- the scan has gone stale"
 
     environment = _revoke_worker_block().split("environment {", maxsplit=1)[1]
@@ -2686,6 +2920,11 @@ def test_the_revoke_worker_never_receives_the_app_credential_or_a_signing_key():
 
     assert "GITHUB_APP_PRIVATE_KEY_SECRET_ARN" not in assignments
     assert "GITHUB_APP_ID" not in assignments
+    assert "GITHUB_APPS" not in assignments
+    # SLACK_GATEWAY_FUNCTION_NAME is the one allowed exception --
+    # it is a function NAME, not a credential; the boundary Lambda holds the
+    # bot token, and this worker only ever invokes it through the gateway.
+    # The SSM_ ban and the ban on every OTHER Slack-prefixed name still bite.
     assert not [
         name
         for name in assignments
@@ -2760,6 +2999,20 @@ def test_the_scim_deprovision_path_can_enqueue_github_cleanup_but_nothing_more()
     assert "cloud-access-bot-github-revoke" in policy, (
         "the SCIM de-provision path cannot enqueue GitHub cleanup: no SendMessage on the revoke queue"
     )
+    # One statement per queue: the repository grant stays as it was.
+    sends = [s for s in _iam_statements(_no_comments(policy)) if "sqs:SendMessage" in s]
+    assert [_values(s, "Resource|resources") for s in sends] == [
+        [f"arn:aws:sqs:${{var.aws_region}}:${{var.aws_account_id}}:cloud-access-bot-{name}"]
+        for name in ("github-revoke", "github-team-revoke")
+    ]
+    # The boundary imports the sweep and holds its variables, but never runs it.
+    for filename, name in (
+        ("trusted_authority.tf", "slack_boundary_exec"),
+        ("github_jit.tf", "slack_boundary_authority"),
+    ):
+        boundary = _no_comments(_block((TERRAFORM_DIR / filename).read_text(), "aws_iam_role_policy", name))
+        assert "cloud-access-bot-github-team-revoke" not in boundary, name
+        assert "github_team_revoke" not in boundary, name
     declared = set(re.findall(r'"(sqs:[A-Za-z]+)"', policy))
     assert declared == {"sqs:SendMessage"}, (
         f"the revoke Lambda's SQS actions are {sorted(declared)} -- it ASKS for cleanup and never consumes"
@@ -2772,6 +3025,21 @@ def test_the_scim_deprovision_path_can_enqueue_github_cleanup_but_nothing_more()
             assert "github_entitlements" not in statement, action
             assert "github_authority" not in statement, action
     assert "kms:Sign" not in policy
+
+
+def test_the_revoke_role_cannot_write_team_grants():
+    """Offboarding reads a leaver's team grants and asks the team revoke worker
+    to end them. The actions are exact: a write here would let a public SCIM
+    event change what may be removed."""
+    policy = _no_comments(_block((TERRAFORM_DIR / "grant_worker.tf").read_text(), "aws_iam_role_policy", "revoke_exec"))
+    team = [s for s in _iam_statements(policy) if "github_team_entitlements" in s]
+
+    assert {(tuple(_values(s, "Action|actions")), " ".join(re.findall(r"Resource\s*=\s*(.+)", s))) for s in team} == {
+        (("dynamodb:GetItem",), "[local.github_team_entitlements_table_arn]"),
+        (("dynamodb:Query",), '["${local.github_team_entitlements_table_arn}/index/subject-index"]'),
+    }
+    local = re.search(r"github_team_entitlements_table_arn\s*=\s*(\S+)", _github_jit_tf()).group(1)
+    assert local == "aws_dynamodb_table.github_team_entitlements.arn"
 
 
 def test_the_scim_deprovision_path_is_given_the_queue_it_reads_from_the_environment():
@@ -2787,6 +3055,13 @@ def test_the_scim_deprovision_path_is_given_the_queue_it_reads_from_the_environm
     revoke_function = _block(text, "aws_lambda_function", "revoke")
 
     assert "GITHUB_REVOKE_QUEUE_URL" in revoke_function
+    for line in (
+        r"GITHUB_TEAM_REVOKE_QUEUE_URL\s*=\s*local\.github_team_revoke_queue_url\b",
+        r"GITHUB_TEAM_ENTITLEMENTS_TABLE\s*=\s*local\.github_team_entitlements_table_nm\b",
+    ):
+        assert re.search(line, revoke_function), line
+    boundary = _block((TERRAFORM_DIR / "trusted_authority.tf").read_text(), "aws_lambda_function", "slack_boundary")
+    assert re.search(r"GITHUB_TEAM_REVOKE_QUEUE_URL\s*=\s*local\.github_team_revoke_queue_url\b", boundary)
     # The tables its lease enumeration reads, for the same reason: unset,
     # get_table_name silently falls back to a default name.
     assert "GITHUB_ENTITLEMENTS_TABLE" in revoke_function
@@ -2972,6 +3247,10 @@ def test_every_env_var_the_reconcile_handler_reads_is_enumerated_for_task_20():
         # an unset URL means every hand-off silently vanishes while the sweep
         # logs a clean pass.
         "GITHUB_REVOKE_QUEUE_URL",
+        # The two queues the team pass sends to. REQUIRED, but their absence
+        # only fails that pass.
+        "GITHUB_TEAM_GRANT_QUEUE_URL",
+        "GITHUB_TEAM_REVOKE_QUEUE_URL",
         # GITHUB_ENTITLEMENTS_TABLE is resolved through
         # src.config.get_table_name rather than read directly, so it does not
         # appear here -- but Task 20 must still wire it, because get_table_name
@@ -3150,6 +3429,50 @@ def test_the_reconcile_queue_url_addresses_the_real_revoke_queue():
     assert "sqs:SendMessage" in policy
     assert "cloud-access-bot-github-revoke" in policy
     assert 'resource "aws_sqs_queue" "github_revoke"' in tf
+
+
+def test_the_sweep_holds_exactly_what_the_team_pass_needs():
+    policy = _no_comments(_policy_block("github_reconciliation_exec"))
+    statements = _iam_statements(policy)
+
+    team_table = [s for s in statements if "github_team_entitlements" in s]
+    assert len(team_table) == 1
+    # No PutItem: the pass only updates rows that exist.
+    assert sorted(_values(team_table[0], "Action|actions")) == [
+        "dynamodb:GetItem",
+        "dynamodb:Query",
+        "dynamodb:UpdateItem",
+    ]
+    assert re.search(
+        r"Resource\s*=\s*\[\s*aws_dynamodb_table\.github_team_entitlements\.arn,\s*"
+        r'"\$\{aws_dynamodb_table\.github_team_entitlements\.arn\}/index/due-index",?\s*\]',
+        team_table[0],
+    )
+
+    [send] = [s for s in statements if "sqs:SendMessage" in s]
+    assert _values(send, "Action|actions") == ["sqs:SendMessage"]
+    assert sorted(_values(send, "Resource|resources")) == [
+        f"arn:aws:sqs:${{var.aws_region}}:${{var.aws_account_id}}:cloud-access-bot-{name}"
+        for name in ("github-revoke", "github-team-grant", "github-team-revoke")
+    ]
+
+
+def test_the_sweep_is_given_the_team_table_and_both_team_queues():
+    environment = _reconcile_function_block().split("environment {", maxsplit=1)[1]
+    tf = _github_jit_tf()
+
+    assert re.search(
+        r"GITHUB_TEAM_ENTITLEMENTS_TABLE\s*=\s*aws_dynamodb_table\.github_team_entitlements\.name", environment
+    )
+    for kind in ("grant", "revoke"):
+        local = f"github_team_{kind}_queue_url"
+        assert re.search(rf"GITHUB_TEAM_{kind.upper()}_QUEUE_URL\s*=\s*local\.{local}\b", environment), kind
+        url = re.search(rf'{local}\s*=\s*"([^"]+)"', tf).group(1)
+        assert url == (
+            f"https://sqs.${{var.aws_region}}.amazonaws.com/${{var.aws_account_id}}/cloud-access-bot-github-team-{kind}"
+        )
+        queue = _block(tf, "aws_sqs_queue", f"github_team_{kind}")
+        assert re.search(rf'name\s*=\s*"cloud-access-bot-github-team-{kind}"', queue)
 
 
 def test_the_sweep_holds_no_broker_invoke():
@@ -3502,7 +3825,7 @@ def test_the_main_lambda_never_holds_the_github_app_credential():
 
     main_function = _block(Path(TERRAFORM_DIR / "lambda.tf").read_text(), "aws_lambda_function", "main")
 
-    for forbidden in ("GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY_SECRET_ARN"):
+    for forbidden in ("GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY_SECRET_ARN", "GITHUB_APPS"):
         assert forbidden not in main_function, (
             f"{forbidden} must never reach the general Slack Lambda -- grants are issued "
             "by the authority and its workers, which hold the credential"
@@ -3729,14 +4052,70 @@ def test_the_pending_index_matches_the_code_contract_exactly():
     assert re.search(r'projection_type\s*=\s*"KEYS_ONLY"', index)
 
 
-def test_the_authority_table_declares_exactly_one_secondary_index():
+def test_the_authority_table_declares_exactly_two_secondary_indexes():
     """Fix round 1 (Opus review, I1): counted on COMMENT-STRIPPED text with a
     regex anchored on a real `global_secondary_index {` block start, not a
     bare substring count -- a bare count matches the phrase appearing in a
     comment (e.g. one restating a deleted block) just as readily as a real
-    declaration."""
+    declaration. Project 2 Task 5 adds `github-subject-index` as the second
+    (AWS allows one GSI creation per apply, and this is the only one in R0)."""
     block = _no_comments(_table_block("github_authority"))
-    assert len(re.findall(r"^\s*global_secondary_index\s*\{", block, re.MULTILINE)) == 1
+    assert len(re.findall(r"^\s*global_secondary_index\s*\{", block, re.MULTILINE)) == 2
+
+
+def test_the_authority_table_has_the_subject_index_exactly():
+    block = _no_comments(_table_block("github_authority"))
+    bodies = re.findall(r"^\s*global_secondary_index\s*\{(.*?)^\s*\}", block, re.MULTILINE | re.DOTALL)
+    assert len(bodies) == 2
+    subject = [b for b in bodies if "github-subject-index" in b]
+    assert len(subject) == 1
+    index = subject[0]
+    assert re.search(r'name\s*=\s*"github-subject-index"', index)
+    assert re.search(r'hash_key\s*=\s*"identity_github_user_id"', index)
+    assert re.search(r'range_key\s*=\s*"requested_at"', index)
+    assert re.search(r'projection_type\s*=\s*"KEYS_ONLY"', index)
+    for name in ("identity_github_user_id", "requested_at"):
+        assert re.search(rf'attribute\s*\{{\s*name\s*=\s*"{name}"\s*type\s*=\s*"S"\s*\}}', block), name
+
+
+def test_only_the_boundary_may_query_the_subject_index():
+    holders = _roles_holding("dynamodb:Query", on_resource="/index/github-subject-index")
+    assert holders, "the subject-index Query pin found no statements -- it is passing vacuously"
+    # _roles_holding reports the ROLE; slack_boundary_authority is the policy on slack_boundary_exec.
+    assert holders == {"slack_boundary_exec"}, sorted(holders)
+
+
+def test_the_boundary_holds_no_table_wide_query_on_authority():
+    text = _no_comments(_github_jit_tf())
+    chunk = text.split('resource "aws_iam_role_policy" "slack_boundary_authority"', maxsplit=1)[1]
+    body = chunk.split("\nresource ", maxsplit=1)[0]
+    statements = _statements_granting(body, "dynamodb:Query")
+    assert statements
+    seen: list[str] = []
+    for statement in statements:
+        # EVERY reference to the table ARN (interpolated or bare) must be the
+        # subject index; no exemption for the `${...}` form, which is the form
+        # the statement is actually written in.
+        references = re.findall(r"aws_dynamodb_table\.github_authority\.arn(.{0,40})", statement)
+        seen.extend(references)
+        for tail in references:
+            assert tail.startswith("}/index/github-subject-index") or tail.startswith("/index/github-subject-index"), (
+                statement
+            )
+    assert seen, "no Query statement references the authority table -- this pin is vacuous"
+
+
+def test_the_subject_index_statement_grants_exactly_query():
+    text = _no_comments(_github_jit_tf())
+    chunk = text.split('resource "aws_iam_role_policy" "slack_boundary_authority"', maxsplit=1)[1]
+    body = chunk.split("\nresource ", maxsplit=1)[0]
+    statements = [
+        statement
+        for statement in _statements_granting(body, "dynamodb:Query")
+        if "/index/github-subject-index" in statement
+    ]
+    assert len(statements) == 1, statements
+    assert re.search(r"Action\s*=\s*\[\s*\"dynamodb:Query\"\s*\]", statements[0]), statements[0]
 
 
 def test_the_authority_table_keeps_its_protections():
@@ -4360,12 +4739,14 @@ def test_the_dispatch_failed_filter_has_an_alarm_to_ops_email():
     assert lines[0] == _authority_count_expression()
 
 
-def test_the_two_count_zero_functions_ignore_tag_drift():
+def test_the_grant_gated_and_team_broker_functions_ignore_tag_drift():
     """Ruling 4 / brief item: `ignore_changes = [tags, tags_all]` on
     aws_lambda_function.github_grant_worker and
     aws_lambda_function.github_broker_grant (both `count = 0` today via the
-    grant flag, so this is harmless now and correct at creation) -- NOT on
-    any of the deployed GitHub functions.
+    grant flag, so this is harmless now and correct at creation) and on the
+    two team brokers and the two team workers, which are new functions too --
+    NOT on any of the other
+    deployed GitHub functions.
 
     THE NEGATIVE HALF IS DERIVED, not a hand-picked sample of three: it is
     every OTHER function in test_github_jit_deploy.py's own GITHUB_FUNCTIONS
@@ -4377,12 +4758,13 @@ def test_the_two_count_zero_functions_ignore_tag_drift():
 
     assert set(GRANT_FUNCTIONS) == {"github_grant_worker", "github_broker_grant"}
 
-    for function in GRANT_FUNCTIONS:
+    ignoring = {*GRANT_FUNCTIONS, *TEAM_BROKERS, "github_team_grant_worker", "github_team_revoke_worker"}
+    for function in ignoring:
         block = _no_comments(_block(_github_jit_tf(), "aws_lambda_function", function))
         assert re.search(r"lifecycle\s*\{[^}]*ignore_changes\s*=\s*\[tags,\s*tags_all\]", block), function
 
     # Ruling 4's other half: the DEPLOYED github functions must NOT gain this.
-    for function in set(GITHUB_FUNCTIONS) - set(GRANT_FUNCTIONS):
+    for function in set(GITHUB_FUNCTIONS) - ignoring:
         block = _no_comments(_block(_github_jit_tf(), "aws_lambda_function", function))
         assert "ignore_changes" not in block, (
             f"{function} is a deployed GitHub function and must not carry ignore_changes (Ruling 4)"
@@ -4450,6 +4832,18 @@ def test_the_stale_blocker_tokens_match_the_code():
         assert re.search(rf'logger\.error\(\s*"{re.escape(token)} ', source), (
             f"{module.name} must log {token!r} through logger.error"
         )
+
+
+def test_the_sustained_backlog_alarm_names_the_unknown_kind_backlog():
+    text = _no_comments(_github_jit_tf())
+    alarm = _block(text, "aws_cloudwatch_metric_alarm", "github_reconcile_backlog_sustained")
+    description = re.search(r'alarm_description\s*=\s*"((?:[^"\\]|\\.)*)"', alarm).group(1)
+
+    token = "github_jit.reconcile.unsupported_backlog"
+    assert f"look for {token}" in description
+    assert len(description) <= 1024
+    source = (TERRAFORM_DIR.parents[1] / "src/github_jit/reconcile.py").read_text()
+    assert f'"{token} ' in source, "the named log line was renamed"
 
 
 def test_the_pass_degraded_pattern_matches_the_token_the_handler_logs():
@@ -4566,3 +4960,603 @@ def test_stuck_age_exceeds_every_lease_holders_lifetime():
         f"STUCK_IN_FLIGHT_AGE ({STUCK_IN_FLIGHT_AGE}) must exceed worker timeout + quarantine + two sweep "
         f"intervals = {needed}s, or the detector could reap a row a live holder still owns"
     )
+
+
+# ---------------------------------------------------------------------------
+# The two team brokers
+# ---------------------------------------------------------------------------
+
+TEAM_BROKERS = ("github_team_broker_grant", "github_team_broker_revoke")
+_WORKERS_AND_GRANT = "var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0"
+_WORKERS = "var.flag_github_jit_workers_enabled ? 1 : 0"
+
+
+def _braced_blocks(text: str) -> list[tuple[int, int]]:
+    """Every ``{...}`` span. Braces inside strings do not count."""
+    spans, opened, position = [], [], 0
+    while position < len(text):
+        char = text[position]
+        if char == '"':
+            position += 1
+            while position < len(text) and text[position] not in '"\n':
+                position += 2 if text[position] == "\\" else 1
+        elif char == "{":
+            opened.append(position)
+        elif char == "}" and opened:
+            spans.append((opened.pop(), position + 1))
+        position += 1
+    return spans
+
+
+def _iam_statements(chunk: str) -> list[str]:
+    """The innermost block around each ``Action``, however the list is laid out."""
+    spans = _braced_blocks(chunk)
+    found = set()
+    for match in re.finditer(r"(?<![\w.])(?:Action|actions)\s*=", chunk):
+        around = [span for span in spans if span[0] < match.start() < span[1]]
+        if around:
+            found.add(min(around, key=lambda span: span[1] - span[0]))
+    return [chunk[start:end] for start, end in sorted(found)]
+
+
+def _expression(text: str) -> str:
+    """The whole value that starts ``text``: brackets balanced, however many lines."""
+    depth, position = 0, 0
+    while position < len(text):
+        char = text[position]
+        if char == '"':
+            position += 1
+            while position < len(text) and text[position] not in '"\n':
+                position += 2 if text[position] == "\\" else 1
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif char in ",\n" and depth == 0:
+            break
+        position += 1
+    return text[:position]
+
+
+def _expressions(statement: str, keys: str) -> list[str]:
+    """What is assigned to any of ``keys``."""
+    return [_expression(statement[match.end() :]) for match in re.finditer(rf"(?<![\w.])(?:{keys})\s*=\s*", statement)]
+
+
+def _strings(expression: str) -> list[str]:
+    return re.findall(r'"((?:[^"\\]|\\.)*)"', expression)
+
+
+def _values(statement: str, keys: str) -> list[str]:
+    """Every quoted string anywhere in what is assigned to any of ``keys``."""
+    return [value for expression in _expressions(statement, keys) for value in _strings(expression)]
+
+
+def _refers(expression: str) -> bool:
+    bare = re.sub(r'"(?:[^"\\]|\\.)*"', '""', expression)
+    return bool(re.search(r"\b(?:aws_\w+|local|var|data|module)\.\w+", bare))
+
+
+def _is_readable(statement: str, keys: str) -> bool:
+    expressions = _expressions(statement, keys)
+    return bool(expressions) and all(_strings(e) or _refers(e) for e in expressions)
+
+
+def _allows_invoke(statement: str) -> bool:
+    if re.search(r'(?:Effect|effect)\s*=\s*"Deny"', statement):
+        return False
+    # An action that is not spelled out here may be an invoke.
+    if not _is_readable(statement, "Action|actions") or any(
+        _refers(e) for e in _expressions(statement, "Action|actions")
+    ):
+        return True
+    # IAM matches actions without regard to case, with ``*`` and ``?``.
+    return any(fnmatchcase("lambda:invokefunction", a.lower()) for a in _values(statement, "Action|actions"))
+
+
+def _covers(entry: str, arn: str) -> bool:
+    """Whether a Resource entry reaches ``arn``, qualified or not."""
+    known = {"project_name": "cloud-access-bot", "aws_region": "us-east-1", "aws_account_id": "111111111111"}
+    for name, value in known.items():
+        entry = entry.replace(f"${{var.{name}}}", value)
+    head, separator, tail = entry.partition(":function:")
+    if separator:
+        # Before the name an unknown value may be any region or account.
+        entry = re.sub(r"\$\{[^}]*\}", "*", head) + separator + tail
+    entry = re.sub(r"\$\{[^}]*\}", "<unknown>", entry)
+    return fnmatchcase(arn, entry) or fnmatchcase(f"{arn}:live", entry)
+
+
+def _is_only_a_permissions_boundary(chunk: str) -> bool:
+    """A boundary caps a role's rights and grants none."""
+    match = re.match(r'resource "aws_iam_policy" "(\w+)"', chunk)
+    if not match:
+        return False
+    everything = "\n".join(_no_comments(text) for text in _every_tf_file().values())
+    reference = rf"aws_iam_policy\.{match.group(1)}\.arn"
+    return bool(re.search(rf"permissions_boundary\s*=\s*{reference}", everything)) and not re.search(
+        rf"policy_arn\s*=\s*{reference}", everything
+    )
+
+
+def test_only_team_brokers_and_their_workers_name_the_team_brokers():
+    """Each team worker may invoke its own broker and no other. Nothing else may
+    invoke either team broker.
+
+    Inline statements only: an AWS managed policy is not expanded, and
+    ``cab-ci-deploy`` holds AdministratorAccess.
+    """
+    functions = set(re.findall(r'resource "aws_lambda_function" "(github_team_broker_\w+)"', _github_jit_tf()))
+    assert functions == set(TEAM_BROKERS)
+
+    arn = "arn:aws:lambda:us-east-1:111111111111:function:cloud-access-bot-github-{}"
+    teams = {lane: arn.format(f"team-broker-{lane}") for lane in ("grant", "revoke")}
+    a_real_grant_is_seen = False
+    holders = []
+    for name, text in _every_tf_file().items():
+        for chunk in _per_resource(_no_comments(text)):
+            if _is_only_a_permissions_boundary(chunk):
+                continue
+            for statement in _iam_statements(chunk):
+                if not _allows_invoke(statement):
+                    continue
+                for keys in ("Action|actions", "Resource|resources"):
+                    where = f"cannot read {keys} in {name}, {chunk.splitlines()[0]}"
+                    assert _is_readable(statement, keys), f"{where}: {statement}"
+                entries = _values(statement, "Resource|resources")
+                a_real_grant_is_seen |= any(_covers(entry, arn.format("broker-grant")) for entry in entries)
+                reached = {lane for lane, team in teams.items() if any(_covers(entry, team) for entry in entries)}
+                named = "github-team-broker" in statement or "github_team_broker" in statement
+                if reached or named:
+                    holders.append((chunk, statement, reached, entries))
+    assert a_real_grant_is_seen, "the grant worker's invoke was not seen -- the pin is blind"
+
+    assert len(holders) == 2, [chunk.splitlines()[0] for chunk, *_ in holders]
+    by_policy = {
+        chunk.splitlines()[0]: (chunk, statement, reached, entries) for chunk, statement, reached, entries in holders
+    }
+    for lane in ("grant", "revoke"):
+        worker = f"github_team_{lane}_worker"
+        chunk, statement, reached, entries = by_policy[f'resource "aws_iam_role_policy" "{worker}_broker_invoke" {{']
+        assert re.findall(r"(?m)^\s*role\s*=\s*(\S+)", chunk) == [f"aws_iam_role.{worker}_exec.id"]
+        assert reached == {lane}
+        assert _values(statement, "Action|actions") == ["lambda:InvokeFunction"]
+        assert entries == [
+            "arn:aws:lambda:${var.aws_region}:${var.aws_account_id}:function:"
+            f"${{var.project_name}}-github-team-broker-{lane}"
+        ]
+
+
+TEAM_BROKER_FAILURE_TOKENS = {
+    "github_jit.team_broker_handler.failed",
+    "github_jit.team_broker.failed",
+    "github_jit.team_broker.no_token",
+}
+
+
+def _logged_event_names() -> set[str]:
+    """The first word of every message the team broker code logs at INFO or above."""
+    import ast
+
+    names = set()
+    for module in ("app_github_team_broker.py", "github_jit/team_broker.py"):
+        for node in ast.walk(ast.parse((TERRAFORM_DIR.parents[1] / "src" / module).read_text())):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "logger"
+                and node.func.attr in ("info", "warning", "error", "critical")
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+            ):
+                names.add(node.args[0].value.split(" ", maxsplit=1)[0])
+    return names
+
+
+def test_a_failing_team_grant_broker_raises_an_alarm():
+    """The handler answers instead of raising, so ``Errors`` never counts these."""
+    text = _no_comments(_github_jit_tf())
+    filter_block = _block(text, "aws_cloudwatch_log_metric_filter", "github_team_broker_grant_failed")
+    alarm = _block(text, "aws_cloudwatch_metric_alarm", "github_team_broker_grant_failed")
+
+    pattern = re.search(r'pattern\s*=\s*"((?:[^"\\]|\\.)*)"', filter_block).group(1).replace('\\"', '"')
+    terms = re.findall(r'\?"([^"]+)"', pattern)
+    assert pattern == " ".join(f'?"{term}"' for term in terms), "every term must be an OR term"
+    assert set(terms) == TEAM_BROKER_FAILURE_TOKENS
+    assert TEAM_BROKER_FAILURE_TOKENS <= _logged_event_names(), "a filtered log line was renamed"
+
+    reference = "aws_cloudwatch_log_metric_filter.github_team_broker_grant_failed[0].metric_transformation[0]"
+    for body, line in (
+        (filter_block, rf"count\s*=\s*{re.escape(_WORKERS_AND_GRANT)}"),
+        (filter_block, r"log_group_name\s*=\s*aws_cloudwatch_log_group\.github_team_broker_grant\[0\]\.name"),
+        (filter_block, r'value\s*=\s*"1"'),
+        (filter_block, r"default_value\s*=\s*0\b"),
+        (alarm, rf"count\s*=\s*{re.escape(_WORKERS_AND_GRANT)}"),
+        (alarm, rf"metric_name\s*=\s*{re.escape(reference)}\.name"),
+        (alarm, rf"namespace\s*=\s*{re.escape(reference)}\.namespace"),
+        (alarm, r'comparison_operator\s*=\s*"GreaterThanThreshold"'),
+        (alarm, r"evaluation_periods\s*=\s*1\b"),
+        (alarm, r"threshold\s*=\s*0\b"),
+        (alarm, r"period\s*=\s*300\b"),
+        (alarm, r'statistic\s*=\s*"Sum"'),
+        (alarm, r'treat_missing_data\s*=\s*"notBreaching"'),
+        (alarm, r"alarm_actions\s*=\s*\[aws_sns_topic\.ops_email\.arn\]"),
+    ):
+        assert re.search(line, body), line
+
+
+def _statement(actions, resource):
+    return (tuple(f'"{action}"' for action in actions), resource)
+
+
+@pytest.mark.parametrize(
+    ("function", "count", "environment", "statements"),
+    [
+        (
+            "github_team_broker_grant",
+            _WORKERS_AND_GRANT,
+            {
+                "GITHUB_TEAM_ORGANIZATION_ID",
+                "GITHUB_BLOCKED_TEAM_IDS",
+                "GITHUB_APPS",
+                "GITHUB_ORGANIZATIONS",
+                "POLICY_AUTHORITY_TABLE",
+                "GITHUB_AUTHORITY_TABLE",
+                "GITHUB_TEAM_ENTITLEMENTS_TABLE",
+                "KILL_SWITCHES_TABLE",
+            },
+            [
+                _statement(["dynamodb:Scan", "dynamodb:DescribeTable"], "[aws_dynamodb_table.kill_switches.arn]"),
+                _statement(["dynamodb:GetItem"], "[aws_dynamodb_table.github_authority.arn]"),
+                _statement(["dynamodb:GetItem"], "[aws_dynamodb_table.github_team_entitlements.arn]"),
+                _statement(["dynamodb:GetItem"], "[aws_dynamodb_table.policy_authority.arn]"),
+                _statement(["secretsmanager:GetSecretValue"], "local.github_app_secret_arns"),
+            ],
+        ),
+        (
+            "github_team_broker_revoke",
+            _WORKERS,
+            {
+                "GITHUB_TEAM_ORGANIZATION_ID",
+                "GITHUB_BLOCKED_TEAM_IDS",
+                "GITHUB_APPS",
+                "GITHUB_ORGANIZATIONS",
+                "POLICY_AUTHORITY_TABLE",
+                "GITHUB_TEAM_ENTITLEMENTS_TABLE",
+                "KILL_SWITCHES_TABLE",
+            },
+            [
+                _statement(["dynamodb:Scan", "dynamodb:DescribeTable"], "[aws_dynamodb_table.kill_switches.arn]"),
+                _statement(["dynamodb:GetItem"], "[aws_dynamodb_table.github_team_entitlements.arn]"),
+                _statement(["dynamodb:GetItem"], "[aws_dynamodb_table.policy_authority.arn]"),
+                _statement(["secretsmanager:GetSecretValue"], "local.github_app_secret_arns"),
+            ],
+        ),
+    ],
+)
+def test_a_team_broker_is_exactly_what_was_agreed(function, count, environment, statements):
+    from tests.terraform._hcl import env_names
+
+    text = _no_comments(_github_jit_tf())
+    lane = function.rsplit("_", maxsplit=1)[1]
+    body = _block(text, "aws_lambda_function", function)
+    for line in (
+        rf"count\s*=\s*{re.escape(count)}",
+        rf'function_name\s*=\s*"\$\{{var\.project_name\}}-github-team-broker-{lane}"',
+        rf"role\s*=\s*aws_iam_role\.{function}_exec\.arn",
+        r"timeout\s*=\s*45\b",
+        r"memory_size\s*=\s*256\b",
+        r"reserved_concurrent_executions\s*=\s*2\b",
+        rf'command\s*=\s*\["src\.app_github_team_broker\.{lane}_lambda_handler"\]',
+        r"ignore_changes\s*=\s*\[tags, tags_all\]",
+    ):
+        assert re.search(line, body), line
+    assert env_names(text, function) == environment
+
+    policy = _block(text, "aws_iam_role_policy", f"{function}_exec")
+    assert re.search(rf"role\s*=\s*aws_iam_role\.{function}_exec\.id", policy)
+    granted = re.findall(r"Action\s*=\s*\[([^\]]*)\]\s*Resource\s*=\s*([^\n]+)", policy)
+    assert [(tuple(a.strip().split(", ")), r.strip()) for a, r in granted] == statements
+    assert policy.count("Effect") == len(statements)
+
+    alarm = _block(text, "aws_cloudwatch_metric_alarm", f"{function}_errors")
+    assert re.search(r"ok_actions\s*=\s*\[aws_sns_topic\.ops_email\.arn\]", alarm)
+
+    for source in _every_tf_file().values():
+        source = _no_comments(source)
+        for kind in ("aws_lambda_event_source_mapping", "aws_lambda_alias", "aws_lambda_permission"):
+            for chunk in source.split(f'resource "{kind}" ')[1:]:
+                assert "github_team_broker" not in chunk.split("\nresource ", maxsplit=1)[0], kind
+        assert not re.search(r'"aws_lambda_provisioned_concurrency_config" "github_team', source)
+
+
+# ---------------------------------------------------------------------------
+# The team grant worker
+# ---------------------------------------------------------------------------
+
+_TEAM_GRANT_HANDLER = "app_github_team_grant.py"
+_TEAM_GRANT_ENVIRONMENT = {
+    "GITHUB_TEAM_ORGANIZATION_ID",
+    "GITHUB_BLOCKED_TEAM_IDS",
+    "FLAG_GITHUB_JIT_GRANT_ENABLED",
+    "FLAG_GITHUB_JIT_TEAM_REQUESTS",
+    "KILL_SWITCHES_TABLE",
+    "GITHUB_AUTHORITY_TABLE",
+    "GITHUB_AUTHORITY_AUDIT_TABLE",
+    "GITHUB_TEAM_ENTITLEMENTS_TABLE",
+    "GITHUB_AUTHORIZATION_KEY_ID",
+    "GITHUB_TEAM_GRANT_BROKER_FUNCTION_NAME",
+    "GITHUB_TEAM_REVOKE_QUEUE_ARN",
+    "GITHUB_TEAM_EXPIRY_SCHEDULER_ROLE_ARN",
+    "SLACK_GATEWAY_FUNCTION_NAME",
+}
+
+
+def test_the_team_grant_worker_environment_is_exactly_what_it_reads():
+    from tests.terraform._hcl import env_names
+
+    required = _env_vars_the_sync_handler_reads(_TEAM_GRANT_HANDLER)
+
+    assert "GITHUB_TEAM_ENTITLEMENTS_TABLE" in required, "the get_table_name derivation has gone blind"
+    assert "SLACK_GATEWAY_FUNCTION_NAME" in required, "the walk no longer reaches the follow-up nudge"
+    assert not required - RUNTIME_PROVIDED_ENV - _TEAM_GRANT_ENVIRONMENT
+    assert env_names(_github_jit_tf(), "github_team_grant_worker") == _TEAM_GRANT_ENVIRONMENT
+
+
+def test_the_team_grant_worker_holds_exactly_what_its_code_calls():
+    policy = _no_comments(_block(_github_jit_tf(), "aws_iam_role_policy", "github_team_grant_worker_exec"))
+    granted = {
+        (tuple(sorted(_values(s, "Action|actions"))), " ".join(re.findall(r"Resource\s*=\s*(.+)", s)))
+        for s in _iam_statements(policy)
+    }
+    scheduler_arn = (
+        "arn:aws:scheduler:${var.aws_region}:${var.aws_account_id}:schedule/cloud-access-bot/github-team-expiry-*"
+    )
+    queue_arn = "arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-team-grant"
+
+    assert granted == {
+        (("dynamodb:DescribeTable", "dynamodb:Scan"), "[aws_dynamodb_table.kill_switches.arn]"),
+        (("dynamodb:GetItem",), "[aws_dynamodb_table.github_authority.arn]"),
+        (
+            ("dynamodb:ConditionCheckItem", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"),
+            "[aws_dynamodb_table.github_team_entitlements.arn]",
+        ),
+        (("dynamodb:PutItem",), "[aws_dynamodb_table.github_authority_audit.arn]"),
+        (("kms:Verify",), "[aws_kms_key.github_authorization.arn]"),
+        (("sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ReceiveMessage"), f'["{queue_arn}"]'),
+        (("scheduler:CreateSchedule", "scheduler:GetSchedule"), f'["{scheduler_arn}"]'),
+        (("iam:PassRole",), "[aws_iam_role.github_team_expiry_scheduler.arn]"),
+        (("lambda:InvokeFunction",), '["${aws_lambda_function.slack_boundary.arn}:live"]'),
+    }
+    assert '"iam:PassedToService" = "scheduler.amazonaws.com"' in policy
+    queue = _block(_github_jit_tf(), "aws_sqs_queue", "github_team_grant")
+    assert 'name                       = "cloud-access-bot-github-team-grant"' in queue
+    assert _roles_holding("iam:PassRole", on_resource="aws_iam_role.github_team_expiry_scheduler.arn") == {
+        "github_team_grant_worker_exec"
+    }
+
+
+def test_the_team_expiry_scheduler_may_only_enqueue_on_the_team_revoke_queue():
+    role = _no_comments(_block(_github_jit_tf(), "aws_iam_role", "github_team_expiry_scheduler"))
+    assert 'Principal = { Service = "scheduler.amazonaws.com" }' in role
+
+    policy = _no_comments(_block(_github_jit_tf(), "aws_iam_role_policy", "github_team_expiry_scheduler_send"))
+    [statement] = _iam_statements(policy)
+    assert _values(statement, "Action|actions") == ["sqs:SendMessage"]
+    assert _values(statement, "Resource|resources") == [
+        "arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-team-revoke"
+    ]
+    queue = _block(_github_jit_tf(), "aws_sqs_queue", "github_team_revoke")
+    assert 'name                       = "cloud-access-bot-github-team-revoke"' in queue
+
+
+def test_the_team_grant_worker_is_shaped_and_gated_as_designed():
+    text = _no_comments(_github_jit_tf())
+    function = _block(text, "aws_lambda_function", "github_team_grant_worker")
+    for line in (
+        r"timeout\s*=\s*100",
+        r"memory_size\s*=\s*512",
+        r"reserved_concurrent_executions\s*=\s*2",
+        r'command\s*=\s*\["src\.app_github_team_grant\.lambda_handler"\]',
+        r"ignore_changes\s*=\s*\[tags, tags_all\]",
+    ):
+        assert re.search(line, function), line
+    mapping = _block(text, "aws_lambda_event_source_mapping", "github_team_grant_worker")
+    assert "aws_sqs_queue.github_team_grant[0].arn" in mapping
+    assert "aws_lambda_function.github_team_grant_worker[0].arn" in mapping
+    assert re.search(r"batch_size\s*=\s*1\b", mapping)
+    assert 'function_response_types = ["ReportBatchItemFailures"]' in mapping
+    for kind, name in (
+        ("aws_lambda_function", "github_team_grant_worker"),
+        ("aws_lambda_event_source_mapping", "github_team_grant_worker"),
+        ("aws_cloudwatch_log_group", "github_team_grant_worker"),
+        ("aws_cloudwatch_metric_alarm", "github_team_grant_worker_errors"),
+    ):
+        assert _WORKERS_AND_GRANT in _block(text, kind, name), name
+
+
+@pytest.mark.parametrize(
+    ("name", "token"),
+    [
+        ("github_team_grant_invitation", "github_jit.team_grant.invitation_detected"),
+        ("github_team_grant_unclear", "github_jit.team_grant.unclear"),
+    ],
+)
+def test_each_team_grant_alert_token_has_an_alarm(name, token):
+    text = _no_comments(_github_jit_tf())
+    filter_block = _block(text, "aws_cloudwatch_log_metric_filter", name)
+    alarm = _block(text, "aws_cloudwatch_metric_alarm", name)
+
+    assert re.search(r'pattern\s*=\s*"\\"(.+)\\""', filter_block).group(1) == token
+    assert "aws_cloudwatch_log_group.github_team_grant_worker[0].name" in filter_block
+    source = (TERRAFORM_DIR.parents[1] / "src/github_jit/team_grant.py").read_text()
+    assert re.search(rf'logger\.error\(\s*"{re.escape(token)} ', source), "a filtered log line was renamed"
+    reference = f"aws_cloudwatch_log_metric_filter.{name}[0].metric_transformation[0]"
+    assert f"{reference}.name" in alarm and f"{reference}.namespace" in alarm
+    assert "aws_sns_topic.ops_email.arn" in alarm
+    assert _WORKERS_AND_GRANT in filter_block and _WORKERS_AND_GRANT in alarm
+
+
+def test_a_team_add_that_cannot_work_raises_an_alarm():
+    """The handler deletes a failed add, so ``Errors`` never counts it. The terms
+    are tied to the log lines in ``tests/github_jit/test_app_github_team_grant.py``."""
+    text = _no_comments(_github_jit_tf())
+    filter_block = _block(text, "aws_cloudwatch_log_metric_filter", "github_team_grant_add_failed")
+    alarm = _block(text, "aws_cloudwatch_metric_alarm", "github_team_grant_add_failed")
+
+    reference = "aws_cloudwatch_log_metric_filter.github_team_grant_add_failed[0].metric_transformation[0]"
+    for body, line in (
+        (filter_block, rf"count\s*=\s*{re.escape(_WORKERS_AND_GRANT)}"),
+        (filter_block, r"log_group_name\s*=\s*aws_cloudwatch_log_group\.github_team_grant_worker\[0\]\.name"),
+        (filter_block, r'value\s*=\s*"1"'),
+        (filter_block, r"default_value\s*=\s*0\b"),
+        (alarm, rf"count\s*=\s*{re.escape(_WORKERS_AND_GRANT)}"),
+        (alarm, rf"metric_name\s*=\s*{re.escape(reference)}\.name"),
+        (alarm, rf"namespace\s*=\s*{re.escape(reference)}\.namespace"),
+        (alarm, r'comparison_operator\s*=\s*"GreaterThanThreshold"'),
+        (alarm, r"evaluation_periods\s*=\s*1\b"),
+        (alarm, r"threshold\s*=\s*0\b"),
+        (alarm, r"period\s*=\s*300\b"),
+        (alarm, r'statistic\s*=\s*"Sum"'),
+        (alarm, r'treat_missing_data\s*=\s*"notBreaching"'),
+        (alarm, r"alarm_actions\s*=\s*\[aws_sns_topic\.ops_email\.arn\]"),
+    ):
+        assert re.search(line, body), line
+
+
+# ---------------------------------------------------------------------------
+# The team revoke worker
+# ---------------------------------------------------------------------------
+
+_TEAM_REVOKE_HANDLER = "app_github_team_revoke.py"
+_TEAM_REVOKE_ENVIRONMENT = {
+    "GITHUB_TEAM_ORGANIZATION_ID",
+    "GITHUB_BLOCKED_TEAM_IDS",
+    "KILL_SWITCHES_TABLE",
+    "GITHUB_TEAM_ENTITLEMENTS_TABLE",
+    "GITHUB_TEAM_REVOKE_BROKER_FUNCTION_NAME",
+    "SLACK_GATEWAY_FUNCTION_NAME",
+}
+
+
+def test_the_team_revoke_worker_environment_is_exactly_what_it_reads():
+    from tests.terraform._hcl import env_names
+
+    required = _env_vars_the_sync_handler_reads(_TEAM_REVOKE_HANDLER)
+
+    assert "GITHUB_TEAM_ENTITLEMENTS_TABLE" in required, "the get_table_name derivation has gone blind"
+    assert "SLACK_GATEWAY_FUNCTION_NAME" in required, "the walk no longer reaches the follow-up nudge"
+    assert not required - RUNTIME_PROVIDED_ENV - _TEAM_REVOKE_ENVIRONMENT
+    assert env_names(_github_jit_tf(), "github_team_revoke_worker") == _TEAM_REVOKE_ENVIRONMENT
+
+
+def test_the_team_revoke_worker_holds_exactly_what_its_code_calls():
+    """No PutItem: a removal only updates rows that exist."""
+    policy = _no_comments(_block(_github_jit_tf(), "aws_iam_role_policy", "github_team_revoke_worker_exec"))
+    granted = {
+        (tuple(sorted(_values(s, "Action|actions"))), " ".join(re.findall(r"Resource\s*=\s*(.+)", s)))
+        for s in _iam_statements(policy)
+    }
+    queue_arn = "arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-team-revoke"
+
+    assert granted == {
+        (("dynamodb:DescribeTable", "dynamodb:Scan"), "[aws_dynamodb_table.kill_switches.arn]"),
+        (("dynamodb:GetItem", "dynamodb:UpdateItem"), "[aws_dynamodb_table.github_team_entitlements.arn]"),
+        (("sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ReceiveMessage"), f'["{queue_arn}"]'),
+        (("lambda:InvokeFunction",), '["${aws_lambda_function.slack_boundary.arn}:live"]'),
+    }
+
+
+def test_the_team_revoke_worker_is_shaped_and_gated_as_designed():
+    text = _no_comments(_github_jit_tf())
+    function = _block(text, "aws_lambda_function", "github_team_revoke_worker")
+    for line in (
+        r'function_name\s*=\s*"\$\{var\.project_name\}-github-team-revoke-worker"',
+        r"role\s*=\s*aws_iam_role\.github_team_revoke_worker_exec\.arn",
+        r"timeout\s*=\s*60\b",
+        r"memory_size\s*=\s*512\b",
+        r"reserved_concurrent_executions\s*=\s*2\b",
+        r'command\s*=\s*\["src\.app_github_team_revoke\.lambda_handler"\]',
+        r"ignore_changes\s*=\s*\[tags, tags_all\]",
+    ):
+        assert re.search(line, function), line
+    mapping = _block(text, "aws_lambda_event_source_mapping", "github_team_revoke_worker")
+    assert "aws_sqs_queue.github_team_revoke[0].arn" in mapping
+    assert "aws_lambda_function.github_team_revoke_worker[0].arn" in mapping
+    assert re.search(r"batch_size\s*=\s*1\b", mapping)
+    assert 'function_response_types = ["ReportBatchItemFailures"]' in mapping
+    for kind, name in (
+        ("aws_lambda_function", "github_team_revoke_worker"),
+        ("aws_lambda_event_source_mapping", "github_team_revoke_worker"),
+        ("aws_cloudwatch_log_group", "github_team_revoke_worker"),
+        ("aws_cloudwatch_metric_alarm", "github_team_revoke_worker_errors"),
+        ("aws_cloudwatch_log_metric_filter", "github_team_revoke_cleanup"),
+        ("aws_cloudwatch_metric_alarm", "github_team_revoke_cleanup"),
+    ):
+        body = _block(text, kind, name)
+        assert re.search(rf"count\s*=\s*{re.escape(_WORKERS)}", body), name
+        assert "flag_github_jit_grant_enabled" not in body, name
+
+
+def test_the_team_revoke_cleanup_alert_has_an_alarm():
+    text = _no_comments(_github_jit_tf())
+    filter_block = _block(text, "aws_cloudwatch_log_metric_filter", "github_team_revoke_cleanup")
+    alarm = _block(text, "aws_cloudwatch_metric_alarm", "github_team_revoke_cleanup")
+    token = "github_jit.team_revoke.cleanup_alert"
+
+    assert re.search(r'pattern\s*=\s*"\\"(.+)\\""', filter_block).group(1) == token
+    source = (TERRAFORM_DIR.parents[1] / "src/github_jit/team_revoke.py").read_text()
+    assert re.search(rf'logger\.error\(\s*"{re.escape(token)} ', source), "a filtered log line was renamed"
+    reference = "aws_cloudwatch_log_metric_filter.github_team_revoke_cleanup[0].metric_transformation[0]"
+    for body, line in (
+        (filter_block, r"log_group_name\s*=\s*aws_cloudwatch_log_group\.github_team_revoke_worker\[0\]\.name"),
+        (filter_block, r'value\s*=\s*"1"'),
+        (filter_block, r"default_value\s*=\s*0\b"),
+        (alarm, rf"metric_name\s*=\s*{re.escape(reference)}\.name"),
+        (alarm, rf"namespace\s*=\s*{re.escape(reference)}\.namespace"),
+        (alarm, r'comparison_operator\s*=\s*"GreaterThanThreshold"'),
+        (alarm, r"evaluation_periods\s*=\s*1\b"),
+        (alarm, r"threshold\s*=\s*0\b"),
+        (alarm, r"period\s*=\s*900\b"),
+        (alarm, r'statistic\s*=\s*"Sum"'),
+        (alarm, r'treat_missing_data\s*=\s*"notBreaching"'),
+        (alarm, r"alarm_actions\s*=\s*\[aws_sns_topic\.ops_email\.arn\]"),
+    ):
+        assert re.search(line, body), line
+
+
+def _seconds(function: str) -> int:
+    body = _no_comments(_block(_github_jit_tf(), "aws_lambda_function", function))
+    return int(re.search(r"(?m)^\s*timeout\s*=\s*(\d+)", body).group(1))
+
+
+def test_the_lease_outlives_the_worker():
+    """A second delivery may act on a grant once its lease has run out."""
+    from src.github_jit import team_entitlement_store as store
+
+    assert store._REMOVING_DUE.total_seconds() == 300
+    assert _seconds("github_team_revoke_worker") < store._REMOVING_DUE.total_seconds()
+    assert _seconds("github_team_grant_worker") < store._ADDING_DUE.total_seconds()
+
+
+@pytest.mark.parametrize("lane", ["grant", "revoke"])
+def test_team_queue_visibility_covers_the_worker(lane):
+    queue = _no_comments(_block(_github_jit_tf(), "aws_sqs_queue", f"github_team_{lane}"))
+    visibility = int(re.search(r"visibility_timeout_seconds\s*=\s*(\d+)", queue).group(1))
+
+    assert visibility >= 6 * _seconds(f"github_team_{lane}_worker")
+
+
+@pytest.mark.parametrize("lane", ["grant", "revoke"])
+def test_a_team_queue_never_drives_more_than_the_worker_reserves(lane):
+    """A throttled delivery uses up a receive and waits out the visibility."""
+    text = _no_comments(_github_jit_tf())
+    worker = f"github_team_{lane}_worker"
+    function = _block(text, "aws_lambda_function", worker)
+    mapping = _block(text, "aws_lambda_event_source_mapping", worker)
+
+    [reserved] = re.findall(r"reserved_concurrent_executions\s*=\s*(\d+)", function)
+    assert re.findall(r"scaling_config\s*\{\s*maximum_concurrency\s*=\s*(\d+)\s*\}", mapping) == [reserved]

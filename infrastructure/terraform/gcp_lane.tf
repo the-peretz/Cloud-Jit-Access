@@ -4,7 +4,7 @@
 # Slack and no decision logic. It holds NO Google key at all: it will reach Google through Workload Identity
 # Federation, presenting its own AWS identity (no SSM parameter, no stored credential), so its role has no ssm:
 # action. Only grant_worker and revoke invoke it, and only through its `live` alias (see the invoke grants below).
-# The reserved concurrency of 3 is the bulkhead: a stuck Google call can occupy at most three executions and can
+# The reserved concurrency of 10 is the bulkhead: a stuck Google call can occupy at most ten executions and can
 # never take concurrency from the shared functions.
 #
 # The lane signs in to Google and makes the project IAM calls. With the two empty federation defaults
@@ -66,8 +66,8 @@ resource "aws_lambda_function" "gcp_lane" {
   timeout   = 30
   # Small on purpose: the lane only signs and issues a few HTTPS requests.
   memory_size = 256
-  # The bulkhead. It is deliberately small; grant_worker and revoke each reserve 3 more (10 -> 13) to cover their lane calls.
-  reserved_concurrent_executions = 3
+  # The bulkhead. It is deliberately small; grant_worker and revoke each reserve 10 more (10 -> 20), one per lane slot, to cover their lane calls.
+  reserved_concurrent_executions = 10
 
   image_config {
     command = ["src.app_lane_gcp.lambda_handler"]
@@ -75,13 +75,14 @@ resource "aws_lambda_function" "gcp_lane" {
 
   environment {
     variables = {
-      GCP_ORGANIZATION_ID        = var.gcp_organization_id
-      GCP_WIF_AUDIENCE           = var.gcp_wif_audience
-      GCP_SERVICE_ACCOUNT_EMAIL  = var.gcp_service_account_email
-      GCP_ALLOWED_MEMBER_DOMAINS = join(",", var.gcp_allowed_member_domains)
-      GCP_EXPIRY_CEILING_HOURS   = tostring(var.gcp_expiry_ceiling_hours)
-      KILL_SWITCHES_TABLE        = aws_dynamodb_table.kill_switches.name
-      FLAG_PROVIDER_GCP          = tostring(var.flag_provider_gcp)
+      GCP_ORGANIZATION_ID                   = var.gcp_organization_id
+      GCP_WIF_AUDIENCE                      = var.gcp_wif_audience
+      GCP_SERVICE_ACCOUNT_EMAIL             = var.gcp_service_account_email
+      GCP_ALLOWED_MEMBER_DOMAINS            = join(",", var.gcp_allowed_member_domains)
+      GCP_EXPIRY_CEILING_HOURS              = tostring(var.gcp_expiry_ceiling_hours)
+      KILL_SWITCHES_TABLE                   = aws_dynamodb_table.kill_switches.name
+      FLAG_PROVIDER_GCP                     = tostring(var.flag_provider_gcp)
+      FLAG_LANES_GCP_PRUNE_EXPIRED_BINDINGS = tostring(var.flag_lanes_gcp_prune_expired_bindings)
     }
   }
 
@@ -186,12 +187,12 @@ resource "aws_cloudwatch_metric_alarm" "gcp_lane_errors" {
   }
 }
 
-# Reserved concurrency 3 makes a throttle the lane's characteristic failure: callers see it as an unknown outcome.
+# Reserved concurrency 10 makes a throttle the lane's characteristic failure: callers see it as an unknown outcome.
 resource "aws_cloudwatch_metric_alarm" "gcp_lane_throttles" {
   count = var.provision_gcp_lane ? 1 : 0
 
   alarm_name          = "${var.project_name}-gcp-lane-live-throttles"
-  alarm_description   = "Any throttle on ${var.project_name}-gcp-lane:live (reserved concurrency 3 exhausted)."
+  alarm_description   = "Any throttle on ${var.project_name}-gcp-lane:live (reserved concurrency 10 exhausted)."
   comparison_operator = "GreaterThanOrEqualToThreshold"
   evaluation_periods  = 1
   period              = 60

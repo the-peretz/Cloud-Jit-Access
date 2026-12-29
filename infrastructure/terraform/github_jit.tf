@@ -25,6 +25,20 @@ variable "github_jit_image_digest" {
 # GRANTS stay here, where set-equality sees them; only the NAMES travel, and
 # the tables are still declared and referenced in exactly one file.
 locals {
+  # THE ORGANIZATION LIST (var.github_organizations), serialised once.
+  # An empty list serialises to "", which refuses at runtime and never means
+  # "any organization".
+  #
+  # "<id>:<login>,<id>:<login>" -- parsed by src/github_jit/org_config.py.
+  github_organizations_env = join(",", [for o in var.github_organizations : "${o.organization_id}:${o.login}"])
+
+  # "<org_id>:<app_id>:<secret_arn>,..." -- ONLY on the five broker functions.
+  # An ARN contains colons; the parser splits each entry with maxsplit=2.
+  github_apps_env = join(",", [for o in var.github_organizations : "${o.organization_id}:${o.app_id}:${o.private_key_secret_arn}"])
+
+  # The App-key secrets the five broker roles may read; never a wildcard.
+  github_app_secret_arns = [for o in var.github_organizations : o.private_key_secret_arn]
+
   github_authority_table_name       = aws_dynamodb_table.github_authority.name
   github_authority_audit_table_name = aws_dynamodb_table.github_authority_audit.name
 
@@ -39,6 +53,9 @@ locals {
   github_catalog_table_arn      = aws_dynamodb_table.github_catalog.arn
   github_entitlements_table_nm  = aws_dynamodb_table.github_entitlements.name
   github_catalog_table_nm       = aws_dynamodb_table.github_catalog.name
+
+  github_team_entitlements_table_nm  = aws_dynamodb_table.github_team_entitlements.name
+  github_team_entitlements_table_arn = aws_dynamodb_table.github_team_entitlements.arn
   # TASK 22. The Slack picker needs the authority tables by NAME to read a
   # prior intent for re-request and to create one. Exported as locals, like
   # the two above, because test_no_file_outside_github_jit_tf_references_a_
@@ -59,6 +76,10 @@ locals {
   # queue (tests/terraform/test_github_jit.py) is the companion pin that
   # ties this string to the real resource either way.
   github_grant_queue_url = "https://sqs.${var.aws_region}.amazonaws.com/${var.aws_account_id}/cloud-access-bot-github-grant"
+
+  # The two team queues the reconciliation sweep sends to, built the same way.
+  github_team_grant_queue_url  = "https://sqs.${var.aws_region}.amazonaws.com/${var.aws_account_id}/cloud-access-bot-github-team-grant"
+  github_team_revoke_queue_url = "https://sqs.${var.aws_region}.amazonaws.com/${var.aws_account_id}/cloud-access-bot-github-team-revoke"
 
 }
 
@@ -111,6 +132,31 @@ resource "aws_dynamodb_table" "github_authority" {
     name            = "pending-index"
     hash_key        = "pending_shard"
     range_key       = "pending_due_at"
+    projection_type = "KEYS_ONLY"
+  }
+
+  # GitHub JIT project 2: "my GitHub requests" (web console + MCP). The list
+  # is every intent of one verified GitHub subject, newest first. KEYS_ONLY:
+  # the reader gets (pk, sk, identity_github_user_id, requested_at) and
+  # re-reads each intent from the base table, so nothing here can be acted
+  # on stale. Only INTENT rows carry `identity_github_user_id`, so the index
+  # is sparse by construction. This is the ONLY GSI added in this release
+  # (AWS allows one creation per apply). Querying it is granted to the
+  # boundary role alone (slack_boundary_authority).
+  attribute {
+    name = "identity_github_user_id"
+    type = "S"
+  }
+
+  attribute {
+    name = "requested_at"
+    type = "S"
+  }
+
+  global_secondary_index {
+    name            = "github-subject-index"
+    hash_key        = "identity_github_user_id"
+    range_key       = "requested_at"
     projection_type = "KEYS_ONLY"
   }
 
@@ -260,6 +306,76 @@ resource "aws_dynamodb_table" "github_entitlements" {
 }
 
 # ---------------------------------------------------------------------------
+# Team membership table
+# ---------------------------------------------------------------------------
+
+# Team memberships the bot gave (src/github_jit/team_entitlement_store.py).
+resource "aws_dynamodb_table" "github_team_entitlements" {
+  name         = "CloudAccess-GitHubTeamEntitlements"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "pk"
+  range_key    = "sk"
+
+  attribute {
+    name = "pk"
+    type = "S"
+  }
+
+  attribute {
+    name = "sk"
+    type = "S"
+  }
+
+  attribute {
+    name = "due_shard"
+    type = "S"
+  }
+
+  attribute {
+    name = "due_at"
+    type = "N"
+  }
+
+  attribute {
+    name = "github_user_id"
+    type = "S"
+  }
+
+  attribute {
+    name = "grant_id"
+    type = "S"
+  }
+
+  # Unfinished work by due time. KEYS_ONLY, as on the entitlement table: an
+  # index is eventually consistent, so the row is read again before acting.
+  global_secondary_index {
+    name            = "due-index"
+    hash_key        = "due_shard"
+    range_key       = "due_at"
+    projection_type = "KEYS_ONLY"
+  }
+
+  # One person's grants, for removing them when the person departs.
+  global_secondary_index {
+    name            = "subject-index"
+    hash_key        = "github_user_id"
+    range_key       = "grant_id"
+    projection_type = "KEYS_ONLY"
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+
+  server_side_encryption {
+    enabled = true
+  }
+
+  # Losing this table loses which memberships the bot gave and may remove.
+  deletion_protection_enabled = true
+}
+
+# ---------------------------------------------------------------------------
 # Catalog / identity table
 # ---------------------------------------------------------------------------
 
@@ -330,6 +446,13 @@ resource "aws_kms_key" "github_authorization" {
   key_usage                = "SIGN_VERIFY"
   customer_master_key_spec = "RSA_4096"
   deletion_window_in_days  = 30
+
+  # Retained versions sign with the key id in their own environment and verifiers use a single key id, so a replace
+  # splits signer and verifier for every retained version. Replacing it is a planned expand/contract change (add the
+  # new key, move the code, let old versions age out, then remove this guard and delete the old key), never one edit.
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_kms_alias" "github_authorization" {
@@ -472,6 +595,19 @@ resource "aws_iam_role_policy" "github_authority_exec" {
         ]
       },
       {
+        # TEAM REQUESTS: the one grant row of the request being dispatched,
+        # read to see whether it was already applied. The team workers write it.
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem"]
+        Resource = [aws_dynamodb_table.github_team_entitlements.arn]
+      },
+      {
+        # The signed team envelope. Constructed, as the grant queue's is.
+        Effect   = "Allow"
+        Action   = ["sqs:SendMessage"]
+        Resource = ["arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-team-grant"]
+      },
+      {
         # TASK 15: THE ADMINISTRATOR BASELINE IMPORT, and nothing else.
         #
         # EntitlementStore.import_baseline is the ONLY documented fallback
@@ -572,9 +708,7 @@ resource "aws_iam_role_policy" "github_authority_exec" {
         #
         # ``get_scim_group_ids`` -> ``dynamo.scan_scim_group_items`` resolves
         # the live group set a group-scoped rule intersects against; passing
-        # an empty set would make every group-scoped rule inert (fail-closed,
-        # but the live ruleset is overwhelmingly group-scoped, so it would
-        # present as "my rule does nothing" rather than as an error).
+        # an empty set would make every group-scoped rule inert.
         # ``list_workflows`` -> ``dynamo.scan_workflow_items`` reads the whole
         # ordered set, over which there is no index.
         Effect = "Allow"
@@ -694,6 +828,15 @@ resource "aws_iam_role_policy" "slack_boundary_authority" {
         Resource = [aws_dynamodb_table.github_authority.arn]
       },
       {
+        # GitHub JIT project 2: the "my GitHub requests" list. Query on the
+        # subject index ONLY -- never the table's own keys, never any other
+        # index (the pending-index stays the reconciliation sweep's). Query
+        # is a read, so the writer-set pins are unaffected.
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query"]
+        Resource = ["${aws_dynamodb_table.github_authority.arn}/index/github-subject-index"]
+      },
+      {
         # TASK 23B: THE READS THE SUBMISSION PATH HAS ALWAYS NEEDED, AND NEVER HELD.
         #
         # THIS IS THE ELEVENTH OCCURRENCE of the moto-authorizes-everything
@@ -736,6 +879,18 @@ resource "aws_iam_role_policy" "slack_boundary_authority" {
           aws_dynamodb_table.github_catalog.arn,
           aws_dynamodb_table.github_entitlements.arn,
         ]
+      },
+      {
+        # Team requests, read-only: a grant row by key, and one person's open
+        # temporary grants by index. The team workers alone write them.
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem"]
+        Resource = [aws_dynamodb_table.github_team_entitlements.arn]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query"]
+        Resource = ["${aws_dynamodb_table.github_team_entitlements.arn}/index/subject-index"]
       },
       {
         # TASK 18d. THE ASYNC HAND-OFF TO THE EXECUTION-HALF AUTHORITY, AND
@@ -1199,9 +1354,29 @@ resource "aws_iam_role_policy" "github_reconciliation_exec" {
         # aws_sqs_queue.github_revoke[0].arn is an invalid reference when the
         # gate flag is false. The companion pin connects this string to the
         # real queue.
-        Effect   = "Allow"
-        Action   = ["sqs:SendMessage"]
-        Resource = ["arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-revoke"]
+        #
+        # The two team queues are the team pass's, on the same rule.
+        Effect = "Allow"
+        Action = ["sqs:SendMessage"]
+        Resource = [
+          "arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-revoke",
+          "arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-team-grant",
+          "arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-team-revoke",
+        ]
+      },
+      {
+        # The team pass: the overdue query, the read of each row and the failure
+        # of a reservation that never reached GitHub.
+        Effect = "Allow"
+        Action = [
+          "dynamodb:GetItem",
+          "dynamodb:Query",
+          "dynamodb:UpdateItem",
+        ]
+        Resource = [
+          aws_dynamodb_table.github_team_entitlements.arn,
+          "${aws_dynamodb_table.github_team_entitlements.arn}/index/due-index",
+        ]
       },
       {
         # OPERATOR ALERTS: invoke the Slack gateway on the `live` alias ONLY --
@@ -1365,6 +1540,50 @@ resource "aws_sqs_queue" "github_revoke" {
   })
 }
 
+# Team membership queues. Separate from the repository ones, for the same reason
+# grant and revoke are separate from each other.
+resource "aws_sqs_queue" "github_team_grant_dlq" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name                      = "cloud-access-bot-github-team-grant-dlq"
+  message_retention_seconds = 1209600
+  sqs_managed_sse_enabled   = true
+}
+
+resource "aws_sqs_queue" "github_team_grant" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name                       = "cloud-access-bot-github-team-grant"
+  visibility_timeout_seconds = 600
+  sqs_managed_sse_enabled    = true
+
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.github_team_grant_dlq[0].arn
+    maxReceiveCount     = 5
+  })
+}
+
+resource "aws_sqs_queue" "github_team_revoke_dlq" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name                      = "cloud-access-bot-github-team-revoke-dlq"
+  message_retention_seconds = 1209600
+  sqs_managed_sse_enabled   = true
+}
+
+resource "aws_sqs_queue" "github_team_revoke" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name                       = "cloud-access-bot-github-team-revoke"
+  visibility_timeout_seconds = 360
+  sqs_managed_sse_enabled    = true
+
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.github_team_revoke_dlq[0].arn
+    maxReceiveCount     = 5
+  })
+}
+
 # ---------------------------------------------------------------------------
 # TASK 16: DLQ alarms, and the expiry scheduler's identity
 # ---------------------------------------------------------------------------
@@ -1418,6 +1637,46 @@ resource "aws_cloudwatch_metric_alarm" "github_grant_dlq_depth" {
 
   dimensions = {
     QueueName = aws_sqs_queue.github_grant_dlq[0].name
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "github_team_revoke_dlq_depth" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-team-revoke-dlq-depth"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "ApproximateNumberOfMessagesVisible"
+  namespace           = "AWS/SQS"
+  period              = 60
+  statistic           = "Maximum"
+  threshold           = 0
+  treat_missing_data  = "notBreaching"
+  alarm_description   = "A GitHub team removal was dead-lettered: a temporary team membership may not have ended"
+  alarm_actions       = [aws_sns_topic.ops_email.arn]
+
+  dimensions = {
+    QueueName = aws_sqs_queue.github_team_revoke_dlq[0].name
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "github_team_grant_dlq_depth" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-team-grant-dlq-depth"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "ApproximateNumberOfMessagesVisible"
+  namespace           = "AWS/SQS"
+  period              = 60
+  statistic           = "Maximum"
+  threshold           = 0
+  treat_missing_data  = "notBreaching"
+  alarm_description   = "A GitHub team grant was dead-lettered: a requested membership may be stuck mid-lifecycle"
+  alarm_actions       = [aws_sns_topic.ops_email.arn]
+
+  dimensions = {
+    QueueName = aws_sqs_queue.github_team_grant_dlq[0].name
   }
 }
 
@@ -1592,6 +1851,55 @@ resource "aws_cloudwatch_metric_alarm" "github_grant_queue_age" {
   }
 }
 
+# Team queue age. The same derivation as above: visibility timeout times
+# maxReceiveCount, so 600 x 5 for grants and 360 x 5 for removals.
+resource "aws_cloudwatch_metric_alarm" "github_team_revoke_queue_age" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-team-revoke-queue-age"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2
+  metric_name         = "ApproximateAgeOfOldestMessage"
+  namespace           = "AWS/SQS"
+  period              = 300
+  statistic           = "Maximum"
+  threshold           = 1800
+  treat_missing_data  = "notBreaching"
+  alarm_description   = "GitHub team removals are not being consumed: a team membership may outlive its expiry"
+  alarm_actions       = [aws_sns_topic.ops_email.arn]
+
+  dimensions = {
+    QueueName = aws_sqs_queue.github_team_revoke[0].name
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "github_team_grant_queue_age" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-team-grant-queue-age"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2
+  metric_name         = "ApproximateAgeOfOldestMessage"
+  namespace           = "AWS/SQS"
+  period              = 300
+  statistic           = "Maximum"
+  threshold           = 3000
+  treat_missing_data  = "notBreaching"
+  alarm_description   = "GitHub team grants are not being consumed: approved requests are stuck before execution"
+  alarm_actions       = [aws_sns_topic.ops_email.arn]
+
+  dimensions = {
+    QueueName = aws_sqs_queue.github_team_grant[0].name
+  }
+}
+
+# Keep expiry delivery independent of the shared scheduler role, which invokes
+# the main Lambda alias. The expiry role can send to just one queue.
+# It holds sqs:SendMessage and NOTHING ELSE -- notably no
+# lambda:InvokeFunction. An expiry one-shot ENQUEUES; it does not invoke a
+# worker directly. That is what makes the revoke path recoverable: a queued
+# message survives a worker being unavailable, whereas a direct invoke at
+# the deadline is delivered once and, if it fails, is gone.
 resource "aws_iam_role" "github_expiry_scheduler" {
   name = "${var.project_name}-github-expiry-scheduler"
 
@@ -1709,6 +2017,8 @@ resource "aws_iam_role_policy_attachment" "github_broker_sync_logs" {
 # every one of them -- a broker that could WRITE the authority table could
 # author the authorization it then honours.
 resource "aws_iam_role_policy" "github_broker_grant_exec" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
   name = "github-broker-grant-data"
   role = aws_iam_role.github_broker_grant_exec.id
 
@@ -1747,7 +2057,7 @@ resource "aws_iam_role_policy" "github_broker_grant_exec" {
         # this role could touch.
         Effect   = "Allow"
         Action   = ["secretsmanager:GetSecretValue"]
-        Resource = [var.github_app_private_key_secret_arn]
+        Resource = local.github_app_secret_arns
       },
     ]
   })
@@ -1771,6 +2081,8 @@ resource "aws_iam_role_policy" "github_broker_grant_exec" {
 # cannot even READ what was authorized for whom -- one less thing a stolen
 # credential discloses.
 resource "aws_iam_role_policy" "github_broker_revoke_exec" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
   name = "github-broker-revoke-data"
   role = aws_iam_role.github_broker_revoke_exec.id
 
@@ -1795,7 +2107,7 @@ resource "aws_iam_role_policy" "github_broker_revoke_exec" {
       {
         Effect   = "Allow"
         Action   = ["secretsmanager:GetSecretValue"]
-        Resource = [var.github_app_private_key_secret_arn]
+        Resource = local.github_app_secret_arns
       },
     ]
   })
@@ -1808,6 +2120,8 @@ resource "aws_iam_role_policy" "github_broker_revoke_exec" {
 # that is enforced in src/github_jit/broker.py's LANE_PERMISSIONS and
 # asserted by tests/github_jit/test_broker.py.
 resource "aws_iam_role_policy" "github_broker_sync_exec" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
   name = "github-broker-sync-data"
   role = aws_iam_role.github_broker_sync_exec.id
 
@@ -1827,7 +2141,7 @@ resource "aws_iam_role_policy" "github_broker_sync_exec" {
       {
         Effect   = "Allow"
         Action   = ["secretsmanager:GetSecretValue"]
-        Resource = [var.github_app_private_key_secret_arn]
+        Resource = local.github_app_secret_arns
       },
     ]
   })
@@ -1952,11 +2266,11 @@ resource "aws_lambda_function" "github_broker_grant" {
 
   environment {
     variables = {
-      # THE ARN ONLY. The key itself is never here, never in a variable's
-      # default, and never in state.
-      GITHUB_APP_PRIVATE_KEY_SECRET_ARN = var.github_app_private_key_secret_arn
-      # Not a secret: an App id is public metadata on the App's page.
-      GITHUB_APP_ID          = var.github_app_id
+      # One App per organization. THE ARNS ONLY: the keys themselves are never
+      # here, never in a variable's default, and never in state. An App id is
+      # public metadata on the App's page, not a secret.
+      GITHUB_APPS            = local.github_apps_env
+      GITHUB_ORGANIZATIONS   = local.github_organizations_env
       POLICY_AUTHORITY_TABLE = aws_dynamodb_table.policy_authority.name
       KILL_SWITCHES_TABLE    = aws_dynamodb_table.kill_switches.name
     }
@@ -1991,10 +2305,10 @@ resource "aws_lambda_function" "github_broker_revoke" {
 
   environment {
     variables = {
-      GITHUB_APP_PRIVATE_KEY_SECRET_ARN = var.github_app_private_key_secret_arn
-      GITHUB_APP_ID                     = var.github_app_id
-      POLICY_AUTHORITY_TABLE            = aws_dynamodb_table.policy_authority.name
-      KILL_SWITCHES_TABLE               = aws_dynamodb_table.kill_switches.name
+      GITHUB_APPS            = local.github_apps_env
+      GITHUB_ORGANIZATIONS   = local.github_organizations_env
+      POLICY_AUTHORITY_TABLE = aws_dynamodb_table.policy_authority.name
+      KILL_SWITCHES_TABLE    = aws_dynamodb_table.kill_switches.name
     }
   }
 
@@ -2021,13 +2335,782 @@ resource "aws_lambda_function" "github_broker_sync" {
 
   environment {
     variables = {
-      GITHUB_APP_PRIVATE_KEY_SECRET_ARN = var.github_app_private_key_secret_arn
-      GITHUB_APP_ID                     = var.github_app_id
-      POLICY_AUTHORITY_TABLE            = aws_dynamodb_table.policy_authority.name
-      KILL_SWITCHES_TABLE               = aws_dynamodb_table.kill_switches.name
+      GITHUB_APPS            = local.github_apps_env
+      GITHUB_ORGANIZATIONS   = local.github_organizations_env
+      POLICY_AUTHORITY_TABLE = aws_dynamodb_table.policy_authority.name
+      KILL_SWITCHES_TABLE    = aws_dynamodb_table.kill_switches.name
     }
   }
 
+}
+
+# ---------------------------------------------------------------------------
+# The two team brokers (src/app_github_team_broker.py)
+# ---------------------------------------------------------------------------
+#
+# GitHub cannot narrow ``members: write`` to one team, so the write token never
+# leaves these functions: they make the GitHub calls themselves and return only
+# a result. Only the two team workers may invoke them. Their environment and
+# grants are final.
+
+resource "aws_iam_role" "github_team_broker_grant_exec" {
+  name               = "cloud-access-bot-github-team-broker-grant"
+  assume_role_policy = data.aws_iam_policy_document.github_jit_lambda_assume.json
+}
+
+resource "aws_iam_role_policy_attachment" "github_team_broker_grant_logs" {
+  role       = aws_iam_role.github_team_broker_grant_exec.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+resource "aws_iam_role_policy" "github_team_broker_grant_exec" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  name = "github-team-broker-grant-data"
+  role = aws_iam_role.github_team_broker_grant_exec.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:Scan", "dynamodb:DescribeTable"]
+        Resource = [aws_dynamodb_table.kill_switches.arn]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem"]
+        Resource = [aws_dynamodb_table.github_authority.arn]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem"]
+        Resource = [aws_dynamodb_table.github_team_entitlements.arn]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem"]
+        Resource = [aws_dynamodb_table.policy_authority.arn]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["secretsmanager:GetSecretValue"]
+        Resource = local.github_app_secret_arns
+      },
+    ]
+  })
+}
+
+resource "aws_lambda_function" "github_team_broker_grant" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  function_name = "${var.project_name}-github-team-broker-grant"
+  role          = aws_iam_role.github_team_broker_grant_exec.arn
+  package_type  = "Image"
+  image_uri     = "${aws_ecr_repository.app.repository_url}@${coalesce(var.github_jit_image_digest, var.image_digest)}"
+  timeout       = 45
+  memory_size   = 256
+
+  reserved_concurrent_executions = 2
+
+  image_config {
+    command = ["src.app_github_team_broker.grant_lambda_handler"]
+  }
+
+  environment {
+    variables = {
+      GITHUB_TEAM_ORGANIZATION_ID    = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS        = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_APPS                    = local.github_apps_env
+      GITHUB_ORGANIZATIONS           = local.github_organizations_env
+      POLICY_AUTHORITY_TABLE         = aws_dynamodb_table.policy_authority.name
+      GITHUB_AUTHORITY_TABLE         = aws_dynamodb_table.github_authority.name
+      GITHUB_TEAM_ENTITLEMENTS_TABLE = aws_dynamodb_table.github_team_entitlements.name
+      KILL_SWITCHES_TABLE            = aws_dynamodb_table.kill_switches.name
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [tags, tags_all]
+  }
+}
+
+resource "aws_cloudwatch_log_group" "github_team_broker_grant" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  name              = "/aws/lambda/${var.project_name}-github-team-broker-grant"
+  retention_in_days = 30
+  kms_key_id        = aws_kms_key.logs.arn
+}
+
+resource "aws_cloudwatch_metric_alarm" "github_team_broker_grant_errors" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-team-broker-grant-errors"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  threshold           = 0
+  period              = 300
+  statistic           = "Sum"
+
+  metric_name = "Errors"
+  namespace   = "AWS/Lambda"
+  dimensions = {
+    FunctionName = "${var.project_name}-github-team-broker-grant"
+  }
+
+  alarm_description  = "The GitHub team grant broker crashed or timed out; requested team memberships may not be checked or added."
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  ok_actions         = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
+}
+
+# The handler and the broker answer instead of raising, so a failing ``check``
+# or ``add`` never reaches the Errors metric above.
+resource "aws_cloudwatch_log_metric_filter" "github_team_broker_grant_failed" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  name           = "${var.project_name}-github-team-broker-grant-failed"
+  log_group_name = aws_cloudwatch_log_group.github_team_broker_grant[0].name
+  pattern        = "?\"github_jit.team_broker_handler.failed\" ?\"github_jit.team_broker.failed\" ?\"github_jit.team_broker.no_token\""
+
+  metric_transformation {
+    name          = "GitHubTeamBrokerGrantFailed"
+    namespace     = "CloudAccessBot/GitHubJit"
+    value         = "1"
+    default_value = 0
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "github_team_broker_grant_failed" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-team-broker-grant-failed"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  threshold           = 0
+  period              = 300
+  statistic           = "Sum"
+
+  metric_name = aws_cloudwatch_log_metric_filter.github_team_broker_grant_failed[0].metric_transformation[0].name
+  namespace   = aws_cloudwatch_log_metric_filter.github_team_broker_grant_failed[0].metric_transformation[0].namespace
+
+  alarm_description  = "The GitHub team grant broker answered with a failure or got no token; requested team memberships cannot be checked or added."
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
+}
+
+resource "aws_iam_role" "github_team_broker_revoke_exec" {
+  name               = "cloud-access-bot-github-team-broker-revoke"
+  assume_role_policy = data.aws_iam_policy_document.github_jit_lambda_assume.json
+}
+
+resource "aws_iam_role_policy_attachment" "github_team_broker_revoke_logs" {
+  role       = aws_iam_role.github_team_broker_revoke_exec.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+resource "aws_iam_role_policy" "github_team_broker_revoke_exec" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name = "github-team-broker-revoke-data"
+  role = aws_iam_role.github_team_broker_revoke_exec.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:Scan", "dynamodb:DescribeTable"]
+        Resource = [aws_dynamodb_table.kill_switches.arn]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem"]
+        Resource = [aws_dynamodb_table.github_team_entitlements.arn]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem"]
+        Resource = [aws_dynamodb_table.policy_authority.arn]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["secretsmanager:GetSecretValue"]
+        Resource = local.github_app_secret_arns
+      },
+    ]
+  })
+}
+
+resource "aws_lambda_function" "github_team_broker_revoke" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  function_name = "${var.project_name}-github-team-broker-revoke"
+  role          = aws_iam_role.github_team_broker_revoke_exec.arn
+  package_type  = "Image"
+  image_uri     = "${aws_ecr_repository.app.repository_url}@${coalesce(var.github_jit_image_digest, var.image_digest)}"
+  timeout       = 45
+  memory_size   = 256
+
+  reserved_concurrent_executions = 2
+
+  image_config {
+    command = ["src.app_github_team_broker.revoke_lambda_handler"]
+  }
+
+  environment {
+    variables = {
+      GITHUB_TEAM_ORGANIZATION_ID    = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS        = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_APPS                    = local.github_apps_env
+      GITHUB_ORGANIZATIONS           = local.github_organizations_env
+      POLICY_AUTHORITY_TABLE         = aws_dynamodb_table.policy_authority.name
+      GITHUB_TEAM_ENTITLEMENTS_TABLE = aws_dynamodb_table.github_team_entitlements.name
+      KILL_SWITCHES_TABLE            = aws_dynamodb_table.kill_switches.name
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [tags, tags_all]
+  }
+}
+
+resource "aws_cloudwatch_log_group" "github_team_broker_revoke" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name              = "/aws/lambda/${var.project_name}-github-team-broker-revoke"
+  retention_in_days = 30
+  kms_key_id        = aws_kms_key.logs.arn
+}
+
+resource "aws_cloudwatch_metric_alarm" "github_team_broker_revoke_errors" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-team-broker-revoke-errors"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  threshold           = 0
+  period              = 300
+  statistic           = "Sum"
+
+  metric_name = "Errors"
+  namespace   = "AWS/Lambda"
+  dimensions = {
+    FunctionName = "${var.project_name}-github-team-broker-revoke"
+  }
+
+  alarm_description  = "The GitHub team revoke broker is failing; temporary team memberships may not be removed."
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  ok_actions         = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
+}
+
+# ---------------------------------------------------------------------------
+# THE TEAM GRANT WORKER -- records a team grant, schedules its end and asks the
+# team grant broker to add the person. It holds no GitHub credential.
+#
+# Gated on the workers and grant flags, never on github_jit.team_requests: that
+# one is read at runtime, before an add only.
+# ---------------------------------------------------------------------------
+
+resource "aws_iam_role" "github_team_grant_worker_exec" {
+  name               = "cloud-access-bot-github-team-grant-worker"
+  assume_role_policy = data.aws_iam_policy_document.github_jit_lambda_assume.json
+}
+
+resource "aws_iam_role_policy_attachment" "github_team_grant_worker_logs" {
+  role       = aws_iam_role.github_team_grant_worker_exec.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+resource "aws_iam_role_policy" "github_team_grant_worker_exec" {
+  name = "github-team-grant-worker-data"
+  role = aws_iam_role.github_team_grant_worker_exec.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:Scan", "dynamodb:DescribeTable"]
+        Resource = [aws_dynamodb_table.kill_switches.arn]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem"]
+        Resource = [aws_dynamodb_table.github_authority.arn]
+      },
+      {
+        # ConditionCheckItem: mark_adding checks the temporary grant slot inside
+        # its transaction. No index: this worker never queries the table.
+        Effect = "Allow"
+        Action = [
+          "dynamodb:GetItem",
+          "dynamodb:PutItem",
+          "dynamodb:UpdateItem",
+          "dynamodb:ConditionCheckItem",
+        ]
+        Resource = [aws_dynamodb_table.github_team_entitlements.arn]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:PutItem"]
+        Resource = [aws_dynamodb_table.github_authority_audit.arn]
+      },
+      {
+        # Verify and never Sign.
+        Effect   = "Allow"
+        Action   = ["kms:Verify"]
+        Resource = [aws_kms_key.github_authorization.arn]
+      },
+      {
+        # Constructed: this policy is not count-gated.
+        Effect = "Allow"
+        Action = [
+          "sqs:ReceiveMessage",
+          "sqs:DeleteMessage",
+          "sqs:GetQueueAttributes",
+        ]
+        Resource = ["arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-team-grant"]
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "scheduler:CreateSchedule",
+          "scheduler:GetSchedule",
+        ]
+        Resource = ["arn:aws:scheduler:${var.aws_region}:${var.aws_account_id}:schedule/cloud-access-bot/github-team-expiry-*"]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["iam:PassRole"]
+        Resource = [aws_iam_role.github_team_expiry_scheduler.arn]
+        Condition = {
+          StringEquals = { "iam:PassedToService" = "scheduler.amazonaws.com" }
+        }
+      },
+      {
+        Sid      = "FollowupNudgeViaBoundaryGateway"
+        Effect   = "Allow"
+        Action   = ["lambda:InvokeFunction"]
+        Resource = ["${aws_lambda_function.slack_boundary.arn}:live"]
+      },
+    ]
+  })
+}
+
+resource "aws_iam_role_policy" "github_team_grant_worker_broker_invoke" {
+  name = "github-team-grant-worker-broker-invoke"
+  role = aws_iam_role.github_team_grant_worker_exec.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = ["lambda:InvokeFunction"]
+      # The team grant broker only: no prefix and no wildcard.
+      Resource = ["arn:aws:lambda:${var.aws_region}:${var.aws_account_id}:function:${var.project_name}-github-team-broker-grant"]
+    }]
+  })
+}
+
+resource "aws_iam_role" "github_team_revoke_worker_exec" {
+  name               = "cloud-access-bot-github-team-revoke-worker"
+  assume_role_policy = data.aws_iam_policy_document.github_jit_lambda_assume.json
+}
+
+resource "aws_iam_role_policy_attachment" "github_team_revoke_worker_logs" {
+  role       = aws_iam_role.github_team_revoke_worker_exec.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+resource "aws_iam_role_policy" "github_team_revoke_worker_exec" {
+  name = "github-team-revoke-worker-data"
+  role = aws_iam_role.github_team_revoke_worker_exec.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:Scan", "dynamodb:DescribeTable"]
+        Resource = [aws_dynamodb_table.kill_switches.arn]
+      },
+      {
+        # No PutItem and no index: a removal only updates rows that exist.
+        Effect = "Allow"
+        Action = [
+          "dynamodb:GetItem",
+          "dynamodb:UpdateItem",
+        ]
+        Resource = [aws_dynamodb_table.github_team_entitlements.arn]
+      },
+      {
+        # Constructed: this policy is not count-gated.
+        Effect = "Allow"
+        Action = [
+          "sqs:ReceiveMessage",
+          "sqs:DeleteMessage",
+          "sqs:GetQueueAttributes",
+        ]
+        Resource = ["arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-team-revoke"]
+      },
+      {
+        Sid      = "FollowupNudgeViaBoundaryGateway"
+        Effect   = "Allow"
+        Action   = ["lambda:InvokeFunction"]
+        Resource = ["${aws_lambda_function.slack_boundary.arn}:live"]
+      },
+    ]
+  })
+}
+
+resource "aws_iam_role_policy" "github_team_revoke_worker_broker_invoke" {
+  name = "github-team-revoke-worker-broker-invoke"
+  role = aws_iam_role.github_team_revoke_worker_exec.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = ["lambda:InvokeFunction"]
+      # The team revoke broker only: no prefix and no wildcard.
+      Resource = ["arn:aws:lambda:${var.aws_region}:${var.aws_account_id}:function:${var.project_name}-github-team-broker-revoke"]
+    }]
+  })
+}
+
+# The identity of a team membership's expiry one-shot. It may only enqueue on
+# the team revoke queue.
+resource "aws_iam_role" "github_team_expiry_scheduler" {
+  name = "${var.project_name}-github-team-expiry-scheduler"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "scheduler.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "github_team_expiry_scheduler_send" {
+  name = "github-team-expiry-scheduler-send"
+  role = aws_iam_role.github_team_expiry_scheduler.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["sqs:SendMessage"]
+      Resource = ["arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-team-revoke"]
+    }]
+  })
+}
+
+resource "aws_lambda_function" "github_team_grant_worker" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  function_name = "${var.project_name}-github-team-grant-worker"
+  role          = aws_iam_role.github_team_grant_worker_exec.arn
+  package_type  = "Image"
+  image_uri     = "${aws_ecr_repository.app.repository_url}@${coalesce(var.github_jit_image_digest, var.image_digest)}"
+
+  # Two broker calls of up to 45 s each. The team grant queue's visibility
+  # timeout is six times this.
+  timeout     = 100
+  memory_size = 512
+
+  reserved_concurrent_executions = 2
+
+  image_config {
+    command = ["src.app_github_team_grant.lambda_handler"]
+  }
+
+  environment {
+    variables = {
+      GITHUB_TEAM_ORGANIZATION_ID            = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS                = join(",", sort(tolist(var.github_blocked_team_ids)))
+      FLAG_GITHUB_JIT_GRANT_ENABLED          = tostring(var.flag_github_jit_grant_enabled)
+      FLAG_GITHUB_JIT_TEAM_REQUESTS          = tostring(var.flag_github_jit_team_requests)
+      KILL_SWITCHES_TABLE                    = aws_dynamodb_table.kill_switches.name
+      GITHUB_AUTHORITY_TABLE                 = aws_dynamodb_table.github_authority.name
+      GITHUB_AUTHORITY_AUDIT_TABLE           = aws_dynamodb_table.github_authority_audit.name
+      GITHUB_TEAM_ENTITLEMENTS_TABLE         = aws_dynamodb_table.github_team_entitlements.name
+      GITHUB_AUTHORIZATION_KEY_ID            = aws_kms_key.github_authorization.key_id
+      GITHUB_TEAM_GRANT_BROKER_FUNCTION_NAME = "${var.project_name}-github-team-broker-grant"
+      GITHUB_TEAM_REVOKE_QUEUE_ARN           = aws_sqs_queue.github_team_revoke[0].arn
+      GITHUB_TEAM_EXPIRY_SCHEDULER_ROLE_ARN  = aws_iam_role.github_team_expiry_scheduler.arn
+      SLACK_GATEWAY_FUNCTION_NAME            = aws_lambda_function.slack_boundary.function_name
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [tags, tags_all]
+  }
+}
+
+resource "aws_lambda_event_source_mapping" "github_team_grant_worker" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  event_source_arn = aws_sqs_queue.github_team_grant[0].arn
+  function_name    = aws_lambda_function.github_team_grant_worker[0].arn
+  batch_size       = 1
+
+  function_response_types = ["ReportBatchItemFailures"]
+
+  # The worker's reserved concurrency: a throttled delivery would use up a
+  # receive and wait out the visibility timeout.
+  scaling_config {
+    maximum_concurrency = 2
+  }
+}
+
+resource "aws_cloudwatch_log_group" "github_team_grant_worker" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  name              = "/aws/lambda/${var.project_name}-github-team-grant-worker"
+  retention_in_days = 30
+  kms_key_id        = aws_kms_key.logs.arn
+}
+
+resource "aws_cloudwatch_metric_alarm" "github_team_grant_worker_errors" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-team-grant-worker-errors"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  threshold           = 0
+  period              = 300
+  statistic           = "Sum"
+
+  metric_name = "Errors"
+  namespace   = "AWS/Lambda"
+  dimensions = {
+    FunctionName = "${var.project_name}-github-team-grant-worker"
+  }
+
+  alarm_description  = "The GitHub team grant worker is failing; queued team additions are not being processed."
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
+}
+
+# A failed add is deleted from the queue, so the errors alarm never counts it.
+# The last term leaves out every refusal that is about one envelope.
+resource "aws_cloudwatch_log_metric_filter" "github_team_grant_add_failed" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  name           = "${var.project_name}-github-team-grant-add-failed"
+  log_group_name = aws_cloudwatch_log_group.github_team_grant_worker[0].name
+  pattern        = "?\"github_jit.team_grant_handler.failed\" ?\"github_jit.team_grant.schedule_failed\" ?\"github_jit.team_grant.broker_invoke_failed\" ?\"github_jit.team_grant.envelope_refused reason=invalid_signature\""
+
+  metric_transformation {
+    name          = "GitHubTeamGrantAddFailed"
+    namespace     = "CloudAccessBot/GitHubJit"
+    value         = "1"
+    default_value = 0
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "github_team_grant_add_failed" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-team-grant-add-failed"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  threshold           = 0
+  period              = 300
+  statistic           = "Sum"
+
+  metric_name = aws_cloudwatch_log_metric_filter.github_team_grant_add_failed[0].metric_transformation[0].name
+  namespace   = aws_cloudwatch_log_metric_filter.github_team_grant_add_failed[0].metric_transformation[0].namespace
+
+  alarm_description  = "Adding someone to a GitHub team failed for a reason that may stop every addition; read the team grant worker's log."
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
+}
+
+resource "aws_cloudwatch_log_metric_filter" "github_team_grant_invitation" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  name           = "${var.project_name}-github-team-grant-invitation"
+  log_group_name = aws_cloudwatch_log_group.github_team_grant_worker[0].name
+  pattern        = "\"github_jit.team_grant.invitation_detected\""
+
+  metric_transformation {
+    name          = "GitHubTeamGrantInvitation"
+    namespace     = "CloudAccessBot/GitHubJit"
+    value         = "1"
+    default_value = 0
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "github_team_grant_invitation" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-team-grant-invitation"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  threshold           = 0
+  period              = 300
+  statistic           = "Sum"
+
+  metric_name = aws_cloudwatch_log_metric_filter.github_team_grant_invitation[0].metric_transformation[0].name
+  namespace   = aws_cloudwatch_log_metric_filter.github_team_grant_invitation[0].metric_transformation[0].namespace
+
+  alarm_description  = "Adding someone to a GitHub team made an organization invitation; check that none is left open."
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
+}
+
+resource "aws_cloudwatch_log_metric_filter" "github_team_grant_unclear" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  name           = "${var.project_name}-github-team-grant-unclear"
+  log_group_name = aws_cloudwatch_log_group.github_team_grant_worker[0].name
+  pattern        = "\"github_jit.team_grant.unclear\""
+
+  metric_transformation {
+    name          = "GitHubTeamGrantUnclear"
+    namespace     = "CloudAccessBot/GitHubJit"
+    value         = "1"
+    default_value = 0
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "github_team_grant_unclear" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-team-grant-unclear"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  threshold           = 0
+  period              = 300
+  statistic           = "Sum"
+
+  metric_name = aws_cloudwatch_log_metric_filter.github_team_grant_unclear[0].metric_transformation[0].name
+  namespace   = aws_cloudwatch_log_metric_filter.github_team_grant_unclear[0].metric_transformation[0].namespace
+
+  alarm_description  = "Nobody can say whether a permanent GitHub team addition happened; check the team by hand."
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
+}
+
+resource "aws_lambda_function" "github_team_revoke_worker" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  function_name = "${var.project_name}-github-team-revoke-worker"
+  role          = aws_iam_role.github_team_revoke_worker_exec.arn
+  package_type  = "Image"
+  image_uri     = "${aws_ecr_repository.app.repository_url}@${coalesce(var.github_jit_image_digest, var.image_digest)}"
+
+  # One broker call of up to 45 s. The team revoke queue's visibility timeout is
+  # six times this, and the lease on a removal (5 min) outlives it.
+  timeout     = 60
+  memory_size = 512
+
+  reserved_concurrent_executions = 2
+
+  image_config {
+    command = ["src.app_github_team_revoke.lambda_handler"]
+  }
+
+  environment {
+    variables = {
+      GITHUB_TEAM_ORGANIZATION_ID             = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS                 = join(",", sort(tolist(var.github_blocked_team_ids)))
+      KILL_SWITCHES_TABLE                     = aws_dynamodb_table.kill_switches.name
+      GITHUB_TEAM_ENTITLEMENTS_TABLE          = aws_dynamodb_table.github_team_entitlements.name
+      GITHUB_TEAM_REVOKE_BROKER_FUNCTION_NAME = "${var.project_name}-github-team-broker-revoke"
+      SLACK_GATEWAY_FUNCTION_NAME             = aws_lambda_function.slack_boundary.function_name
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [tags, tags_all]
+  }
+}
+
+resource "aws_lambda_event_source_mapping" "github_team_revoke_worker" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  event_source_arn = aws_sqs_queue.github_team_revoke[0].arn
+  function_name    = aws_lambda_function.github_team_revoke_worker[0].arn
+  batch_size       = 1
+
+  function_response_types = ["ReportBatchItemFailures"]
+
+  # The worker's reserved concurrency: a throttled delivery would use up a
+  # receive and wait out the visibility timeout.
+  scaling_config {
+    maximum_concurrency = 2
+  }
+}
+
+resource "aws_cloudwatch_log_group" "github_team_revoke_worker" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name              = "/aws/lambda/${var.project_name}-github-team-revoke-worker"
+  retention_in_days = 30
+  kms_key_id        = aws_kms_key.logs.arn
+}
+
+resource "aws_cloudwatch_metric_alarm" "github_team_revoke_worker_errors" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-team-revoke-worker-errors"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  threshold           = 0
+  period              = 300
+  statistic           = "Sum"
+
+  metric_name = "Errors"
+  namespace   = "AWS/Lambda"
+  dimensions = {
+    FunctionName = "${var.project_name}-github-team-revoke-worker"
+  }
+
+  alarm_description  = "The GitHub team revoke worker is failing; temporary team memberships may not be ending."
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
+}
+
+resource "aws_cloudwatch_log_metric_filter" "github_team_revoke_cleanup" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name           = "${var.project_name}-github-team-revoke-cleanup"
+  log_group_name = aws_cloudwatch_log_group.github_team_revoke_worker[0].name
+  pattern        = "\"github_jit.team_revoke.cleanup_alert\""
+
+  metric_transformation {
+    name          = "GitHubTeamRevokeCleanupAlert"
+    namespace     = "CloudAccessBot/GitHubJit"
+    value         = "1"
+    default_value = 0
+  }
+}
+
+# 900 s: a deferred removal logs only every other reconcile pass, so 300 s
+# would go on and off and send an email each time.
+resource "aws_cloudwatch_metric_alarm" "github_team_revoke_cleanup" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-team-revoke-cleanup"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  threshold           = 0
+  period              = 900
+  statistic           = "Sum"
+
+  metric_name = aws_cloudwatch_log_metric_filter.github_team_revoke_cleanup[0].metric_transformation[0].name
+  namespace   = aws_cloudwatch_log_metric_filter.github_team_revoke_cleanup[0].metric_transformation[0].namespace
+
+  alarm_description  = "A GitHub team membership could not be removed and needs a person; check the team by hand."
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
 }
 
 # --- THE SCHEDULED SYNC (Task 14) ------------------------------------------
@@ -2071,6 +3154,9 @@ resource "aws_lambda_function" "github_sync" {
 
   environment {
     variables = {
+      GITHUB_TEAM_ORGANIZATION_ID = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS     = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAMES   = jsonencode(var.github_blocked_team_names)
       # The catalog table this function publishes both snapshots into. Unset,
       # get_table_name silently falls back to src/config.py's TABLE_DEFAULTS
       # rather than raising -- which in a non-default deployment addresses a
@@ -2080,8 +3166,10 @@ resource "aws_lambda_function" "github_sync" {
       # The protected installation document, for the organization cross-check.
       POLICY_AUTHORITY_TABLE = aws_dynamodb_table.policy_authority.name
       # THE CONFIGURED SCOPE -- the one input the caller does not control.
-      GITHUB_ORGANIZATION_ID           = var.github_organization_id
-      GITHUB_ORGANIZATION_LOGIN        = var.github_organization_login
+      GITHUB_ORGANIZATIONS = local.github_organizations_env
+      # Constructed to match the IAM Resource in github_sync_broker_invoke
+      # exactly; if the two ever disagree, AWS refuses the call at runtime,
+      # which is a production outage rather than a test failure. Pinned.
       GITHUB_SYNC_BROKER_FUNCTION_NAME = "${var.project_name}-github-broker-sync"
       # DELIBERATELY ABSENT: GITHUB_APP_ID and
       # GITHUB_APP_PRIVATE_KEY_SECRET_ARN. This function receives a token from
@@ -2274,6 +3362,8 @@ resource "aws_lambda_function" "github_authority" {
 
   environment {
     variables = merge({
+      GITHUB_TEAM_ORGANIZATION_ID = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS     = join(",", sort(tolist(var.github_blocked_team_ids)))
       # PLAN 4 TASK 10 / TASK 19a: the rollout flags this function's own
       # `count` gates, projected as FLAG_* (spec 4.4).
       #
@@ -2297,6 +3387,10 @@ resource "aws_lambda_function" "github_authority" {
       # sync (Decision 3).
       FLAG_GITHUB_JIT_WORKERS_ENABLED = tostring(var.flag_github_jit_workers_enabled)
       FLAG_GITHUB_JIT_GRANT_ENABLED   = tostring(var.flag_github_jit_grant_enabled)
+      # Runtime read only (no count gate): a non-primary org is refused while off.
+      FLAG_GITHUB_JIT_MULTI_ORG_PICKER = tostring(var.flag_github_jit_multi_org_picker)
+      # Runtime read only: a team request is not dispatched while off.
+      FLAG_GITHUB_JIT_TEAM_REQUESTS = tostring(var.flag_github_jit_team_requests)
 
       # THE PROTECTED TABLES. Every one of these is resolved through
       # src/config.py's get_table_name, which FALLS BACK to TABLE_DEFAULTS
@@ -2324,11 +3418,21 @@ resource "aws_lambda_function" "github_authority" {
       # comment above.
       GITHUB_GRANT_QUEUE_URL = local.github_grant_queue_url
 
+      # TEAM REQUESTS: the published team list, the grant row already stored
+      # for a request, and the team grant queue (constructed, as above).
+      GITHUB_CATALOG_TABLE           = aws_dynamodb_table.github_catalog.name
+      GITHUB_TEAM_ENTITLEMENTS_TABLE = aws_dynamodb_table.github_team_entitlements.name
+      GITHUB_TEAM_GRANT_QUEUE_URL    = local.github_team_grant_queue_url
+
       # THE SIGNING KEY. `_signer()` reads this with a subscript, not
       # `.get()`: a missing key id must fail at the first authorization rather
       # than resolve to None and surface as a KMS error three frames away.
       # This role holds the only kms:Sign grant on this key anywhere.
       GITHUB_AUTHORIZATION_KEY_ID = aws_kms_key.github_authorization.key_id
+
+      # THE CONFIGURED ORGANIZATIONS -- the one input no caller controls. The
+      # authority admits an envelope only for an organization in this list.
+      GITHUB_ORGANIZATIONS = local.github_organizations_env
 
       # THE POLICY INPUTS. load_policy_inputs reads the ordered ruleset, the
       # workflow rows, the auto_approve toggle, the AWS reference account and
@@ -2432,6 +3536,8 @@ resource "aws_lambda_function" "github_grant_worker" {
       # keep in sync (Decision 3).
       FLAG_GITHUB_JIT_WORKERS_ENABLED = tostring(var.flag_github_jit_workers_enabled)
       FLAG_GITHUB_JIT_GRANT_ENABLED   = tostring(var.flag_github_jit_grant_enabled)
+      # Runtime read only (no count gate): a non-primary org is refused while off.
+      FLAG_GITHUB_JIT_MULTI_ORG_PICKER = tostring(var.flag_github_jit_multi_org_picker)
 
       # The four protected tables this worker reads and writes. Unset,
       # get_table_name silently falls back to src/config.py's TABLE_DEFAULTS
@@ -2451,7 +3557,11 @@ resource "aws_lambda_function" "github_grant_worker" {
       # mint one.
       GITHUB_AUTHORIZATION_KEY_ID = aws_kms_key.github_authorization.key_id
       # THE CONFIGURED SCOPE -- the one input no caller controls.
-      GITHUB_ORGANIZATION_LOGIN         = var.github_organization_login
+      GITHUB_ORGANIZATIONS = local.github_organizations_env
+      # Constructed to match the IAM Resource in
+      # github_grant_worker_broker_invoke EXACTLY. If the two disagree, AWS
+      # refuses the invoke at runtime -- a production outage rather than a
+      # test failure. Both are pinned.
       GITHUB_GRANT_BROKER_FUNCTION_NAME = "${var.project_name}-github-broker-grant"
       # The expiry one-shot's target and the role it is passed with. Task 16
       # requires both to come from the environment rather than being derived
@@ -2574,7 +3684,11 @@ resource "aws_lambda_function" "github_revoke_worker" {
       # get_table_name call, not just from os.environ reads.
       GITHUB_ENTITLEMENTS_TABLE = aws_dynamodb_table.github_entitlements.name
       # THE CONFIGURED SCOPE -- the one input no caller controls.
-      GITHUB_ORGANIZATION_LOGIN          = var.github_organization_login
+      GITHUB_ORGANIZATIONS = local.github_organizations_env
+      # Constructed to match the IAM Resource in
+      # github_revoke_worker_broker_invoke EXACTLY. If the two disagree, AWS
+      # refuses the invoke at runtime -- a production outage rather than a
+      # test failure. Both are pinned.
       GITHUB_REVOKE_BROKER_FUNCTION_NAME = "${var.project_name}-github-broker-revoke"
       # DELIBERATELY ABSENT: GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_SECRET_ARN
       # and GITHUB_AUTHORIZATION_KEY_ID. This worker receives a scoped token
@@ -2670,6 +3784,66 @@ resource "aws_cloudwatch_metric_alarm" "github_config_blocked" {
   treat_missing_data = "notBreaching"
 }
 
+# GitHub MCP tool failures. `github_mcp.tool_failed` (src/security/
+# github_mcp_app.py, `_guarded`) is logged when a GitHub MCP tool body raises
+# an unexpected exception or a non-catalog LookupError, and the caller gets
+# `github_busy` inside a tool RESULT -- HTTP 200 -- so neither api_v1_5xx nor
+# apigw_5xx ever sees it. The web twin answers 503 and is already paged by
+# api_v1_5xx, so it needs no filter (a second alarm would double-page).
+#
+# Same shape as github_config_blocked: the boundary's declared, not
+# count-gated log group; the dotted token is double-quoted so CloudWatch
+# matches it as one literal substring. Threshold 0 pages on the first failure
+# (MCP GitHub volume is low); it also fires on transient store faults, so move
+# to `>= 3` over 2 of 3 periods if that proves noisy.
+resource "aws_cloudwatch_log_metric_filter" "github_mcp_tool_failed" {
+  name           = "${var.project_name}-github-mcp-tool-failed"
+  log_group_name = aws_cloudwatch_log_group.slack_boundary.name
+  pattern        = "\"github_mcp.tool_failed\""
+
+  metric_transformation {
+    name      = "GitHubMcpToolFailed"
+    namespace = "CloudAccessBot/GitHubJit"
+    value     = "1"
+    # 0 on non-matching events keeps the alarm out of INSUFFICIENT_DATA.
+    default_value = 0
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "github_mcp_tool_failed" {
+  alarm_name          = "${var.project_name}-github-mcp-tool-failed"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  threshold           = 0
+  period              = 300
+  statistic           = "Sum"
+
+  metric_name = aws_cloudwatch_log_metric_filter.github_mcp_tool_failed.metric_transformation[0].name
+  namespace   = aws_cloudwatch_log_metric_filter.github_mcp_tool_failed.metric_transformation[0].namespace
+
+  alarm_description  = "A GitHub MCP tool failed unexpectedly and answered github_busy (HTTP 200, so no 5xx alarm sees it)"
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
+}
+
+# ---------------------------------------------------------------------------
+# TASK 24 FIX ROUND 1 (CONTROLLER RULING T24-R1): THE DECISION PATH'S OWN
+# CONFIGURATION-REFUSAL TOKEN.
+# ---------------------------------------------------------------------------
+#
+# src/security/decision_dispatch.py runs the SAME re-evaluation on APPROVE
+# that submission_dispatch.py runs on SUBMIT (both call
+# request_policy.authorize_request), but logs a DIFFERENT fixed token on an
+# unexpected exception: "security.decision.request_policy_error" (not
+# "github_jit.submission.config_blocked"). Confirmed to execute inside the
+# boundary Lambda alongside submission_dispatch, so this filter lives on the
+# SAME declared, not-count-gated log group.
+#
+# A SEPARATE filter, not a widened pattern on github_config_blocked above:
+# the two tokens share no common substring a single CloudWatch pattern could
+# match, and folding them together would also lose the distinction between
+# "a SUBMIT was refused for a configuration reason" and "an APPROVE could
+# not be re-checked" for whoever reads the alarm.
 resource "aws_cloudwatch_log_metric_filter" "github_decision_request_policy_error" {
   name           = "${var.project_name}-github-decision-request-policy-error"
   log_group_name = aws_cloudwatch_log_group.slack_boundary.name
@@ -2764,14 +3938,8 @@ resource "aws_cloudwatch_metric_alarm" "github_dispatch_failed" {
 # dead-lettered message. The delivery is ACKED (redriving would re-attempt a
 # mutation that may already have applied), so the DLQ never sees it -- without
 # this filter the failure would be invisible until a sweep found it.
-# DECLARED, not left to Lambda's auto-creation, for two reasons. The metric
-# filter below attaches to it, and a filter on a group that does not exist
-# yet fails the APPLY -- the function has never run, so nothing has created
-# one. Declaring it also pins a retention period rather than "never expire",
-# matching every other group in logs.tf.
-#
-# NOT imported: this function does not exist live yet, so terraform creates
-# both it and this group (the same note logs.tf makes about the api groups).
+# Declare the group before its metric filter so retention and encryption are
+# in place before the first invocation.
 resource "aws_cloudwatch_log_group" "github_revoke_worker" {
   count = var.flag_github_jit_workers_enabled ? 1 : 0
 
@@ -2873,7 +4041,9 @@ resource "aws_lambda_function" "github_reconcile" {
 
   environment {
     variables = {
-      # EXACTLY THE TWO the handler reads, enumerated in its docstring.
+      GITHUB_TEAM_ORGANIZATION_ID = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS     = join(",", sort(tolist(var.github_blocked_team_ids)))
+      # EVERY VARIABLE the handler reads is enumerated in its docstring.
       # GITHUB_ENTITLEMENTS_TABLE is read through get_table_name, which falls
       # back to src/config.py's defaults rather than raising when unset -- so
       # an unset value addresses a table that does not exist and the sweep
@@ -2902,6 +4072,11 @@ resource "aws_lambda_function" "github_reconcile" {
       # `aws_lambda_function.github_authority[0].function_name` would be an
       # invalid reference whenever that gate is off.
       GITHUB_AUTHORITY_FUNCTION_NAME = "${var.project_name}-github-authority"
+
+      # The team pass (src/github_jit/team_reconcile.py).
+      GITHUB_TEAM_ENTITLEMENTS_TABLE = aws_dynamodb_table.github_team_entitlements.name
+      GITHUB_TEAM_GRANT_QUEUE_URL    = local.github_team_grant_queue_url
+      GITHUB_TEAM_REVOKE_QUEUE_URL   = local.github_team_revoke_queue_url
     }
   }
 }
@@ -2997,6 +4172,43 @@ resource "aws_cloudwatch_metric_alarm" "github_reconcile_errors" {
   }
 
   alarm_description  = "The GitHub JIT reconciliation sweep is failing; lost expiries and stuck cleanups will not be recovered."
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
+}
+
+# THE RECONCILE'S IN-FLIGHT SCAN IS A FULL-TABLE FILTERED SCAN, so its cost
+# grows with the table rather than with the matches. The store logs the WARNING
+# once a scan takes 60 s (a quarter of the function's 240 s timeout).
+resource "aws_cloudwatch_log_metric_filter" "github_reconcile_scan_slow" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name           = "${var.project_name}-github-reconcile-scan-slow"
+  log_group_name = aws_cloudwatch_log_group.github_reconcile[0].name
+  pattern        = "\"github_jit.reconcile.in_flight_scan_slow\""
+
+  metric_transformation {
+    name          = "GitHubReconcileScanSlow"
+    namespace     = "CloudAccessBot/GitHubJit"
+    value         = "1"
+    default_value = 0
+  }
+}
+
+# The sweep runs every 5 minutes, so 6 in an hour is a standing condition.
+resource "aws_cloudwatch_metric_alarm" "github_reconcile_scan_slow" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-reconcile-scan-slow"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 1
+  threshold           = 6
+  period              = 3600
+  statistic           = "Sum"
+
+  metric_name = aws_cloudwatch_log_metric_filter.github_reconcile_scan_slow[0].metric_transformation[0].name
+  namespace   = aws_cloudwatch_log_metric_filter.github_reconcile_scan_slow[0].metric_transformation[0].namespace
+
+  alarm_description  = "The GitHub JIT reconcile's in-flight Scan took 60 s or more on at least 6 sweeps in an hour; it grows with the table and will time the sweep out. The remedy is an index on in-flight operation rows."
   alarm_actions      = [aws_sns_topic.ops_email.arn]
   treat_missing_data = "notBreaching"
 }
@@ -3108,6 +4320,42 @@ resource "aws_cloudwatch_log_metric_filter" "github_reconcile_pass_degraded" {
   }
 }
 
+# OVERDUE TEAM ACCESS. A removal retried every 5 minutes is due only every
+# other pass, so the 10-of-12 alarm below never fires for it. 15 minutes keeps
+# this one on between passes.
+resource "aws_cloudwatch_log_metric_filter" "github_team_overdue" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name           = "${var.project_name}-github-team-overdue"
+  log_group_name = aws_cloudwatch_log_group.github_reconcile[0].name
+  pattern        = "\"github_jit.reconcile.team_overdue\""
+
+  metric_transformation {
+    name          = "GitHubTeamOverdue"
+    namespace     = "CloudAccessBot/GitHubJit"
+    value         = "1"
+    default_value = 0
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "github_team_overdue" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-team-overdue"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  threshold           = 0
+  period              = 900
+  statistic           = "Sum"
+
+  metric_name = aws_cloudwatch_log_metric_filter.github_team_overdue[0].metric_transformation[0].name
+  namespace   = aws_cloudwatch_log_metric_filter.github_team_overdue[0].metric_transformation[0].namespace
+
+  alarm_description  = "A temporary team membership has outlasted its end, or team work is stuck. The reconcile log line github_jit.reconcile.team_overdue names the grant."
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
+}
+
 resource "aws_cloudwatch_metric_alarm" "github_reconcile_backlog_sustained" {
   count = var.flag_github_jit_workers_enabled ? 1 : 0
 
@@ -3122,7 +4370,7 @@ resource "aws_cloudwatch_metric_alarm" "github_reconcile_backlog_sustained" {
   metric_name = aws_cloudwatch_log_metric_filter.github_reconcile_pass_degraded[0].metric_transformation[0].name
   namespace   = aws_cloudwatch_log_metric_filter.github_reconcile_pass_degraded[0].metric_transformation[0].namespace
 
-  alarm_description  = "The GitHub JIT reconciliation sweep has left errors or unsettled cleanup on at least 10 of the last 12 passes (one hour); convergence has stopped and managed access may be stuck or live past expiry. The sweep not running at all is github-reconcile-errors."
+  alarm_description  = "The GitHub JIT reconciliation sweep has left errors or unsettled cleanup on at least 10 of the last 12 passes (one hour); convergence has stopped and managed access may be stuck or live past expiry. The sweep not running at all is github-reconcile-errors. A backlog of unknown request kinds can cause this: look for github_jit.reconcile.unsupported_backlog."
   alarm_actions      = [aws_sns_topic.ops_email.arn]
   treat_missing_data = "notBreaching"
 }
@@ -3261,13 +4509,15 @@ resource "aws_cloudwatch_metric_alarm" "github_revoke_worker_errors" {
   treat_missing_data = "notBreaching"
 }
 
-
+# ---------------------------------------------------------------------------
+# Catalog and identity sync catch enumeration failures and return a partial
+# result. Lambda records a successful invocation, so watch the failure tokens
+# emitted by each sync path in the function's own log group.
 resource "aws_cloudwatch_log_metric_filter" "github_sync_partial_failure" {
   count = var.flag_github_jit_workers_enabled ? 1 : 0
 
   name = "${var.project_name}-github-sync-partial-failure"
-  # THE FUNCTION'S OWN (pre-existing, undeclared) log group -- constructed
-  # rather than referenced; see the block comment above.
+  # Match the sync function’s log group for this deployment.
   log_group_name = "/aws/lambda/${var.project_name}-github-sync"
   # Either lane's fixed failure token. CloudWatch Logs filter-pattern OR
   # syntax: matches a line containing EITHER quoted term. Deliberately the
@@ -3305,4 +4555,212 @@ resource "aws_cloudwatch_metric_alarm" "github_sync_partial_failure" {
   alarm_actions      = [aws_sns_topic.ops_email.arn]
   ok_actions         = [aws_sns_topic.ops_email.arn]
   treat_missing_data = "notBreaching"
+}
+
+# THE TEAM LIST IS STALE OR A BLOCKED TEAM CHANGED. The sync's team step never
+# raises and records no failure the other filters match, so its log lines are
+# the only signal. Same group and 2-of-2 as github_sync_partial_failure above.
+resource "aws_cloudwatch_log_metric_filter" "github_sync_teams_failed" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name           = "${var.project_name}-github-sync-teams-failed"
+  log_group_name = "/aws/lambda/${var.project_name}-github-sync"
+  pattern        = "?\"github_jit.sync.teams_failed\" ?\"github_jit.sync.pinned_team_changed\" ?\"github_jit.sync.teams_skipped reason=budget\""
+
+  metric_transformation {
+    name          = "GitHubSyncTeamsFailed"
+    namespace     = "CloudAccessBot/GitHubJit"
+    value         = "1"
+    default_value = 0
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "github_sync_teams_failed" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-sync-teams-failed"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2
+  datapoints_to_alarm = 2
+  threshold           = 0
+  period              = 300
+  statistic           = "Sum"
+
+  metric_name = aws_cloudwatch_log_metric_filter.github_sync_teams_failed[0].metric_transformation[0].name
+  namespace   = aws_cloudwatch_log_metric_filter.github_sync_teams_failed[0].metric_transformation[0].namespace
+
+  alarm_description  = "People see an old team list because the GitHub sync is not publishing it, or a blocked team was renamed or deleted and the pinned list needs a check."
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  ok_actions         = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
+}
+
+# THE SYNC REFUSED TO RUN. app_github_sync._refuse logs
+# `github_jit.sync.refused reason=...` (with `organization=<id>` once the
+# organization list has parsed) and records a STATUS row, then returns
+# normally -- so Lambda Errors never fires. A refusal means a misconfigured
+# organization, App or key (docs/github-jit-operations.md 8.5.5a). Same
+# constructed github-sync log group as github_sync_partial_failure above.
+resource "aws_cloudwatch_log_metric_filter" "github_sync_refused" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name           = "${var.project_name}-github-sync-refused"
+  log_group_name = "/aws/lambda/${var.project_name}-github-sync"
+  pattern        = "\"github_jit.sync.refused\""
+
+  metric_transformation {
+    name          = "GitHubSyncRefused"
+    namespace     = "CloudAccessBot/GitHubJit"
+    value         = "1"
+    default_value = 0
+  }
+}
+
+# One refusal in a 5-minute period (one sync run) pages: unlike a transient
+# partial failure, a refusal is configuration and does not recover by itself.
+resource "aws_cloudwatch_metric_alarm" "github_sync_refused" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-sync-refused"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 1
+  threshold           = 1
+  period              = 300
+  statistic           = "Sum"
+
+  metric_name = aws_cloudwatch_log_metric_filter.github_sync_refused[0].metric_transformation[0].name
+  namespace   = aws_cloudwatch_log_metric_filter.github_sync_refused[0].metric_transformation[0].namespace
+
+  alarm_description  = "The GitHub sync refused to run (misconfigured organization, App or private key); no snapshot is being refreshed. Runbook: docs/github-jit-operations.md 8.5.5a."
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
+}
+
+# THE CATALOG WALK IS RUNNING OUT OF HEADROOM. enumerate_repositories logs the
+# WARNING when a page reaches 70% of the 1 MiB response cap or the walk reaches
+# 70% of the sync lane's 60 s budget. Either is a cliff: past it the walk is
+# incomplete and the catalog stops publishing. Same constructed github-sync
+# log group as github_sync_partial_failure above.
+resource "aws_cloudwatch_log_metric_filter" "github_catalog_walk_headroom" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name           = "${var.project_name}-github-catalog-walk-headroom"
+  log_group_name = "/aws/lambda/${var.project_name}-github-sync"
+  pattern        = "\"github_jit.catalog.walk_headroom_low\""
+
+  metric_transformation {
+    name          = "GitHubCatalogWalkHeadroomLow"
+    namespace     = "CloudAccessBot/GitHubJit"
+    value         = "1"
+    default_value = 0
+  }
+}
+
+# The sync runs every 5 minutes, so 6 in an hour is a standing condition, not
+# one slow page.
+resource "aws_cloudwatch_metric_alarm" "github_catalog_walk_headroom" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-catalog-walk-headroom"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 1
+  threshold           = 6
+  period              = 3600
+  statistic           = "Sum"
+
+  metric_name = aws_cloudwatch_log_metric_filter.github_catalog_walk_headroom[0].metric_transformation[0].name
+  namespace   = aws_cloudwatch_log_metric_filter.github_catalog_walk_headroom[0].metric_transformation[0].namespace
+
+  alarm_description  = "The GitHub catalog walk ran past 70% of its page-size or time headroom on at least 6 runs in an hour; the next step is an incomplete walk and a stale catalog. Remedy: a 1 MiB page cliff -> per_page=50 for this walk; a time cliff -> raise the sync budget."
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
+}
+
+# A SNAPSHOT PRUNE FAILED. prune_generations swallows every failure by design
+# (the snapshot being current matters more than being small), so Lambda Errors
+# never fires and each failed run leaves a superseded generation behind. Four
+# emitted tokens: github_jit.catalog.prune_failed,
+# github_jit.identity.prune_failed and github_jit.teams.prune_failed (one
+# prune_generations format, kind substituted) and
+# github_jit.catalog.prune_incomplete (delete_generation_rows).
+# Same constructed github-sync log group as github_sync_partial_failure above.
+resource "aws_cloudwatch_log_metric_filter" "github_snapshot_prune_failed" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name           = "${var.project_name}-github-snapshot-prune-failed"
+  log_group_name = "/aws/lambda/${var.project_name}-github-sync"
+  pattern        = "?\"github_jit.catalog.prune_failed\" ?\"github_jit.identity.prune_failed\" ?\"github_jit.catalog.prune_incomplete\" ?\"github_jit.teams.prune_failed\""
+
+  metric_transformation {
+    name          = "GitHubSnapshotPruneFailed"
+    namespace     = "CloudAccessBot/GitHubJit"
+    value         = "1"
+    default_value = 0
+  }
+}
+
+# One failure is enough: each leaves rows that only the one-off cleanup
+# (docs/runbooks/github-catalog-retention.md) retires.
+resource "aws_cloudwatch_metric_alarm" "github_snapshot_prune_failed" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  alarm_name          = "${var.project_name}-github-snapshot-prune-failed"
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 1
+  threshold           = 1
+  period              = 3600
+  statistic           = "Sum"
+
+  metric_name = aws_cloudwatch_log_metric_filter.github_snapshot_prune_failed[0].metric_transformation[0].name
+  namespace   = aws_cloudwatch_log_metric_filter.github_snapshot_prune_failed[0].metric_transformation[0].namespace
+
+  alarm_description  = "A GitHub catalog, identity or team snapshot prune failed or was incomplete; the sync itself still published. Superseded generations are accumulating: see docs/runbooks/github-catalog-retention.md."
+  alarm_actions      = [aws_sns_topic.ops_email.arn]
+  treat_missing_data = "notBreaching"
+}
+
+# ---------------------------------------------------------------------------
+# Manage these log groups with the same count as their functions. Encryption
+# applies to new events only. Retain audit records in DynamoDB and archive
+# older events before applying the 30-day retention period to imported groups.
+# ---------------------------------------------------------------------------
+
+resource "aws_cloudwatch_log_group" "github_sync" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name              = "/aws/lambda/${var.project_name}-github-sync"
+  retention_in_days = 30
+  kms_key_id        = aws_kms_key.logs.arn
+}
+
+resource "aws_cloudwatch_log_group" "github_grant_worker" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  name              = "/aws/lambda/${var.project_name}-github-grant-worker"
+  retention_in_days = 30
+  kms_key_id        = aws_kms_key.logs.arn
+}
+
+resource "aws_cloudwatch_log_group" "github_broker_grant" {
+  count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
+
+  name              = "/aws/lambda/${var.project_name}-github-broker-grant"
+  retention_in_days = 30
+  kms_key_id        = aws_kms_key.logs.arn
+}
+
+resource "aws_cloudwatch_log_group" "github_broker_revoke" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name              = "/aws/lambda/${var.project_name}-github-broker-revoke"
+  retention_in_days = 30
+  kms_key_id        = aws_kms_key.logs.arn
+}
+
+resource "aws_cloudwatch_log_group" "github_broker_sync" {
+  count = var.flag_github_jit_workers_enabled ? 1 : 0
+
+  name              = "/aws/lambda/${var.project_name}-github-broker-sync"
+  retention_in_days = 30
+  kms_key_id        = aws_kms_key.logs.arn
 }

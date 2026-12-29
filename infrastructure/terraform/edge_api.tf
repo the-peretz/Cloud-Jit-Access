@@ -28,17 +28,21 @@ resource "aws_ssm_parameter" "origin_verify_secret" {
 
 # --- CLOUDFRONT-scope WAF ------------------------------------------------
 #
-# Rules mirror waf.tf's slack_ingress ACL structure and priorities exactly;
-# see that file's comments for the per-rule rationale. The one behavioral
-# difference: aws-common-rules starts in COUNT here (waf.tf's has already
-# completed its soak and moved to `none {}`/BLOCK) -- this ACL is brand new
-# and needs its own clean-soak evidence before the same flip (spec §4 step 7).
+# Evaluate the common rules in COUNT mode first. Review legitimate traffic
+# on this distribution before switching the rules to BLOCK.
 #
 # CLOUDFRONT-scope web ACLs must be created in us-east-1 (this file's header
 # comment above cites the same AWS requirement for the ACM cert); this works
 # unaliased only because var.aws_region's default IS us-east-1 -- a region
 # override for this stack would need an explicit us-east-1-aliased provider
 # for this resource, not a bare `scope = "CLOUDFRONT"` in whatever region.
+locals {
+  # The rate rule's visibility_config and the BlockedRequests alarm below must
+  # name the same metric, so both read it from here. The string is unchanged
+  # from before the alarm existed, keeping the CloudWatch metric history.
+  api_edge_rate_rule_metric = "${var.project_name}-api-edge-rate-limit"
+}
+
 resource "aws_wafv2_web_acl" "api_edge" {
   name  = "${var.project_name}-api-edge"
   scope = "CLOUDFRONT"
@@ -57,14 +61,16 @@ resource "aws_wafv2_web_acl" "api_edge" {
 
     statement {
       rate_based_statement {
-        limit              = 2000 # requests per 5 minutes per IP
+        # Shared egress addresses combine traffic from all users behind a NAT.
+        # The five-minute allowance averages 20 requests per second per IP.
+        limit              = 6000 # requests per 5 minutes per IP
         aggregate_key_type = "IP"
       }
     }
 
     visibility_config {
       cloudwatch_metrics_enabled = true
-      metric_name                = "${var.project_name}-api-edge-rate-limit"
+      metric_name                = local.api_edge_rate_rule_metric
       sampled_requests_enabled   = true
     }
   }
@@ -137,6 +143,32 @@ resource "aws_wafv2_web_acl_logging_configuration" "api_edge" {
   log_destination_configs = [aws_cloudwatch_log_group.waf_api_edge.arn]
 }
 
+# Watch the rate rule independently so IP reputation blocks cannot trigger
+# this alarm. Keep the ACL name and visibility metric name in sync.
+resource "aws_cloudwatch_metric_alarm" "api_edge_rate_limit_blocks" {
+  alarm_name          = "${var.project_name}-api-edge-rate-limit-blocks"
+  alarm_description   = "A source IP passed 6000 requests in 5 minutes on the api edge and is blocked for the rest of the window. If that IP is an office or VPN egress, every user behind it is locked out of the console, /v1 and /mcp. Look in the aws-waf-logs-${var.project_name}-api-edge log group."
+  namespace           = "AWS/WAFV2"
+  metric_name         = "BlockedRequests"
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 0
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.ops_alarm_actions
+
+  dimensions = {
+    WebACL = aws_wafv2_web_acl.api_edge.name
+    Rule   = local.api_edge_rate_rule_metric
+  }
+}
+
+# AWS-managed origin request policy (Managed- name prefix, same convention as
+# spa.tf's data.aws_cloudfront_cache_policy lookups): forwards every viewer
+# header INCLUDING Host, every query string, and every cookie to the origin.
+# API Gateway uses the forwarded Host (var.api_domain) to select the regional
+# custom-domain mapping.
 data "aws_cloudfront_origin_request_policy" "all_viewer" {
   name = "Managed-AllViewer"
 }

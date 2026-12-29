@@ -96,6 +96,38 @@ resource "aws_iam_role" "grant_worker_exec" {
   })
 }
 
+# Recheck the current Azure access rule and directory membership on every add,
+# including delayed retries. The worker cannot modify rules or directory data.
+resource "aws_iam_role_policy" "grant_worker_azure_recheck" {
+  count = var.provision_azure_lane ? 1 : 0
+
+  name = "${var.project_name}-grant-worker-azure-recheck"
+  role = aws_iam_role.grant_worker_exec.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem"]
+        Resource = aws_dynamodb_table.policy_authority.arn
+        Condition = {
+          "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["ruleset"] }
+        }
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query"]
+        Resource = "${aws_dynamodb_table.scim_users.arn}/index/email-index"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem"]
+        Resource = aws_dynamodb_table.scim_groups.arn
+      }
+    ]
+  })
+}
+
 resource "aws_iam_role_policy" "grant_worker_exec" {
   name = "${var.project_name}-grant-worker-policy"
   role = aws_iam_role.grant_worker_exec.id
@@ -251,10 +283,13 @@ resource "aws_lambda_function" "grant_worker" {
   # TERRAFORM OWNS THE IMAGE (release-engineering spec 4.2), second cutover
   # (Plan 3 Task 6). See agent_vending.tf for the full precondition/publish
   # reasoning -- mirrored verbatim below.
-  image_uri                      = "${aws_ecr_repository.app.repository_url}@${var.image_digest}"
-  timeout                        = 30
-  memory_size                    = 1024
-  reserved_concurrent_executions = 13
+  image_uri = "${aws_ecr_repository.app.repository_url}@${var.image_digest}"
+  # Synchronous callers wait for this worker.
+  timeout = 30
+  # More memory allocates CPU for initializing provider SDKs on cold starts.
+  memory_size = 1024
+  # 10 for its own work plus GCP (10) and Azure (5) lane bulkheads.
+  reserved_concurrent_executions = 25
 
   image_config {
     command = ["src.app_grant_worker.lambda_handler"]
@@ -294,14 +329,20 @@ resource "aws_lambda_function" "grant_worker" {
         # Google Cloud access-list baselines (src/services/lane_baseline.py).
         LANE_BASELINES_TABLE = aws_dynamodb_table.lane_baselines.name
         # Keep aliases available for cleanup after disabling new requests.
-        OCI_LANE_FUNCTION_NAME = var.provision_oci_lane ? aws_lambda_alias.oci_lane_live[0].arn : ""
-        GCP_LANE_FUNCTION_NAME = var.provision_gcp_lane ? aws_lambda_alias.gcp_lane_live[0].arn : ""
+        OCI_LANE_FUNCTION_NAME   = var.provision_oci_lane ? aws_lambda_alias.oci_lane_live[0].arn : ""
+        GCP_LANE_FUNCTION_NAME   = var.provision_gcp_lane ? aws_lambda_alias.gcp_lane_live[0].arn : ""
+        AZURE_LANE_FUNCTION_NAME = var.provision_azure_lane ? aws_lambda_alias.azure_lane_live[0].arn : ""
 
         SCHEDULE_GROUP                 = var.project_name
         JIT_PROVIDERS                  = join(",", sort(tolist(var.jit_providers)))
         FLAG_PROVIDER_AWS_GOV          = tostring(var.flag_provider_aws_gov)
         FLAG_PROVIDER_OCI              = tostring(var.flag_provider_oci)
         FLAG_PROVIDER_GCP              = tostring(var.flag_provider_gcp)
+        AZURE_TENANT_IDS               = local.azure_tenant_ids
+        AZURE_SOURCE_DOMAINS           = join(",", sort(tolist(var.azure_source_domains)))
+        FLAG_PROVIDER_AZURE_PRIMARY    = tostring(var.flag_provider_azure_primary)
+        FLAG_PROVIDER_AZURE_DEV        = tostring(var.flag_provider_azure_dev)
+        FLAG_PROVIDER_AZURE_RESEARCH   = tostring(var.flag_provider_azure_research)
         SSM_TENCENT_SECRET_ID          = "/cloud-access-bot/tencent-secret-id"
         SSM_TENCENT_SECRET_KEY         = "/cloud-access-bot/tencent-secret-key"
         SSM_TENCENT_ZONE_ID            = "/cloud-access-bot/tencent-zone-id"
@@ -310,6 +351,9 @@ resource "aws_lambda_function" "grant_worker" {
         SSM_ALICLOUD_DIRECTORY_ID      = "/cloud-access-bot/alicloud-directory-id"
         ACCOUNTS_TABLE                 = aws_dynamodb_table.accounts.name
         ACCESS_REQUESTS_TABLE          = aws_dynamodb_table.access_requests.name
+        SCIM_USERS_TABLE               = aws_dynamodb_table.scim_users.name
+        SCIM_GROUPS_TABLE              = aws_dynamodb_table.scim_groups.name
+        POLICY_AUTHORITY_TABLE         = aws_dynamodb_table.policy_authority.name
         CONFIG_TABLE                   = aws_dynamodb_table.config.name
         AWS_USERS_TABLE                = aws_dynamodb_table.aws_users.name
         AWS_GOV_USERS_TABLE            = aws_dynamodb_table.aws_gov_users.name
@@ -574,6 +618,24 @@ resource "aws_iam_role_policy" "revoke_exec" {
         Effect   = "Allow"
         Action   = ["sqs:SendMessage"]
         Resource = ["arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-revoke"]
+      },
+      {
+        # A leaver's temporary team memberships are ended by the team revoke
+        # worker, which alone writes their rows.
+        Effect   = "Allow"
+        Action   = ["sqs:SendMessage"]
+        Resource = ["arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-team-revoke"]
+      },
+      {
+        # Team grants, READ ONLY: one person's rows by index, then each by key.
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem"]
+        Resource = [local.github_team_entitlements_table_arn]
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query"]
+        Resource = ["${local.github_team_entitlements_table_arn}/index/subject-index"]
       },
       {
         # READ-ONLY, and that is the whole safety argument for this grant.

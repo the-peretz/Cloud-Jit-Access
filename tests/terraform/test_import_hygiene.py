@@ -157,6 +157,9 @@ from tests.terraform.test_entrypoint_manifests import (
 #: silently-wrong auto-derivation would be worse than a short explicit map).
 _ENTRYPOINT_SOURCE_FILE = {
     "src.api.handler": "api/handler.py",
+    "src.app": "app.py",
+    "src.app_grant_worker": "app_grant_worker.py",
+    "src.app_revoke": "app_revoke.py",
     "src.app_identity_boundary": "app_identity_boundary.py",
 }
 
@@ -282,8 +285,23 @@ def _is_undeclared(
 #: evidence trail (module docstring explains why for each). Each entry is
 #: pinned by test_optional_at_import_reads_still_exist below so a refactor
 #: that removes the read fails a test instead of leaving a stale exception.
+# The shared entrypoints still serve other providers when Azure or team
+# access is disabled. Their empty defaults must keep those integrations inert.
+_AZURE_SETTINGS = {
+    name: ("core/azure.py", "<module>", "Absent Azure bindings disable Azure requests")
+    for name in ("AZURE_SOURCE_DOMAINS", "AZURE_TENANT_IDS")
+}
+_TEAM_SETTINGS = {
+    name: ("github_jit/team_policy.py", "<module>", "Team access requires an explicit target and block list")
+    for name in ("GITHUB_TEAM_ORGANIZATION_ID", "GITHUB_BLOCKED_TEAM_IDS", "GITHUB_BLOCKED_TEAM_NAMES")
+}
+
 OPTIONAL_AT_IMPORT: dict[str, dict[str, tuple[str, str, str]]] = {
+    "src.app": _AZURE_SETTINGS,
+    "src.app_grant_worker": _AZURE_SETTINGS,
+    "src.app_revoke": _AZURE_SETTINGS,
     "src.api.handler": {
+        **_AZURE_SETTINGS,
         # (file relative to src/, function to find the read in, reason)
         "API_DOCS_ENABLED": (
             "api/app.py",
@@ -297,6 +315,8 @@ OPTIONAL_AT_IMPORT: dict[str, dict[str, tuple[str, str, str]]] = {
         ),
     },
     "src.app_identity_boundary": {
+        **_AZURE_SETTINGS,
+        **_TEAM_SETTINGS,
         # `_get_oauth_handler()`'s `create_oauth_app()` does
         # `from src.api.spa_origins import spa_origins`
         # (src/security/oauth_boundary.py) to reuse the console's CORS origin
@@ -452,6 +472,10 @@ def _manifest_env(dotted: str) -> dict[str, str]:
         env["VIRTUAL_ENV"] = os.environ["VIRTUAL_ENV"]
     for name in all_manifests()[dotted].required_env:
         env[name] = f"probe-{name.lower()}"
+    # A LIST, parsed strictly where a bundle is built (the boundary's PC warm path builds
+    # one), so the placeholder must be a well-formed entry rather than "probe-...".
+    if "GITHUB_ORGANIZATIONS" in env:
+        env["GITHUB_ORGANIZATIONS"] = "1:probe"
     return env
 
 
@@ -533,6 +557,21 @@ def test_optional_at_import_reads_still_exist(dotted):
     for name, (rel_file, function_name, _reason) in OPTIONAL_AT_IMPORT[dotted].items():
         source = (REPO_ROOT / "src" / rel_file).read_text()
         tree = ast.parse(source, filename=rel_file)
+        if function_name == "<module>":
+            default = "{}" if name == "GITHUB_BLOCKED_TEAM_NAMES" else ""
+            assert any(
+                isinstance(node, ast.Call)
+                and ast.unparse(node.func) == "os.getenv"
+                and len(node.args) == 2
+                and all(isinstance(arg, ast.Constant) for arg in node.args)
+                and [arg.value for arg in node.args] == [name, default]
+                for statement in tree.body if isinstance(statement, ast.Assign)
+                for node in ast.walk(statement)
+            ), f"{name} must be an optional module setting with a fail-closed default"
+            filename, resource = TERRAFORM_FUNCTIONS[dotted]
+            if name != "GITHUB_BLOCKED_TEAM_NAMES":
+                assert name in env_names(tf_text(filename), resource)
+            continue
         function_node = next(
             (
                 node
