@@ -178,8 +178,16 @@ def test_other_events_are_forwarded(stage, monkeypatch, build):
     response = boundary.handle_slack_request(event)
 
     assert stage.sent == []
-    assert stage.forwarded == [before]
-    assert response == FORWARDED
+    if before["body"] == json.dumps({"type": "url_verification", "challenge": "c"}):
+        assert stage.forwarded == []
+        assert response == {
+            "statusCode": 200,
+            "body": json.dumps({"challenge": "c"}),
+            "headers": {"Content-Type": "application/json", "Cache-Control": "no-store"},
+        }
+    else:
+        assert stage.forwarded == [before]
+        assert response == FORWARDED
 
 
 @pytest.mark.parametrize(

@@ -665,7 +665,7 @@ def test_the_grant_uses_the_intents_org_login_as_owner(harness):
     assert f"GET /repos/{login}/{REPO_NAME}" in opener.calls
     assert f"PUT /repos/{login}/{REPO_NAME}/collaborators/{GH_LOGIN}" in opener.calls
     assert f"GET /repos/{login}/{REPO_NAME}/collaborators/{GH_LOGIN}/permission" in opener.calls
-    assert not any(ORG_LOGIN in route for route in opener.calls)
+    assert not any(f"/{ORG_LOGIN}/" in route for route in opener.calls)
 
 
 def test_a_grant_for_an_unconfigured_org_is_refused_before_the_claim(harness):

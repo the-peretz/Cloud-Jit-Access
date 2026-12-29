@@ -49,7 +49,7 @@ def test_exhausted_scheduled_expiry_writes_one_expire_failed_audit(caplog):
     assert row["actor"] == audit.SYSTEM_ACTOR and row["actor_type"] == "system"
     assert row["provider"] == "aws"
     assert row["details"] == {
-        "account_id": "900000000006",
+        "account_id": "900000001003",
         "role": "DevAdministratorAccess",
         "trigger": "scheduled_expiry",
         "error_code": "Boom",

@@ -70,8 +70,8 @@ logger = logging.getLogger(__name__)
 #: ``src/api/scim/auth.py`` uses, imported there rather than re-spelled.
 SCIM_PATH_PREFIX = "/scim/"
 
-#: Logged once per AUTHENTICATED SCIM request (token_id only, no secret, no
-#: email). The staged ``scim_liveness`` alarm in alarms.tf counts it; the filter
+#: Logged once per AUTHENTICATED SCIM request without token or user
+#: identifiers. The staged ``scim_liveness`` alarm in alarms.tf counts it; the filter
 #: pattern is pinned to this string by tests/terraform/test_scim_liveness_alarm.py.
 SCIM_REQUEST_AUTHENTICATED_EVENT = "cloud_access.scim.request_authenticated"
 
@@ -189,7 +189,8 @@ async def _authenticate_scim_request(request, call_next):
     if record is not None:
         # Only a verified token counts: a revoked or forged one must leave the
         # liveness alarm free to fire.
-        logger.info("%s token_id=%s", SCIM_REQUEST_AUTHENTICATED_EVENT, record["token_id"], extra=ALARM_TOKEN_EXTRA)
+        # Keep the deployed metric filter's exact prefix without disclosing token IDs.
+        logger.info("%s token_id=[redacted]", SCIM_REQUEST_AUTHENTICATED_EVENT, extra=ALARM_TOKEN_EXTRA)
         try:
             from datetime import datetime, timezone
 

@@ -174,6 +174,12 @@ def test_aws_only_rule_does_not_allow_aws_gov():
     assert result.action == "deny"
 
 
+def test_isolated_azure_lane_matches_the_catalog():
+    from src.core.azure import AZURE_PROVIDERS
+
+    assert AZURE_PROVIDERS == {entry.id for entry in all_providers() if entry.lane == "azure"}
+
+
 def test_straggler_grep_is_clean():
     root = Path(__file__).resolve().parents[2] / "src"
     registered_ids = {entry.id for entry in all_providers()}

@@ -636,7 +636,8 @@ def test_an_authenticated_scim_request_logs_the_liveness_token(directory, caplog
     lines = [r for r in caplog.records if r.getMessage().startswith("cloud_access.scim.request_authenticated")]
     assert len(lines) == 1
     assert lines[0].levelno == logging.INFO
-    assert lines[0].getMessage() == f"cloud_access.scim.request_authenticated token_id={token_id}"
+    assert lines[0].getMessage() == "cloud_access.scim.request_authenticated token_id=[redacted]"
+    assert token_id not in caplog.text
     secret = directory["token"].split("_", 2)[2]
     assert secret not in caplog.text
     assert EMAIL not in "\n".join(r.getMessage() for r in lines)

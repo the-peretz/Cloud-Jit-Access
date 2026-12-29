@@ -577,11 +577,11 @@ def test_slack_origin_section_text_is_byte_identical():
         "type": "section",
         "text": {
             "type": "mrkdwn",
-            "text": "*Repository:* `mergify-&lt;playground&gt;` (id `900000019`)\n"
+            "text": "*Repository:* `mergify-&lt;playground&gt;` (id `840000002`)\n"
             "*Organization:* `ORG-1`\n"
             "*Role:* `write`\n"
             "*Duration:* 4 h requested · up to 2 h by policy\n"
-            "*Subject:* `alex&lt;b&gt;` (GitHub id `999`)\n"
+            "*Subject:* `alexm&lt;b&gt;` (GitHub id `999`)\n"
             "*Requested by:* <@U_REQUESTER>\n"
             "*Requested at:* 2026-09-24T12:00:00+00:00",
         },

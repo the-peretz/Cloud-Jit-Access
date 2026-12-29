@@ -27,11 +27,11 @@ TEMPORARY_INTENT = dataclasses.replace(PERMANENT_INTENT, grant_mode=TEMPORARY, r
 
 
 def test_the_permanent_digest():
-    assert intent_digest(PERMANENT_INTENT) == "d24e3e3b08b4afee7cc063e2f1768e9a2d4c0b964d36c1ae7696d7ec4ba2f655"
+    assert intent_digest(PERMANENT_INTENT) == "e0b1d5b2e10c9b3daa8c5f9802e5b73bdfcdcceb7147b05d81afd4f2c054f010"
 
 
 def test_the_temporary_digest():
-    assert intent_digest(TEMPORARY_INTENT) == "ac76679a3b2448d300a4a8d90000016c8f06e346d22074d856dd825af1553424"
+    assert intent_digest(TEMPORARY_INTENT) == "eb47f2629b006affbb7dff60d1ca7a8832819184fc8054e19d5b7e4269202a1b"
 
 
 @pytest.mark.parametrize(

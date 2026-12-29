@@ -6,7 +6,7 @@ import re
 import uuid
 from decimal import Decimal
 
-AZURE_PROVIDERS = frozenset({"azure-primary", "azure-dev", "azure-research"})
+AZURE_PROVIDERS = frozenset(f"azure-{tenant}" for tenant in ("primary", "dev", "research"))
 
 
 def _tenant_ids(raw: str) -> dict[str, str]:

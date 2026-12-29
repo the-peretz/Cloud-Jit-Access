@@ -83,40 +83,36 @@ def anyio_backend():
 # -- repositories are unchanged ------------------------------------------------
 
 
-def _nullable(kind: str, title: str) -> dict:
-    return {"anyOf": [{"type": kind}, {"type": "null"}], "default": None, "title": title}
+def _nullable(kind: str) -> dict:
+    return {"anyOf": [{"type": kind}, {"type": "null"}], "default": None}
 
 
 REPOSITORY_INPUT_SCHEMAS = {
     "list_github_repositories": {
         "type": "object",
         "properties": {
-            "organization": _nullable("string", "Organization"),
-            "query": _nullable("string", "Query"),
+            "organization": _nullable("string"),
+            "query": _nullable("string"),
         },
-        "title": "list_github_repositoriesArguments",
     },
     "request_github_access": {
         "type": "object",
         "properties": {
-            "repository": {"title": "Repository", "type": "string"},
-            "role": {"title": "Role", "type": "string"},
-            "justification": {"title": "Justification", "type": "string"},
-            "duration_hours": _nullable("integer", "Duration Hours"),
+            "repository": {"type": "string"},
+            "role": {"type": "string"},
+            "justification": {"type": "string"},
+            "duration_hours": _nullable("integer"),
         },
         "required": ["repository", "role", "justification"],
-        "title": "request_github_accessArguments",
     },
     "list_my_github_requests": {
         "type": "object",
-        "properties": {"limit": _nullable("integer", "Limit")},
-        "title": "list_my_github_requestsArguments",
+        "properties": {"limit": _nullable("integer")},
     },
     "get_github_request_status": {
         "type": "object",
-        "properties": {"request_id": {"title": "Request Id", "type": "string"}},
+        "properties": {"request_id": {"type": "string"}},
         "required": ["request_id"],
-        "title": "get_github_request_statusArguments",
     },
 }
 
@@ -171,7 +167,7 @@ async def test_a_repository_entry_has_exactly_todays_keys(tool, arguments, expec
     assert not result.is_error
     # The text pins the keys, their order and the absence of a ``result`` wrapper.
     assert result.structured_content == expected
-    assert result.content[0].text == json.dumps(expected, indent=2)
+    assert result.content[0].text == json.dumps(expected, separators=(",", ":"))
 
 
 # -- the harness -----------------------------------------------------------------

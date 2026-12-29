@@ -41,6 +41,7 @@ def test_request_data_is_never_formatted(value, caplog):
 def test_directory_outcomes_are_private(status, caplog, monkeypatch):
     from fastapi.testclient import TestClient
     from src.api import auth
+    from src.core import scim_tokens
     from src.security.directory_ingress import create_scim_app
 
     def authenticate(token):
@@ -49,6 +50,7 @@ def test_directory_outcomes_are_private(status, caplog, monkeypatch):
         return {"token_id": "private-id"} if status == 200 else None
 
     monkeypatch.setattr(auth, "authenticate_scim_token", authenticate)
+    monkeypatch.setattr(scim_tokens, "touch_scim_token_record_last_used", lambda *args, **kwargs: None)
     for name in ("httpx", "httpx2"):
         caplog.set_level(logging.WARNING, logger=name)
     caplog.set_level(logging.INFO)
