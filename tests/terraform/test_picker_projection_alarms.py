@@ -18,6 +18,7 @@ from tests.terraform._hcl import REPO_ROOT, block, no_comments, tf_text, variabl
 
 NAMESPACE = "CloudAccessBot/PickerProjection"
 PROVIDERS = {"aws": "aws", "tencent": "tencent", "alicloud": "alicloud", "aws_gov": "aws-gov"}
+LANES = {"gcp": "gcp", "oci": "oci"}
 
 # Real lines, copied from the log calls named above (provider and numbers are samples).
 PUBLISH = "picker_projection_publish provider={p} outcome={o} rows=3 table_rows=3 bytes=812 excluded=-"
@@ -285,7 +286,11 @@ def test_fallback_share_alarm_is_gated_on_the_flag():
 
 
 def test_variable_defaults_are_false():
-    for name in ("picker_projection_heartbeat_alarm", "flag_slack_account_search_projection"):
+    for name in (
+        "picker_projection_heartbeat_alarm",
+        "lane_picker_projection_heartbeat_alarm",
+        "flag_slack_account_search_projection",
+    ):
         body = variable_block(tf_text("variables.tf"), name)
         assert re.search(r"type\s*=\s*bool\b", body), name
         assert re.search(r"default\s*=\s*false\b", body), name
@@ -294,3 +299,77 @@ def test_variable_defaults_are_false():
     assert "NOT a rollout flag" in heartbeat
     assert "STAGED-ACTIVATION SWITCH" in heartbeat
     assert "picker_projection_heartbeat_alarm" not in REGISTRY.read_text(), "not a rollout flag"
+
+
+LANE_SWITCH = "lane_picker_projection_heartbeat_alarm"
+
+
+@pytest.mark.parametrize("key", list(LANES))
+def test_each_lane_publish_filter_matches_only_its_own_token(key):
+    provider = LANES[key]
+    pattern = _filter_pattern(f"picker_projection_written_{key}")
+    assert pattern == f'"picker_projection_publish provider={provider} outcome=written"'
+    assert cw_matches(pattern, PUBLISH.format(p=provider, o="written"))
+    for other in [*PROVIDERS.values(), *LANES.values()]:
+        if other != provider:
+            assert not cw_matches(pattern, PUBLISH.format(p=other, o="written")), other
+    for outcome in NOT_REFUSED_OUTCOMES[1:] + REFUSED_OUTCOMES:
+        assert not cw_matches(pattern, PUBLISH.format(p=provider, o=outcome)), outcome
+
+    body = _filter_body(f"picker_projection_written_{key}")
+    assert "log_group_name = aws_cloudwatch_log_group.revoke.name" in body
+    assert re.search(rf'namespace\s*=\s*"{re.escape(NAMESPACE)}"', body)
+    assert re.search(r"default_value\s*=\s*0\b", body)
+
+
+def test_lane_filters_have_distinct_metric_names():
+    names = {
+        re.search(r'name\s*=\s*"(PickerProjectionWritten\w+)"', _filter_body(f"picker_projection_written_{k}")).group(1)
+        for k in [*PROVIDERS, *LANES]
+    }
+    assert len(names) == len(PROVIDERS) + len(LANES)
+
+
+def test_lane_heartbeats_use_the_zero_filled_13_by_3600_shape():
+    for key in LANES:
+        alarm = _alarm_body(f"picker_projection_heartbeat_{key}")
+        queries = _metric_queries(alarm)
+        assert set(queries) == {"m1", "e1"}, key
+        m1 = queries["m1"]
+        assert m1["return_data"] == "false"
+        assert f"aws_cloudwatch_log_metric_filter.picker_projection_written_{key}." in m1["metric"]
+        assert _attr(m1["metric"], "period") == "3600"
+        assert _attr(m1["metric"], "stat") == '"Sum"'
+        assert queries["e1"]["return_data"] == "true"
+        assert queries["e1"]["expression"] == "FILL(m1, 0)"
+        assert _attr(alarm, "comparison_operator") == '"LessThanThreshold"'
+        assert _attr(alarm, "threshold") == "1"
+        assert _attr(alarm, "evaluation_periods") == "13"
+        assert _attr(alarm, "datapoints_to_alarm") == "13"
+        assert _attr(alarm, "treat_missing_data") == '"breaching"'
+        assert _attr(alarm, "alarm_actions") == "[aws_sns_topic.ops_email.arn]"
+        assert "ok_actions" not in alarm
+
+
+@pytest.mark.parametrize("key", list(LANES))
+def test_lane_heartbeat_count_requires_projection_flag_lane_switch_and_provider_flag(key):
+    assert _attr(_alarm_body(f"picker_projection_heartbeat_{key}"), "count") == (
+        f"var.flag_slack_account_search_projection && var.{LANE_SWITCH} && var.flag_provider_{key} ? 1 : 0"
+    )
+
+
+def test_lane_heartbeats_do_not_use_the_shared_activation_switch():
+    for key in LANES:
+        assert "var.picker_projection_heartbeat_alarm" not in _alarm_body(f"picker_projection_heartbeat_{key}")
+
+
+def test_lane_switch_is_a_staged_switch_not_a_registry_flag():
+    body = " ".join(variable_block(tf_text("variables.tf"), LANE_SWITCH).split())
+    assert "STAGED-ACTIVATION SWITCH" in body
+    assert "NOT a rollout flag" in body
+    assert LANE_SWITCH not in REGISTRY.read_text()
+
+
+def test_lane_heartbeat_switch_stays_dark_in_the_example():
+    tfvars_text = (REPO_ROOT / "infrastructure" / "terraform" / "terraform.tfvars.example").read_text()
+    assert not re.search(r"^lane_picker_projection_heartbeat_alarm\s*=\s*true\s*$", tfvars_text, re.M)

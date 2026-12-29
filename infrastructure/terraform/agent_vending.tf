@@ -354,6 +354,11 @@ resource "aws_lambda_function" "agent_vend" {
       FLAG_PROVIDER_AWS_GOV                = tostring(var.flag_provider_aws_gov)
       FLAG_PROVIDER_OCI                    = tostring(var.flag_provider_oci)
       FLAG_PROVIDER_GCP                    = tostring(var.flag_provider_gcp)
+      AZURE_TENANT_IDS                     = local.azure_tenant_ids
+      AZURE_SOURCE_DOMAINS                 = join(",", sort(tolist(var.azure_source_domains)))
+      FLAG_PROVIDER_AZURE_PRIMARY          = tostring(var.flag_provider_azure_primary)
+      FLAG_PROVIDER_AZURE_DEV              = tostring(var.flag_provider_azure_dev)
+      FLAG_PROVIDER_AZURE_RESEARCH         = tostring(var.flag_provider_azure_research)
       SSM_AWS_GOV_VEND_ACCESS_KEY_ID       = "/cloud-access-bot/aws-gov/vend-access-key-id"
       SSM_AWS_GOV_VEND_SECRET_ACCESS_KEY   = "/cloud-access-bot/aws-gov/vend-secret-access-key"
       SSM_AWS_GOV_AGENT_VENDOR_EXTERNAL_ID = "/cloud-access-bot/aws-gov/agent-vendor-external-id"

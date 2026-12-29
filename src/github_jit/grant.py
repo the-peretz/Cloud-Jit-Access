@@ -90,6 +90,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+from collections.abc import Callable, Mapping
 from datetime import datetime
 
 from botocore.exceptions import ClientError
@@ -259,7 +260,8 @@ def execute_grant(
     scheduler_client,
     lambda_client,
     broker_function_name: str,
-    organization_login: str,
+    organization_logins: Mapping[str, str],
+    admit_organization: Callable[[str], str | None],
     revoke_queue_arn: str,
     scheduler_role_arn: str,
     worker_id: str,
@@ -294,6 +296,9 @@ def execute_grant(
             # grant AND revoke on the entitlement.
             lease_owner=worker_id,
             lease_expires_at=invocation_deadline,
+            # A refused org is refused BEFORE the claim, so it leaves no
+            # operation row and mints no token.
+            admit_organization=admit_organization,
         )
     except (AuthorityRefused, AuthorizationRejected) as refused:
         # BOTH refusal types, and they are genuinely distinct classes:
@@ -379,6 +384,20 @@ def execute_grant(
             now=now,
         )
     intent = stored_intent.intent
+
+    # THE LOGIN IS THIS INTENT'S ORG, from config -- never one fleet-wide
+    # value. ``admit_organization`` already refused an org outside the list,
+    # so a miss here is a wiring defect and fails closed after the claim.
+    organization_login = organization_logins.get(intent.organization_id)
+    if organization_login is None:
+        return _refused_after_claim(
+            entitlement_store,
+            operation_id=claim.operation_id,
+            expected_generation=claim.generation,
+            reason="organization_not_configured",
+            entitlement_key=entitlement_key,
+            now=now,
+        )
 
     # -- 2. THE SCOPED TOKEN, AND EXACTLY ONE CLIENT -----------------------
     issued = _mint(lambda_client, broker_function_name=broker_function_name, intent_id=intent_id)
@@ -1001,20 +1020,20 @@ def _resolve_repository_path(catalog_store, *, intent) -> str:
     ``is_stale`` is deliberately NOT consulted: the id binding makes staleness
     harmless, and refusing on it would fail every grant whenever sync lags.
     """
-    from src.github_jit.catalog import read_catalog_snapshot
+    from src.github_jit.catalog import SnapshotOrganizationMismatch, read_catalog_snapshot
 
     try:
-        snapshot = read_catalog_snapshot(catalog_store)
+        snapshot = read_catalog_snapshot(catalog_store, organization_id=intent.organization_id)
+    except SnapshotOrganizationMismatch as error:
+        # THE READ-SIDE ORGANIZATION BINDING. The reader selects the pointer by
+        # the intent's organization; a per-org pointer that itself names
+        # another organization is corruption and must not serve.
+        raise _Blocked("catalog_organization_mismatch") from error
     except LookupError as error:
-        # "Nothing published yet" is a ROLLOUT GATE that must block -- it is
-        # deliberately a different value from "the catalog is empty".
+        # "Nothing published yet" (for THIS organization) is a ROLLOUT GATE
+        # that must block -- it is deliberately a different value from "the
+        # catalog is empty".
         raise _Blocked("catalog_unpublished") from error
-    # THE READ-SIDE ORGANIZATION BINDING. The pointer records the organization
-    # it was published for, and until now no reader checked it: after a config
-    # change the last good snapshot for the OLD organization still reads as
-    # valid.
-    if str(snapshot.organization_id) != str(intent.organization_id):
-        raise _Blocked("catalog_organization_mismatch")
     for record in snapshot.repositories:
         if str(record.repository_id) == str(intent.repository_id):
             if not record.name:
@@ -1034,14 +1053,15 @@ def _resolve_corporate_identity(catalog_store, *, intent) -> str:
     evidence. A wrong key fails CLOSED: no SAML match means a blocked
     resolution, never a match on somebody else.
     """
+    from src.github_jit.catalog import SnapshotOrganizationMismatch
     from src.github_jit.identity import read_identity_snapshot
 
     try:
-        snapshot = read_identity_snapshot(catalog_store)
+        snapshot = read_identity_snapshot(catalog_store, organization_id=intent.organization_id)
+    except SnapshotOrganizationMismatch as error:
+        raise _Blocked("identity_snapshot_organization_mismatch") from error
     except LookupError as error:
         raise _Blocked("identity_snapshot_unpublished") from error
-    if str(snapshot.organization_id) != str(intent.organization_id):
-        raise _Blocked("identity_snapshot_organization_mismatch")
     matches = [
         identity
         for identity in snapshot.identities

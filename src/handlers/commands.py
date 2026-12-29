@@ -2,6 +2,7 @@ import logging
 
 from src.core import config as core_config
 from src.core.config import configured_permission_names
+from src.core.provider_catalog import GROUP_OPTION_PREFIX, group_members, top_level_choices
 from src.core.provider_registry import enabled_providers
 from src.handlers.modals import build_error_modal, build_loading_modal, update_or_log_benign
 
@@ -29,7 +30,8 @@ CONFIG_READ_WORST_CASE_SECONDS = 0.5 + 1.0
 #: routes to the authority before any general-path work happens.
 def system_options() -> list[dict]:
     return [
-        {"text": {"type": "plain_text", "text": entry.display_name}, "value": entry.id} for entry in enabled_providers()
+        {"text": {"type": "plain_text", "text": label}, "value": value}
+        for value, label in top_level_choices(enabled_providers())
     ]
 
 
@@ -180,12 +182,17 @@ def build_request_access_modal(*, deadline=None, resource_factory=None) -> dict 
     :class:`RequestBudgetExhausted` is raised and no further read starts.
     """
     read = _budgeted_config_reader(resource_factory=resource_factory, deadline=deadline)
+
+    def has_vocabulary(value: str) -> bool:
+        if value.startswith(GROUP_OPTION_PREFIX):
+            return any(
+                configured_permission_names(member.id, fail_soft=False, read_config=read)
+                for member in group_members(enabled_providers(), value)
+            )
+        return bool(configured_permission_names(value, fail_soft=False, read_config=read))
+
     try:
-        options = [
-            option
-            for option in system_options()
-            if configured_permission_names(option["value"], fail_soft=False, read_config=read)
-        ]
+        options = [option for option in system_options() if has_vocabulary(option["value"])]
     except RequestBudgetExhausted:
         raise
     except Exception as exc:

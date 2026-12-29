@@ -330,6 +330,7 @@ def register_agent_tools(server: MCPServer) -> None:
                 with a note explaining that. Oracle Cloud is not available
                 to agents.
                 Google Cloud is not available to agents.
+                Azure is not available to agents.
             account: Currently unused (reserved for a future per-account
                 narrowing of the catalog); every account on a supported
                 provider sees that provider's whole catalog.
@@ -389,6 +390,7 @@ def register_agent_tools(server: MCPServer) -> None:
                 list_agent_scopes first to see that provider's valid scope_ids.
                 Oracle Cloud is not available to agents.
                 Google Cloud is not available to agents.
+                Azure is not available to agents.
             account: The target account's ID (not its display name). For AWS this
                 is the 12-digit account number, e.g. "123456789012".
             scopes: One or more scope_ids from list_agent_scopes, e.g.

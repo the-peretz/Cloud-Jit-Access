@@ -817,3 +817,279 @@ describe("RuleDialog account list follows the provider selection", () => {
     expect(account(dialog, "300000000001")).not.toBeInTheDocument();
   });
 });
+
+it("requires a duration for an explicit Azure Owner rule and carries it into the draft", async () => {
+  const user = userEvent.setup();
+  const { onSubmit } = renderDialog({
+    rule: { ...EXISTING_RULE, providers: ["azure-dev"], permissions: ["Owner"] },
+    providers: ["azure-dev"],
+    permissionsByProvider: { "azure-dev": ["Owner"] },
+  });
+  const save = screen.getByRole("button", { name: "Save rule" });
+  await user.click(save);
+  expect(onSubmit).not.toHaveBeenCalled();
+  await user.type(screen.getByLabelText("Maximum hours for Azure access"), "3");
+  await user.click(save);
+  expect(onSubmit.mock.calls[0][0].azure_max_hours).toBe(3);
+});
+
+// --- GitHub team rules -------------------------------------------------------
+const TEAM_PROVIDERS = ["aws", "github", "github-team", "aws-sandbox"];
+const TEAMS = [
+  { team_id: "101", name: "platform", slug: "platform", blocked: false },
+  { team_id: "102", name: "web", slug: "web", blocked: false },
+  { team_id: "103", name: "quiet-team", slug: "quiet-team", blocked: true },
+];
+
+const TEAM_RULE: DraftRule = {
+  ...EXISTING_RULE,
+  providers: ["github-team"],
+  accounts: ["999", "103", "101"],
+  permissions: ["member"],
+  principal: { everyone: true, groups: [], users: [] },
+};
+
+type User = ReturnType<typeof userEvent.setup>;
+
+function renderTeamDialog(props: Partial<React.ComponentProps<typeof RuleDialog>> = {}) {
+  return renderDialog({ providers: TEAM_PROVIDERS, teams: TEAMS, ...props });
+}
+
+const box = (name: RegExp | string) => screen.getByRole("checkbox", { name });
+const queryBox = (name: RegExp | string) => screen.queryByRole("checkbox", { name });
+const save = (user: User) => user.click(screen.getByRole("button", { name: /save rule/i }));
+
+describe("RuleDialog: GitHub team rules", () => {
+  it("sends the body of a team rule with the chosen team ids", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderTeamDialog();
+
+    await user.click(box("GitHub teams"));
+    await user.click(box("web"));
+    await user.click(box("platform"));
+    await save(user);
+
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ providers: ["github-team"], accounts: ["102", "101"], permissions: ["member"] }),
+    );
+  });
+
+  it("sends * for all teams that can be requested, and offers no permission choice", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderTeamDialog();
+
+    await user.click(box("GitHub teams"));
+    expect(screen.queryByRole("combobox", { name: "Permissions" })).not.toBeInTheDocument();
+    expect(queryBox("All permissions")).not.toBeInTheDocument();
+    expect(queryBox("All accounts")).not.toBeInTheDocument();
+    expect(screen.getByText(/always use the member permission/i)).toBeInTheDocument();
+    await user.click(box("All teams that can be requested"));
+    await save(user);
+
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ providers: ["github-team"], accounts: ["*"], permissions: ["member"] }),
+    );
+  });
+
+  it("starts a new team rule with no teams chosen, and asks for one", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderTeamDialog();
+
+    await user.click(box("GitHub teams"));
+    expect(box("All teams that can be requested")).not.toBeChecked();
+    expect(box("platform")).not.toBeChecked();
+    expect(box("web")).not.toBeChecked();
+    await save(user);
+
+    expect(screen.getByText(/choose at least one team/i)).toBeInTheDocument();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("opens a saved rule for all teams with All ticked", async () => {
+    const user = userEvent.setup();
+    const saved = { ...TEAM_RULE, accounts: ["*"] };
+    const { onSubmit } = renderTeamDialog({ rule: saved });
+
+    expect(box("All teams that can be requested")).toBeChecked();
+    await save(user);
+    expect(onSubmit).toHaveBeenCalledWith(saved);
+  });
+
+  it.each(["aws", "All providers"])("never turns All teams into All accounts when %s is ticked", async (provider) => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderTeamDialog({ rule: { ...TEAM_RULE, accounts: ["*"] } });
+
+    await user.click(box(provider));
+
+    expect(box("All accounts")).not.toBeChecked();
+    await user.click(box("All permissions"));
+    await save(user);
+    expect(screen.getByText(/choose at least one account/i)).toBeInTheDocument();
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("clears All accounts when GitHub teams is unticked again", async () => {
+    const user = userEvent.setup();
+    renderTeamDialog();
+
+    await user.click(box("GitHub teams"));
+    await user.click(box("All teams that can be requested"));
+    await user.click(box("GitHub teams"));
+
+    expect(box("All accounts")).not.toBeChecked();
+  });
+
+  it("lets GitHub teams stand alone, dropping the other providers and their accounts and permissions", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderTeamDialog();
+    const dialog = screen.getByRole("dialog");
+
+    await user.click(box("aws"));
+    await user.click(box("github"));
+    await user.click(box("All accounts"));
+    await user.click(box("demo-prod (123456789012)"));
+    await pick(user, dialog, "Permissions", "ReadOnlyAccess");
+    await user.click(box("GitHub teams"));
+
+    expect(box("aws")).not.toBeChecked();
+    expect(box("github")).not.toBeChecked();
+    expect(queryBox("demo-prod (123456789012)")).not.toBeInTheDocument();
+    await save(user);
+    expect(onSubmit).not.toHaveBeenCalled(); // no team chosen: never widened to all
+
+    await user.click(box("platform"));
+    await save(user);
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ providers: ["github-team"], accounts: ["101"], permissions: ["member"] }),
+    );
+  });
+
+  it("drops the teams when another provider is chosen", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderTeamDialog({ rule: { ...TEAM_RULE, accounts: ["101"] } });
+
+    await user.click(box("aws"));
+
+    expect(box("GitHub teams")).not.toBeChecked();
+    await save(user);
+    expect(onSubmit).not.toHaveBeenCalled(); // accounts and permissions have to be chosen again
+
+    await user.click(box("All accounts"));
+    await user.click(box("All permissions"));
+    await save(user);
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ providers: ["aws"], accounts: ["*"], permissions: ["*"] }),
+    );
+  });
+
+  it("clears GitHub teams when All providers is ticked, and says they are not included", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderTeamDialog();
+    expect(screen.getByText("All providers does not include GitHub teams.")).toBeInTheDocument();
+
+    await user.click(box("GitHub teams"));
+    await user.click(box("All providers"));
+    await user.click(box("All accounts"));
+    await user.click(box("All permissions"));
+    await save(user);
+    expect(onSubmit).toHaveBeenLastCalledWith(
+      expect.objectContaining({ providers: ["*"], accounts: ["*"], permissions: ["*"] }),
+    );
+
+    await user.click(box("All providers"));
+    expect(box("GitHub teams")).not.toBeChecked();
+  });
+
+  const DENY_SENTENCE = "A deny rule for All providers also applies to GitHub teams.";
+  const DENY_ALL: DraftRule = {
+    ...EXISTING_RULE,
+    providers: ["*"],
+    accounts: ["*"],
+    permissions: ["*"],
+    action: "deny",
+  };
+
+  it.each([
+    ["all permissions", {}],
+    ["permissions that include member", { permissions: ["member", "ReadOnlyAccess"] }],
+  ])("says that a deny rule for All providers, all accounts and %s applies to GitHub teams", (_how, change) => {
+    renderTeamDialog({ rule: { ...DENY_ALL, ...change } });
+
+    expect(screen.getByText(DENY_SENTENCE)).toBeInTheDocument();
+    expect(screen.queryByText("All providers does not include GitHub teams.")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["chosen providers", { providers: ["aws"] }],
+    ["chosen accounts", { accounts: ["123456789012"] }],
+    ["permissions without member", { permissions: ["ReadOnlyAccess"] }],
+  ])("does not say that of a deny rule with %s", (_how, change) => {
+    renderTeamDialog({ rule: { ...DENY_ALL, ...change } });
+
+    expect(screen.queryByText(DENY_SENTENCE)).not.toBeInTheDocument();
+    expect(screen.queryByText("All providers does not include GitHub teams.")).not.toBeInTheDocument();
+  });
+
+  it("does not offer blocked teams", async () => {
+    const user = userEvent.setup();
+    renderTeamDialog();
+
+    await user.click(box("GitHub teams"));
+
+    expect(box("platform")).toBeInTheDocument();
+    expect(box("web")).toBeInTheDocument();
+    expect(queryBox(/quiet-team|103/)).not.toBeInTheDocument();
+  });
+
+  it("keeps a rule with a missing or blocked team editable, and saves it unchanged", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderTeamDialog({ rule: TEAM_RULE });
+
+    expect(box("999 (not in the team list)")).toBeChecked();
+    expect(box("103 (cannot be requested)")).toBeChecked();
+    expect(box("platform")).toBeChecked();
+    await save(user);
+
+    expect(onSubmit).toHaveBeenCalledWith(TEAM_RULE);
+    expect(JSON.stringify(onSubmit.mock.calls[0]![0].accounts)).toBe('["999","103","101"]');
+  });
+
+  it("can remove a missing team from a rule", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderTeamDialog({ rule: TEAM_RULE });
+
+    await user.click(box("999 (not in the team list)"));
+    await save(user);
+
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ accounts: ["103", "101"] }));
+  });
+
+  it.each([
+    [{ teamsError: true }, /team list could not be loaded/i],
+    [{ teamsError: false }, /loading teams/i],
+  ])("shows chosen teams by id without a list (%o), and keeps them on save", async (state, message) => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderTeamDialog({ rule: TEAM_RULE, teams: undefined, ...state });
+
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(box("999")).toBeChecked();
+    expect(box("101")).toBeChecked();
+    await save(user);
+
+    expect(onSubmit).toHaveBeenCalledWith(TEAM_RULE);
+  });
+
+  it("leaves a repository rule's choices as they were", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderTeamDialog();
+
+    await user.click(box("aws"));
+    await user.click(box("All permissions"));
+    await user.click(box("github"));
+    await save(user);
+
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ providers: ["aws", "github"], accounts: ["*"], permissions: ["*"] }),
+    );
+  });
+});

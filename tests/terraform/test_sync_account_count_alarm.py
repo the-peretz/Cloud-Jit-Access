@@ -71,3 +71,7 @@ def test_namespace_and_metric_name_are_read_from_the_filter_attributes():
         r"namespace\s*=\s*aws_cloudwatch_log_metric_filter\.sync_account_count_high\.metric_transformation\[0\]\.namespace",
         a,
     )
+
+
+def test_alarm_description_says_it_fires_only_when_the_projection_is_off_or_killed():
+    assert "projection is off or killed" in _alarm()

@@ -83,7 +83,7 @@ from src.security.admin_authoring import (
     _parse_body,
     require_authoring_permission,
 )
-from src.security.admin_gate import AdminWriteRefused, audit_actor_for, require_admin
+from src.security.admin_gate import AdminWriteRefused, audit_actor_for
 from src.security.policy_authority import (
     AUTO_APPROVE_KEY,
     WORKFLOWS_KEY,
@@ -260,7 +260,7 @@ def handle_admin_workflow_create(*, identity: Any, body: bytes | str | dict) -> 
     """POST /v1/workflows -- author a new workflow into the protected document."""
     from src.core.workflows import build_workflow_record
 
-    actor = require_admin(identity)
+    actor = require_authoring_permission(identity, "POST /v1/workflows")
     payload = _parse_body(body)
     store = _store()
     rows, version = _read_workflows(store)
@@ -297,7 +297,7 @@ def handle_admin_workflow_replace(*, identity: Any, workflow_id: str, body: byte
     """PUT /v1/workflows/{id} -- replace one workflow in the protected document."""
     from src.core.workflows import build_workflow_record
 
-    actor = require_admin(identity)
+    actor = require_authoring_permission(identity, "PUT /v1/workflows/{workflow_id}")
     payload = _parse_body(body)
     if not isinstance(workflow_id, str) or not workflow_id.strip():
         raise AdminWriteRefused("workflow_id must not be blank", code="invalid_request")
@@ -342,7 +342,7 @@ def handle_admin_workflow_reorder(*, identity: Any, body: bytes | str | dict) ->
     partial list would renumber only the named rows and leave the others'
     priorities to collide, which ``created_at`` would then resolve arbitrarily.
     """
-    actor = require_admin(identity)
+    actor = require_authoring_permission(identity, "PUT /v1/workflows/order")
     payload = _parse_body(body)
     ordered_ids = payload.get("workflow_ids")
     if not isinstance(ordered_ids, list) or not all(isinstance(item, str) for item in ordered_ids):
@@ -387,7 +387,7 @@ def handle_admin_workflow_delete(*, identity: Any, workflow_id: str) -> None:
     without a human. So the protected list loses the row first, and the public
     row is deleted as part of the same projection.
     """
-    actor = require_admin(identity)
+    actor = require_authoring_permission(identity, "DELETE /v1/workflows/{workflow_id}")
     if not isinstance(workflow_id, str) or not workflow_id.strip():
         raise AdminWriteRefused("workflow_id must not be blank", code="invalid_request")
 

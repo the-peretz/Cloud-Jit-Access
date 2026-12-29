@@ -5,11 +5,8 @@
 // and `PUT /v1/workflows/order` (src/api/routers/workflows.py). Follows
 // policies.ts line for line.
 //
-// Every route here is admin-only, so `useWorkflows` follows the deleted
-// per-permission policy hooks' `enabled` pattern rather than firing
-// unconditionally: for a non-admin the request is a guaranteed 403, and the
-// caller already knows that from `useMe()` before this hook's queryFn would
-// run.
+// The list admits admins and console `workflows` viewers; writes need `edit`. `WorkflowsList` passes `enabled`, so anyone else who visits
+// directly gets a refusal and no request is sent.
 //
 // All four mutations invalidate `["workflows"]` and nothing else — no
 // optimistic cache write, per the repo-wide invalidate-and-refetch rule that

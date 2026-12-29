@@ -89,8 +89,8 @@ class TestListGrants:
         mock_list.return_value = ([], None)
         client = make_client(email="admin@acme.example", is_admin=True)
 
-        client.get("/v1/grants?requester=alexm")
-        assert mock_list.call_args.kwargs["requester_filter"] == "alexm"
+        client.get("/v1/grants?requester=alice")
+        assert mock_list.call_args.kwargs["requester_filter"] == "alice"
         assert mock_list.call_args.kwargs["requester_scope"] is None
 
     def test_active_false_is_422_unsupported_filter(self, make_client):
@@ -455,44 +455,44 @@ class TestGrantsRealCoreContract:
 
     @patch("src.core.grants.list_requests_by_status_newest_first")
     def test_admin_substring_filter_matches_partial_email_through_real_core(self, mock_query, make_client):
-        """Admin substring filter: `alexm` matches `alexm.smith@acme.example`."""
-        table = {"approved": ["alexm-grant", "other-grant"]}
+        """Admin substring filter: `alice` matches `alice@example.test`."""
+        table = {"approved": ["alex-grant", "other-grant"]}
         emails = {
-            "alexm-grant": "alexm.smith@acme.example",
+            "alex-grant": "alice@example.test",
             "other-grant": "someone-else@acme.example",
         }
         mock_query.side_effect = self._fake_pager_with_emails(table, emails)
 
         admin = make_client(email="admin@acme.example", is_admin=True)
-        body = admin.get("/v1/grants?requester=alexm").json()
+        body = admin.get("/v1/grants?requester=alice").json()
 
-        assert [g["request_id"] for g in body["items"]] == ["alexm-grant"]
+        assert [g["request_id"] for g in body["items"]] == ["alex-grant"]
 
     @patch("src.core.grants.list_requests_by_status_newest_first")
     def test_admin_substring_filter_is_case_insensitive_and_trims(self, mock_query, make_client):
-        table = {"approved": ["alexm-grant"]}
-        emails = {"alexm-grant": "Alexm.Smith@Acme.Example"}
+        table = {"approved": ["alex-grant"]}
+        emails = {"alex-grant": "Alice@Example.Test"}
         mock_query.side_effect = self._fake_pager_with_emails(table, emails)
 
         admin = make_client(email="admin@acme.example", is_admin=True)
-        body = admin.get("/v1/grants?requester=%20%20ALEXM%20%20").json()
+        body = admin.get("/v1/grants?requester=%20%20ALICE%20%20").json()
 
-        assert [g["request_id"] for g in body["items"]] == ["alexm-grant"]
+        assert [g["request_id"] for g in body["items"]] == ["alex-grant"]
 
     @patch("src.core.grants.list_requests_by_status_newest_first")
     def test_requester_filter_cursor_fingerprint_tolerates_a_trailing_space(self, mock_query, make_client):
         """A trailing space added to the needle between page 1 and page 2 must
         not 400 -- the fingerprint normalizes `requester` the same way core
         does (see `_filter_fingerprint`'s docstring)."""
-        table = {"approved": [f"alexm-{n}" for n in range(3)]}
-        emails = {f"alexm-{n}": "alexm.smith@acme.example" for n in range(3)}
+        table = {"approved": [f"alex-{n}" for n in range(3)]}
+        emails = {f"alex-{n}": "alice@example.test" for n in range(3)}
         mock_query.side_effect = self._fake_pager_with_emails(table, emails)
 
         admin = make_client(email="admin@acme.example", is_admin=True)
-        token = admin.get("/v1/grants?requester=alexm&limit=1").json()["next_token"]
+        token = admin.get("/v1/grants?requester=alice&limit=1").json()["next_token"]
         assert token
 
-        response = admin.get(f"/v1/grants?requester=%20alexm%20&limit=1&next_token={token}")
+        response = admin.get(f"/v1/grants?requester=%20alice%20&limit=1&next_token={token}")
         assert response.status_code == 200
 
     @patch("src.core.grants.list_requests_by_status_newest_first")

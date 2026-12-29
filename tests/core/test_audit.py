@@ -10,6 +10,7 @@ class TestActionEnum:
         assert ACTIONS == frozenset(
             {
                 "request.created",
+                "grant.expire_failed",
                 # Phase 4 (POST /v1/requests): a failed mutation still audits the
                 # attempt (spec section 7). See src/api/routers/write_requests.py.
                 "request.create_failed",

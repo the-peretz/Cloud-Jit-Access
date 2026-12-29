@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 
 from src.core import policy_store
 from src.core.errors import RulesetVersionConflict
-from src.core.policies import RULESET_KEY, evaluate_ruleset, validate_ruleset
+from src.core.policies import RULESET_KEY, evaluate_ruleset, named_group_ids, validate_ruleset
 from src.services import dynamo
 
 BLOCK_SEGMENT = "*"
@@ -386,12 +386,13 @@ def _print_rule_table(ruleset: dict) -> None:
         )
 
 
-def _scim_subjects() -> tuple[list, set]:
+def _scim_subjects(named) -> tuple[list, set]:
     """Every ScimUsers row as (email, group_ids) -- `active is not True` (or
     a missing/blank email) resolves to group_ids=None, mirroring
     _user_group_ids_strict -- plus one synthetic unresolvable subject. Live
-    group ids come from policy_store.get_scim_group_ids() (the same read the
-    new engine's principal-matching intersects against).
+    group ids come from policy_store.get_scim_group_ids(named) -- a keyed
+    read of the groups the rows and the new rules name (the same read the new
+    engine's principal-matching intersects against).
 
     Uses dynamo.scan_scim_user_items() directly (not scim_store) -- this
     script is not layer-bound, and the brief names this function explicitly.
@@ -407,7 +408,7 @@ def _scim_subjects() -> tuple[list, set]:
         group_ids = {g for g in (user.get("group_ids") or []) if isinstance(g, str) and g}
         subjects.append((email.strip(), group_ids))
     subjects.append(("unknown@nowhere.example", None))
-    live_group_ids = policy_store.get_scim_group_ids()
+    live_group_ids = policy_store.get_scim_group_ids(named)
     return subjects, live_group_ids
 
 
@@ -483,7 +484,9 @@ def main(argv=None) -> int:
     ruleset = convert(rows, posture)
     _print_rule_table(ruleset)
 
-    subjects, live_group_ids = _scim_subjects()
+    # Both engines intersect with the live set, so it must cover every group either one names.
+    named = named_group_ids(ruleset["rules"]) | {g for row in rows for g in _clean_groups(row)}
+    subjects, live_group_ids = _scim_subjects(named)
     triples = _replay_triples(rows)
     mismatches, ruled = replay(rows, posture, ruleset, subjects, live_group_ids, triples, with_ruled_divergences=True)
     print(f"REPLAY: {len(subjects) * len(triples)} combinations, {len(mismatches)} mismatches")

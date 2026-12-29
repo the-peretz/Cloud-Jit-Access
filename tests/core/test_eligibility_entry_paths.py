@@ -122,7 +122,7 @@ def denying_policy(monkeypatch):
             "group_ids": [GROUP_ELSEWHERE],
         },
     )
-    monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_ALLOWED, GROUP_ELSEWHERE})
+    monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_ALLOWED, GROUP_ELSEWHERE})
     return ruleset
 
 

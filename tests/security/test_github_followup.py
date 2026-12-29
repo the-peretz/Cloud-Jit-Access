@@ -9,6 +9,7 @@ not drift.
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 from datetime import UTC, datetime, timedelta
 
@@ -75,6 +76,8 @@ class _ScriptedSlack:
             # "fail_next_post" read None every time. This slot is set at
             # fail_next_post() call time and never cleared by api_call.
             "last_landed_ts": None,
+            # users.lookupByEmail: {"user": {...}} answers it, {"error": code} fails it.
+            "lookup": {"error": "users_not_found"},
         }
 
     def _record(self, api_method: str, kwargs: dict, response: dict | None = None) -> None:
@@ -99,6 +102,12 @@ class _ScriptedSlack:
 
     def history_pages(self, pages: list[list[dict]]) -> None:
         self._script["history_pages"] = list(pages)
+
+    def lookup_returns(self, user_id: str) -> None:
+        self._script["lookup"] = {"user": {"id": user_id}}
+
+    def lookup_fails(self, code: str) -> None:
+        self._script["lookup"] = {"error": code}
 
     def history_error(self, code: str) -> None:
         self._script["history_error"] = code
@@ -133,6 +142,15 @@ class _ScriptedSlack:
             # every caller. Cursor is empty once every scripted page is spent.
             next_cursor = f"cursor-{len(pages)}" if pages else ""
             return {"ok": True, "messages": page, "response_metadata": {"next_cursor": next_cursor}}
+
+        if api_method == "users.lookupByEmail":
+            self._record(api_method, kwargs)
+            script = self._script["lookup"]
+            if "error" in script:
+                from slack_sdk.errors import SlackApiError
+
+                raise SlackApiError(message=script["error"], response={"ok": False, "error": script["error"]})
+            return {"ok": True, **script}
 
         if api_method == "auth.test":
             self._record(api_method, kwargs)
@@ -346,7 +364,7 @@ class _FollowupHarness:
             gateway=self.gateway,
             read_operation=lambda entitlement_key: self.operation,
             read_config=lambda key: self.config.get(key),
-            repository_name=lambda repository_id: None,
+            repository_name=lambda repository_id, *, organization_id: None,
             invoke_authority=self._invoke_authority,
             now=now if now is not None else self.now,
         )
@@ -575,10 +593,67 @@ def test_a_crash_after_the_marker_loses_the_dm_but_the_confirm_dm_still_shows_th
     assert updates and STATUS_TEXT["granted"] in updates[-1][1]["json"]["text"]
 
 
-def test_a_web_actor_gets_no_dm(f_web):
+def _dms(f):
+    return [c for c in f.slack.calls if c[0] == "chat.postMessage"]
+
+
+def _lookups(f):
+    return [c for c in f.slack.calls if c[0] == "users.lookupByEmail"]
+
+
+def test_a_web_requester_gets_the_granted_dm_at_their_looked_up_slack_id(f_web):
+    f_web.slack.lookup_returns("U9")
     f_web.make_granted()
     run_followup(INTENT_ID, f_web.deps())
-    assert not [c for c in f_web.slack.calls if c[0] == "chat.postMessage"]
+    dms = _dms(f_web)
+    assert [c[1]["json"]["channel"] for c in dms] == ["U9"]
+    assert _lookups(f_web)[0][1]["params"] == {"email": "alice@example.com"}
+    assert f_web.authority.read_evidence(INTENT_ID, "requester_slack_user") == {"user_id": "U9"}
+    assert f_web.authority.read_evidence(INTENT_ID, "notified#dm#granted") is not None
+
+
+def test_the_saved_slack_id_is_reused_without_a_lookup(f_web):
+    f_web.authority.save_evidence(INTENT_ID, evidence_id="requester_slack_user", payload={"user_id": "U7"}, now=NOW)
+    f_web.slack.lookup_fails("ratelimited")
+    f_web.make_granted()
+    run_followup(INTENT_ID, f_web.deps())
+    assert _lookups(f_web) == []
+    assert [c[1]["json"]["channel"] for c in _dms(f_web)] == ["U7"]
+
+
+def test_a_transient_lookup_failure_skips_without_burning_the_marker(f_web):
+    f_web.slack.lookup_fails("ratelimited")
+    f_web.make_granted()
+    run_followup(INTENT_ID, f_web.deps())
+    assert _dms(f_web) == []
+    assert f_web.authority.read_evidence(INTENT_ID, "notified#dm#granted") is None
+    f_web.slack.lookup_returns("U9")
+    run_followup(INTENT_ID, f_web.deps())
+    assert [c[1]["json"]["channel"] for c in _dms(f_web)] == ["U9"]
+
+
+def test_an_unknown_slack_user_skips_and_logs(f_web, caplog):
+    f_web.make_granted()
+    with caplog.at_level("INFO"):
+        run_followup(INTENT_ID, f_web.deps())
+    assert _dms(f_web) == []
+    assert "github_jit.followup.requester_dm_unresolvable" in caplog.text
+    assert "alice@example.com" not in caplog.text
+
+
+def test_a_slack_requester_is_unchanged(f):
+    f.make_granted()
+    run_followup(INTENT_ID, f.deps())
+    assert _lookups(f) == []
+    assert [c[1]["json"]["channel"] for c in _dms(f)] == [REQUESTER]
+
+
+def test_an_email_requester_never_gets_a_receipt_or_awaiting_dm(f_web):
+    f_web.slack.lookup_returns("U9")
+    f_web.submitted_and_prompted()
+    report = run_followup(INTENT_ID, f_web.deps())
+    assert report["status"] == "awaiting_approval"
+    assert [c for c in _dms(f_web) if c[1]["json"]["channel"] == "U9"] == []
 
 
 def test_an_operation_for_another_intent_is_ignored(f):
@@ -2115,3 +2190,156 @@ def test_authorize_repost_reports_busy_when_a_concurrent_operator_already_cleare
 
     assert outcome == "busy"
     assert f.approval_posts() == 1  # the original ambiguous attempt only; no repost
+
+
+class TestTheFollowupNamesTheIntentsOrganization:
+    """Both repository-name lookups pass ``intent.organization_id``: the
+    catalog is per organization, so a name asked for without one is a name
+    from the wrong catalog."""
+
+    @staticmethod
+    def _state_and_deps():
+        from types import SimpleNamespace
+
+        asked: list = []
+
+        def repository_name(repository_id, *, organization_id):
+            asked.append((repository_id, organization_id))
+            return "repo-name"
+
+        intent = SimpleNamespace(repository_id="R1", organization_id="ORG-INTENT", role="write")
+        state = SimpleNamespace(intent=intent, evaluation={}, authorization={}, status=("granted", None))
+        return state, SimpleNamespace(repository_name=repository_name), asked
+
+    def test_the_render_context_lookup(self):
+        from src.security.github_followup import _render_context
+
+        state, deps, asked = self._state_and_deps()
+
+        _render_context(state, deps)
+
+        assert asked == [("R1", "ORG-INTENT")]
+
+    def test_the_dm_text_lookup(self):
+        from src.security.github_followup import _dm_text
+
+        state, deps, asked = self._state_and_deps()
+        _dm_text("granted", None, state, deps)
+
+        assert asked == [("R1", "ORG-INTENT")]
+
+
+class TestTheFollowupRendersTheOrgLogin:
+    @staticmethod
+    def _orgs(*pairs):
+        from src.github_jit.org_config import GitHubOrganization, OrganizationConfig
+
+        return OrganizationConfig(tuple(GitHubOrganization(i, login) for i, login in pairs))
+
+    def test_two_configured_orgs_fill_the_login(self):
+        from src.security.github_followup import _render_context
+
+        state, deps, _ = TestTheFollowupNamesTheIntentsOrganization._state_and_deps()
+        deps.organizations = self._orgs(("ORG-INTENT", "acmesecurity"), ("2", "acme-playground"))
+
+        assert _render_context(state, deps).organization_login == "acmesecurity"
+
+    def test_one_configured_org_leaves_todays_line(self):
+        from src.security.github_followup import _render_context
+
+        state, deps, _ = TestTheFollowupNamesTheIntentsOrganization._state_and_deps()
+        deps.organizations = self._orgs(("ORG-INTENT", "acmesecurity"))
+
+        assert _render_context(state, deps).organization_login is None
+
+    def test_deps_without_an_org_list_leave_todays_line(self):
+        from src.security.github_followup import _render_context
+
+        state, deps, _ = TestTheFollowupNamesTheIntentsOrganization._state_and_deps()
+
+        assert _render_context(state, deps).organization_login is None
+
+
+# ---------------------------------------------------------------------------
+# Task 14b: bounded lookup client, narrowed except
+# ---------------------------------------------------------------------------
+
+
+def test_the_notify_lookup_uses_the_dedicated_lookup_gateway_when_wired(f_web):
+    class _Lookup:
+        def __init__(self):
+            self.emails = []
+
+        def lookup_user_by_email(self, *, email):
+            self.emails.append(email)
+            return "U9"
+
+    lookup = _Lookup()
+    f_web.make_granted()
+    deps = dataclasses.replace(f_web.deps(), lookup_gateway=lambda: lookup)
+    run_followup(INTENT_ID, deps)
+    assert lookup.emails == ["alice@example.com"]
+    assert _lookups(f_web) == [], "the egress gateway's client must not be used for the lookup"
+    assert [c[1]["json"]["channel"] for c in _dms(f_web)] == ["U9"]
+
+
+def test_user_not_found_is_terminal_and_logged(f_web, caplog):
+    f_web.slack.lookup_fails("user_not_found")
+    f_web.make_granted()
+    with caplog.at_level("INFO"):
+        run_followup(INTENT_ID, f_web.deps())
+    assert _dms(f_web) == []
+    assert "github_jit.followup.requester_dm_unresolvable" in caplog.text
+    assert "requester_dm_lookup_failed" not in caplog.text
+
+
+def test_a_transport_error_on_the_lookup_skips_the_dm_and_the_followup_continues(f_web, caplog):
+    class _Boom:
+        def lookup_user_by_email(self, *, email):
+            raise TimeoutError("alice@example.com took too long")
+
+    f_web.make_granted()
+    deps = dataclasses.replace(f_web.deps(), lookup_gateway=lambda: _Boom())
+    with caplog.at_level("WARNING"):
+        run_followup(INTENT_ID, deps)
+    assert _dms(f_web) == []
+    assert f_web.authority.read_evidence(INTENT_ID, "notified#dm#granted") is None
+    assert "exception_class=TimeoutError" in caplog.text
+    assert "alice@example.com" not in caplog.text
+
+
+def test_a_programming_error_in_the_lookup_is_not_swallowed(f_web):
+    class _NoMethod:
+        pass
+
+    f_web.make_granted()
+    deps = dataclasses.replace(f_web.deps(), lookup_gateway=lambda: _NoMethod())
+    with pytest.raises(AttributeError):
+        run_followup(INTENT_ID, deps)
+
+
+def test_a_stored_actor_id_with_a_control_character_gets_no_dm_and_does_not_break_the_followup(f_web, caplog):
+    f_web._reseed_intent_for_actor("web:a\nb@example.com")
+    f_web.make_granted()
+    with caplog.at_level("WARNING"):
+        run_followup(INTENT_ID, f_web.deps())
+    assert _dms(f_web) == [] and _lookups(f_web) == []
+    assert "requester_id_unusable" in caplog.text
+
+
+def test_followup_leaves_another_kind_alone(f):
+    """A submitted request that would get an approval prompt, were it a repository request."""
+    f.submitted()
+    f.authority._table.update_item(  # noqa: SLF001
+        Key={"pk": f"INTENT#{f.intent_id}", "sk": "INTENT"},
+        UpdateExpression="SET target_kind = :kind",
+        ExpressionAttributeValues={":kind": "team"},
+    )
+    deps = f.deps()
+    rows_before = f.authority._table.scan(ConsistentRead=True)["Items"]  # noqa: SLF001
+
+    assert run_followup(INTENT_ID, deps) == {"status": "unsupported_kind"}
+
+    assert f.slack.calls == []
+    assert f.authority_invokes == []
+    assert f.authority._table.scan(ConsistentRead=True)["Items"] == rows_before  # noqa: SLF001

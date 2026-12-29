@@ -95,13 +95,13 @@ export function useGrantsQuery(filters: GrantFilters, options: { enabled?: boole
 }
 
 /**
- * Admin-only (`403 not_authorized` otherwise) and `from_date`/`to_date` are
- * REQUIRED, spanning at most 31 days — see AuditFilters in client.ts.
+ * Admins and console `audit` viewers only (`403 not_authorized` otherwise), and
+ * `from_date`/`to_date` are REQUIRED, spanning at most 31 days — see AuditFilters in client.ts.
  *
  * `enabled` exists because BOTH of those constraints are knowable before the
  * request goes out, and this is the only endpoint where that is true:
  *
- *  - `/v1/me` already says whether the caller is an admin, so a non-admin's
+ *  - `/v1/me` already says whether the caller may read it, so anyone else's
  *    request is a guaranteed 403 and firing it burns a round trip to learn
  *    something already in hand.
  *  - An inverted or over-31-day range is a guaranteed `422 invalid_date_range`,

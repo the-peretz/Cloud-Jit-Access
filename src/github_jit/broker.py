@@ -87,7 +87,7 @@ import json
 import logging
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -95,6 +95,7 @@ from src.github_jit.client import CallOutcome, GitHubApiClient
 from src.github_jit.config import GitHubJitConfig
 from src.github_jit.decision_status import operation_belongs_to_intent
 from src.github_jit.models import OperationLifecycleState
+from src.github_jit.org_config import GitHubApp, OrganizationConfig
 
 logger = logging.getLogger(__name__)
 
@@ -130,11 +131,6 @@ LANE_PERMISSIONS: dict[Lane, dict[str, str]] = {
         "organization_administration": "read",
     },
 }
-
-#: Which lanes narrow the token to ONE repository. Sync deliberately does
-#: not: the catalog must enumerate every repository in the organization, and
-#: a per-repository token cannot do that.
-REPOSITORY_SCOPED_LANES = frozenset({Lane.GRANT, Lane.REVOKE})
 
 #: The App JWT's lifetime. GitHub's hard ceiling is 600 seconds and it
 #: refuses anything beyond; 300 leaves generous headroom without making the
@@ -173,6 +169,7 @@ _REASONS = (
     "operation_not_pending_cleanup",
     "installation_unconfigured",
     "installation_organization_mismatch",
+    "organization_not_configured",
     "invalid_repository_id",
     "app_key_unavailable",
     "app_authentication_rejected",
@@ -181,6 +178,7 @@ _REASONS = (
     "permissions_not_as_requested",
     "repository_scope_not_as_requested",
     "api_reserve_exhausted",
+    "lane_not_handled",
 )
 
 
@@ -238,6 +236,7 @@ class IssuedToken:
 class _TokenScope:
     """What a lane resolved to, entirely from durable state."""
 
+    organization_id: str
     installation_id: str
     repository_ids: tuple[int, ...] | None
     permissions: dict[str, str]
@@ -295,9 +294,11 @@ CAPABILITY_RESPONSE_RESERVE_SECONDS = 3
 
 _TOKEN_CACHE: dict[tuple, IssuedToken] = {}
 
-#: The last ``x-ratelimit-remaining`` this process observed. Process-local and
-#: advisory -- see REVOKE_RESERVE_REQUESTS.
-_LAST_RATE_LIMIT_REMAINING: int | None = None
+#: The last ``x-ratelimit-remaining`` this process observed, PER INSTALLATION
+#: id: each installation has its own hourly budget, so one organization's
+#: exhausted reserve must not refuse another organization's grants.
+#: Process-local and advisory -- see REVOKE_RESERVE_REQUESTS.
+_LAST_RATE_LIMIT_REMAINING: dict[str, int] = {}
 
 
 def clear_token_cache() -> None:
@@ -308,7 +309,7 @@ def clear_token_cache() -> None:
     side, so clearing is not a security boundary -- it is a way to stop
     serving credentials whose provenance an operator no longer wants.
 
-    IT MUST NOT RESET ``_LAST_RATE_LIMIT_REMAINING``. Those are unrelated
+    IT MUST NOT RESET ``_LAST_RATE_LIMIT_REMAINING`` (any installation's entry). Those are unrelated
     concerns, and conflating them is actively harmful: an operator clearing
     cached credentials after a rotation would erase the observation that the
     revocation reserve is exhausted, and the grant lane would resume minting
@@ -331,8 +332,8 @@ class CredentialBroker:
         self,
         *,
         config: GitHubJitConfig,
-        app_id: str,
-        secret_arn: str,
+        apps: Mapping[str, GitHubApp],
+        organizations: OrganizationConfig,
         secrets_client: Any,
         authority_store: Any,
         entitlement_store: Any,
@@ -342,8 +343,8 @@ class CredentialBroker:
         monotonic: Callable[[], float] | None = None,
     ) -> None:
         self._config = config
-        self._app_id = str(app_id)
-        self._secret_arn = secret_arn
+        self._organizations = organizations
+        self._apps = apps
         self._secrets = secrets_client
         self._authority = authority_store
         self._entitlements = entitlement_store
@@ -358,13 +359,13 @@ class CredentialBroker:
         self._monotonic = monotonic or time.monotonic
 
     def __repr__(self) -> str:
-        """Explicit, and it omits the secret ARN as well as any key material.
+        """Explicit: lists the configured organization ids only.
 
-        The ARN is not itself a credential, but it is the one identifier that
-        tells a reader of a leaked traceback exactly which secret to go
-        after, and nothing needs it in a repr.
+        No secret ARN and no App id: the ARN is the one identifier that tells
+        a reader of a leaked traceback exactly which secret to go after, and
+        nothing needs either in a repr.
         """
-        return f"CredentialBroker(app_id={self._app_id!r})"
+        return f"CredentialBroker(organizations={list(self._organizations.ids)!r})"
 
     __str__ = __repr__
 
@@ -376,6 +377,7 @@ class CredentialBroker:
         lane: Lane,
         intent_id: str | None = None,
         entitlement_key: str | None = None,
+        organization_id: str | None = None,
         remaining_invocation_seconds: float | None = None,
     ) -> IssuedToken:
         """Validate durable state for ``lane``, then mint a scoped token.
@@ -402,12 +404,18 @@ class CredentialBroker:
         left": only a value this method can positively validate as a
         sensible duration is allowed to narrow the lookup's budget.
 
+        ``organization_id`` is read ONLY for ``Lane.SYNC``, which has no
+        intent or entitlement to derive an organization from. Grant and revoke
+        derive it from durable state and ignore this argument.
+
         Raises ``BrokerRefused`` with a fixed reason on every refusal path.
         No token is returned, logged or constructed on any of them.
         """
         seconds = self._validated_remaining_seconds(remaining_invocation_seconds)
         invocation_deadline = self._monotonic() + seconds
-        scope = self._resolve_scope(lane=lane, intent_id=intent_id, entitlement_key=entitlement_key)
+        scope = self._resolve_scope(
+            lane=lane, intent_id=intent_id, entitlement_key=entitlement_key, organization_id=organization_id
+        )
         return self._issue(lane=lane, scope=scope, invocation_deadline=invocation_deadline)
 
     def _validated_remaining_seconds(self, remaining_invocation_seconds: Any) -> float:
@@ -429,43 +437,59 @@ class CredentialBroker:
 
     # -- per-lane durable-state validation ---------------------------------
 
-    def _resolve_scope(self, *, lane: Lane, intent_id: str | None, entitlement_key: str | None) -> _TokenScope:
+    def _resolve_scope(
+        self,
+        *,
+        lane: Lane,
+        intent_id: str | None,
+        entitlement_key: str | None,
+        organization_id: str | None = None,
+    ) -> _TokenScope:
         """The lane's authority check, and the ONLY place a scope is built.
 
         Note what is NOT a parameter: a repository, an installation, or a
         permission set. Those are derived, never accepted.
         """
-        permissions = dict(LANE_PERMISSIONS[lane])
-
-        if lane not in REPOSITORY_SCOPED_LANES:
-            # The SYNC lane. No per-operation state: it enumerates the catalog
-            # rather than acting on one entitlement, so there is no operation
-            # for it to be bound to. Its narrowing is its PERMISSIONS, which
-            # are read-only, plus the organization its installation covers.
+        if lane is Lane.SYNC:
+            # No per-operation state: it enumerates the catalog rather than
+            # acting on one entitlement, so there is no operation for it to be
+            # bound to. Its narrowing is its PERMISSIONS, which are read-only,
+            # plus the organization its installation covers. It is not scoped
+            # to a repository: a per-repository token cannot enumerate them all.
             #
-            # Branching on the CONSTANT rather than on `lane is Lane.SYNC` so
-            # that a lane added later without an entry in
-            # REPOSITORY_SCOPED_LANES lands here -- unscoped by repository but
-            # with whatever permissions LANE_PERMISSIONS gives it -- rather
-            # than falling into the mutation path and dereferencing an intent
-            # it has no identifier for.
+            # The sync's organization comes from its payload, but only as a
+            # selector: it must be a string on the allow-list, and the
+            # installation still comes from that org's protected document.
+            if not isinstance(organization_id, str) or organization_id not in self._organizations:
+                raise BrokerRefused("organization_not_configured")
+            self._app_for(organization_id)
             return _TokenScope(
-                installation_id=self._sync_installation(),
+                organization_id=organization_id,
+                installation_id=self._installation_for(organization_id),
                 repository_ids=None,
-                permissions=permissions,
+                permissions=dict(LANE_PERMISSIONS[lane]),
             )
 
         if lane is Lane.GRANT:
             organization_id, repository_id = self._grant_authority(intent_id)
-        else:
+        elif lane is Lane.REVOKE:
             organization_id, repository_id = self._revoke_authority(entitlement_key)
+        else:
+            # A lane with no branch here has no authority check, so it gets no
+            # token: never another lane's check, and never none.
+            raise BrokerRefused("lane_not_handled")
 
+        # The App is checked BEFORE the installation read: an organization
+        # with no App refuses without touching protected storage or Secrets
+        # Manager, and can never borrow another organization's App.
+        self._app_for(organization_id)
         return _TokenScope(
+            organization_id=organization_id,
             installation_id=self._installation_for(organization_id),
             # THE SAVED REPOSITORY, from durable state -- never a
             # caller-supplied one.
             repository_ids=(repository_id,),
-            permissions=permissions,
+            permissions=dict(LANE_PERMISSIONS[lane]),
         )
 
     def _grant_authority(self, intent_id: str | None) -> tuple[str, int]:
@@ -608,43 +632,18 @@ class CredentialBroker:
 
     # -- installation ------------------------------------------------------
 
-    def _sync_installation(self) -> str:
-        """The installation the sync lane refreshes the catalog for.
+    def _app_for(self, organization_id: str) -> GitHubApp:
+        """The App that serves ``organization_id``, or refuse.
 
-        The sync lane has NO INTENT, so there is nothing to cross-check the
-        document's organization against -- and inventing a cross-check
-        against an environment variable would just move the trust to a place
-        Terraform cannot verify. Instead the document's OWN
-        ``organization_id`` is used, which makes ``resolve_installation``'s
-        organization check trivially pass by construction.
-
-        That is safe here, and not a loophole, for one specific reason: the
-        installation document is writable only through the trusted
-        administrator boundary (design section 4 point 4). Nothing a caller
-        supplies reaches this, and the token it produces is READ-ONLY --
-        spec section 5. The mutation lanes, which have an intent, get the
-        real cross-tenant check.
-
-        ``resolve_installation`` is still the reader, so the document's
-        structural validation (present, non-empty ``installation_id``) is not
-        reimplemented.
+        An organization with no entry is never served by another
+        organization's App: that would mint a token with the wrong App's
+        key. The id is not echoed in the reason.
         """
-        from src.github_jit.authority import INSTALLATION_DOCUMENT_KEY
-        from src.security.policy_authority import BaselineMissing, PolicyAuthorityError
-
-        try:
-            document = self._policy.read(INSTALLATION_DOCUMENT_KEY)
-        except (BaselineMissing, PolicyAuthorityError) as error:
-            logger.warning(
-                "github_jit.broker.installation_unconfigured lane=sync exception_class=%s",
-                type(error).__name__,
-            )
-            raise BrokerRefused("installation_unconfigured") from None
-        value = document.value if isinstance(document.value, dict) else {}
-        organization_id = value.get("organization_id")
-        if not isinstance(organization_id, str) or not organization_id:
-            raise BrokerRefused("installation_unconfigured")
-        return self._installation_for(organization_id)
+        app = self._apps.get(organization_id)
+        if app is None:
+            logger.warning("github_jit.broker.app_not_configured")
+            raise BrokerRefused("organization_not_configured")
+        return app
 
     def _installation_for(self, organization_id: str | None) -> str:
         """The installation id, from PROTECTED policy storage.
@@ -659,12 +658,16 @@ class CredentialBroker:
         from src.github_jit.authority import AuthorityRefused, resolve_installation
 
         try:
-            installation_id = resolve_installation(self._policy, organization_id=organization_id or "")
+            installation_id = resolve_installation(
+                self._policy,
+                organization_id=organization_id or "",
+                configured_organizations=self._organizations.ids,
+            )
         except AuthorityRefused as refused:
             # .reason, never str(exc): the authority's messages quote
             # identifiers.
-            if refused.reason == "installation_organization_mismatch":
-                raise BrokerRefused("installation_organization_mismatch") from refused
+            if refused.reason in ("installation_organization_mismatch", "organization_not_configured"):
+                raise BrokerRefused(refused.reason) from refused
             raise BrokerRefused("installation_unconfigured") from refused
         return installation_id
 
@@ -707,7 +710,16 @@ class CredentialBroker:
         # functions -- three processes, three module-level caches. Task 24 must
         # therefore never collapse the brokers into one function; that would
         # silently make this cache lane-crossing. See the report's §11 handoff.
-        cache_key = (scope.installation_id, scope.repository_ids, tuple(sorted(scope.permissions.items())))
+        #
+        # ``app_id`` is in the key as hardening: a token minted by one App is
+        # never served for another even if an installation id repeated.
+        app = self._app_for(scope.organization_id)
+        cache_key = (
+            app.app_id,
+            scope.installation_id,
+            scope.repository_ids,
+            tuple(sorted(scope.permissions.items())),
+        )
         cached = _TOKEN_CACHE.get(cache_key)
         if cached is not None:
             margin = timedelta(seconds=early_expiry_margin_seconds(self._config))
@@ -724,21 +736,20 @@ class CredentialBroker:
         # floor. A fresh process has minted nothing and therefore knows
         # nothing, and refusing on no evidence would make the grant lane
         # unavailable on every cold start.
-        if (
-            lane is Lane.GRANT
-            and _LAST_RATE_LIMIT_REMAINING is not None
-            and _LAST_RATE_LIMIT_REMAINING < REVOKE_RESERVE_REQUESTS
-        ):
+        observed = _LAST_RATE_LIMIT_REMAINING.get(scope.installation_id)
+        if lane is Lane.GRANT and observed is not None and observed < REVOKE_RESERVE_REQUESTS:
             logger.warning(
                 "github_jit.broker.api_reserve_exhausted lane=%s remaining=%s reserve=%s",
                 lane.value,
-                _LAST_RATE_LIMIT_REMAINING,
+                observed,
                 REVOKE_RESERVE_REQUESTS,
             )
             raise BrokerRefused("api_reserve_exhausted")
 
-        keys = self._app_keys()
-        issued = self._mint_with_keys(lane=lane, scope=scope, keys=keys, invocation_deadline=invocation_deadline)
+        keys = self._app_keys(app.secret_arn)
+        issued = self._mint_with_keys(
+            lane=lane, scope=scope, app=app, keys=keys, invocation_deadline=invocation_deadline
+        )
         # A KNOWN capability caches with its token; an UNKNOWN one does NOT.
         # GitHub tokens live an hour and the sync runs every five minutes, so
         # caching None would strand the picker for ~12 sweeps after one
@@ -754,7 +765,7 @@ class CredentialBroker:
         return issued
 
     def _mint_with_keys(
-        self, *, lane: Lane, scope: _TokenScope, keys: list[str], invocation_deadline: float
+        self, *, lane: Lane, scope: _TokenScope, app: GitHubApp, keys: list[str], invocation_deadline: float
     ) -> IssuedToken:
         """Try ``current``, then ``retiring`` -- and ONLY on a rejected
         authentication, and only if the retiring key is still inside its
@@ -765,18 +776,16 @@ class CredentialBroker:
         it, and a token POST is a mutation-shaped request this feature never
         retries automatically.
         """
-        global _LAST_RATE_LIMIT_REMAINING
-
         last_reason = "token_mint_failed"
         for index, pem in enumerate(keys):
-            client = self._new_client(pem)
+            client = self._new_client(pem, app.app_id)
             result = client.create_installation_access_token(
                 installation_id=scope.installation_id,
                 permissions=scope.permissions,
                 repository_ids=list(scope.repository_ids) if scope.repository_ids is not None else None,
             )
             if result.rate_limit_remaining is not None:
-                _LAST_RATE_LIMIT_REMAINING = result.rate_limit_remaining
+                _LAST_RATE_LIMIT_REMAINING[scope.installation_id] = result.rate_limit_remaining
 
             if result.outcome is CallOutcome.SUCCESS:
                 issued = self._verify_token_scope(result.data, lane=lane, scope=scope)
@@ -790,6 +799,7 @@ class CredentialBroker:
                     installation_permissions = self._installation_capability(
                         lane=lane,
                         pem=pem,
+                        app_id=app.app_id,
                         installation_id=scope.installation_id,
                         invocation_deadline=invocation_deadline,
                     )
@@ -818,7 +828,7 @@ class CredentialBroker:
 
         raise BrokerRefused(last_reason)
 
-    def _new_client(self, pem: str) -> GitHubApiClient:
+    def _new_client(self, pem: str, app_id: str) -> GitHubApiClient:
         """A FRESH client per mint attempt -- Task 12's handoff rule, and it
         is load-bearing here, not ceremonial.
 
@@ -831,11 +841,11 @@ class CredentialBroker:
         """
         return GitHubApiClient(
             config=self._config,
-            token=self._app_jwt(pem),
+            token=self._app_jwt(pem, app_id),
             opener=self._opener,
         )
 
-    def _new_capability_client(self, pem: str) -> GitHubApiClient:
+    def _new_capability_client(self, pem: str, app_id: str) -> GitHubApiClient:
         """A SEPARATE client from the mint's own, so the capability lookup
         can never draw down the budget a mint still needs -- a fresh
         ``GitHubApiClient`` anchors its own ``_budget_deadline`` at
@@ -851,13 +861,13 @@ class CredentialBroker:
         """
         return GitHubApiClient(
             config=self._config,
-            token=self._app_jwt(pem),
+            token=self._app_jwt(pem, app_id),
             opener=self._opener,
             monotonic=self._monotonic,
         )
 
     def _installation_capability(
-        self, *, lane: Lane, pem: str, installation_id: str, invocation_deadline: float
+        self, *, lane: Lane, pem: str, app_id: str, installation_id: str, invocation_deadline: float
     ) -> dict[str, str] | None:
         """The installation's own grant, or None when it cannot be
         determined.
@@ -896,7 +906,7 @@ class CredentialBroker:
             return None
         deadline = self._monotonic() + bound
         try:
-            result = self._new_capability_client(pem).get_installation(
+            result = self._new_capability_client(pem, app_id).get_installation(
                 installation_id=installation_id, deadline=deadline
             )
         except Exception as error:  # noqa: BLE001 -- see the docstring; nothing here may escape
@@ -924,7 +934,7 @@ class CredentialBroker:
             return None
         return {str(k): str(v) for k, v in permissions.items()}
 
-    def _app_jwt(self, pem: str) -> str:
+    def _app_jwt(self, pem: str, app_id: str) -> str:
         """A short-lived RS256 App JWT.
 
         ``iat`` is BACKDATED: GitHub rejects a JWT whose ``iat`` is in the
@@ -942,7 +952,7 @@ class CredentialBroker:
             {
                 "iat": now - _JWT_BACKDATE_SECONDS,
                 "exp": now + JWT_TTL_SECONDS,
-                "iss": self._app_id,
+                "iss": app_id,
             },
             pem,
             algorithm=_JWT_ALGORITHM,
@@ -1028,7 +1038,7 @@ class CredentialBroker:
 
     # -- the private key ---------------------------------------------------
 
-    def _app_keys(self) -> list[str]:
+    def _app_keys(self, secret_arn: str) -> list[str]:
         """The PEMs to try, in order: ``current``, then ``retiring`` if and
         only if it is still inside its bounded window.
 
@@ -1053,7 +1063,7 @@ class CredentialBroker:
         Exception handling carries the class name only.
         """
         try:
-            response = self._secrets.get_secret_value(SecretId=self._secret_arn)
+            response = self._secrets.get_secret_value(SecretId=secret_arn)
             raw = response.get("SecretString")
             document = json.loads(raw) if isinstance(raw, str) else None
         except Exception as error:  # noqa: BLE001 -- any failure to read the key is one refusal

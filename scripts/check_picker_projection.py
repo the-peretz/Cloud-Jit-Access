@@ -10,7 +10,8 @@ says nothing about it.
 
 Two checks per provider, both read-only:
 
-STORED: the projection's entries and their p markers must equal what the validator says
+STORED: the projection's entries and their p markers (set only when EVERY role is permanent; a
+mixed account carries no marker) must equal what the validator says
 about the live rows with permanent-role refusal disabled. Every structurally valid row
 is expected, so a valid row the projection lacks fails, and so does a projection entry
 with no valid row. With no independent id list a stale extra row cannot be told from an
@@ -46,6 +47,7 @@ from src.core.account_picker import (  # noqa: E402
     AccountOptionValidationError,
     ProjectionInvalid,
     build_account_option,
+    catalog_marker,
     match_entries,
     parse_projection,
     projection_key,
@@ -149,7 +151,7 @@ def check_provider(
         roles = _validated_roles(row, provider, refuse_permanent_roles=False)
         if roles is None:
             continue
-        permanent = any(role.get("time_limited") is False for role in roles)
+        permanent = catalog_marker(roles)
         expected[row["account_id"]] = _Expected(name=row["account_name"], permanent=permanent)
 
     entries = {entry.account_id: entry for entry in parsed.entries}

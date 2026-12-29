@@ -70,7 +70,7 @@ def _lane_drill(lane, peer):
 
     def hold(name, expected):
         calls.clear()
-        result = process_lane_hold_drill({"provider": name}, remaining_ms=10000)
+        result = process_lane_hold_drill({"provider": "azure-primary" if name == "azure" else name}, remaining_ms=10000)
         config = client.call_args.kwargs["config"]
         return (
             result["result"]["held"] is expected
@@ -94,7 +94,7 @@ def _lane_drill(lane, peer):
         timed_out = False
         recovery = hold(lane, True)
     print(f"{lane} reserved={reserved} throttle={saturation} peer={isolated} timeout={timeout} recovery={recovery}")
-    return reserved == 3 and saturation and isolated and timeout and recovery
+    return reserved == {"oci": 3, "gcp": 10, "azure": 5}[lane] and saturation and isolated and timeout and recovery
 
 
 def offline():
@@ -104,6 +104,7 @@ def offline():
             _capacity("main", "lambda.tf"),
             _lane_drill("oci", "gcp"),
             _lane_drill("gcp", "oci"),
+            _lane_drill("azure", "gcp"),
         ]
     except Exception:
         print("Offline drill failed. Check lane contracts and Terraform declarations.")
@@ -141,12 +142,13 @@ def probe(target):
         if name == "github":
             from scripts.github_jit_probe import _get_credential, resolve_organization_login
 
-            token = _get_credential()
+            token = _get_credential(organization_id=identifier)
             if not token:
                 return "unavailable"
             return "success" if resolve_organization_login(token=token, organization_id=identifier) else "empty"
 
         import boto3
+        from src.core import provider_catalog
         from src.services.providers import get_provider
 
         region = "us-gov-west-1" if name == "aws-gov" else "us-east-1"
@@ -165,13 +167,14 @@ def probe(target):
         if name == "agent":
             return _agent(boto3.client("lambda"))
         provider = get_provider(name)
-        if name in ("oci", "gcp"):
+        lane = provider_catalog.get(name).lane
+        if lane:
             from scripts.observe_kill_switch import project_name
 
-            function = f"{project_name()}-{name}-lane"
+            function = f"{project_name()}-{lane}-lane"
             if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", function):
                 return "failed"
-            with patch.dict(os.environ, {f"{name.upper()}_LANE_FUNCTION_NAME": function + ":live"}):
+            with patch.dict(os.environ, {f"{lane.upper()}_LANE_FUNCTION_NAME": function + ":live"}):
                 rows = provider.list_users() if name == "oci" else provider.list_accounts()
         else:
             rows = provider.list_accounts()
@@ -222,7 +225,10 @@ def main(argv=None):
     if not (args.live and args.confirm and args.target and 1 <= args.timeout <= 120):
         parser.error("live reads require --live --target --confirm and a timeout of 1-120 seconds")
     for target in args.target:
-        if not re.fullmatch(r"(aws|aws-gov|alicloud|tencent|oci|gcp|agent):[0-9]{12}|github:[1-9][0-9]*", target):
+        if not re.fullmatch(
+            r"(aws|aws-gov|alicloud|tencent|oci|gcp|azure-(?:primary|dev|research)|agent):[0-9]{12}|github:[1-9][0-9]*",
+            target,
+        ):
             parser.error("invalid target")
     failed = False
     for target in args.target:

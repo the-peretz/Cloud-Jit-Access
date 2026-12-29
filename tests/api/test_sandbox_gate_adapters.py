@@ -47,7 +47,7 @@ def _post(client):
 
 
 def test_api_refuses_a_pool_account_with_422_and_writes_nothing(make_client):
-    client = make_client(email="alexm@acme.example", is_admin=False, actor_type="oauth_user", first_party=True)
+    client = make_client(email="alice@example.test", is_admin=False, actor_type="oauth_user", first_party=True)
     row = {"account_id": POOL, "cloud_provider": "aws", "sandbox_pool": True}
     with (
         patch("src.api.routers.write_requests.get_slack_client"),
@@ -64,7 +64,7 @@ def test_api_refuses_a_pool_account_with_422_and_writes_nothing(make_client):
 
 
 def test_api_refuses_retryably_with_503_when_the_catalog_is_unreadable(make_client):
-    client = make_client(email="alexm@acme.example", is_admin=False, actor_type="oauth_user", first_party=True)
+    client = make_client(email="alice@example.test", is_admin=False, actor_type="oauth_user", first_party=True)
     with (
         patch("src.api.routers.write_requests.get_slack_client"),
         patch("src.services.dynamo.get_account", side_effect=_throttle()),

@@ -15,12 +15,7 @@ shapes the strings both call sites compare.
 
 from __future__ import annotations
 
-#: The prefix `create_from_web_boundary` (and its dead web seam) mints for a
-#: web-origin `GrantIntent.actor_id`. `web:` is the ONLY non-Slack actor id
-#: shape the codebase produces today (`GrantIntent` requires
-#: `actor_id == identity.actor_id`, and both resolvers -- Slack modal and
-#: web -- produce either a bare Slack user id or this prefixed form).
-WEB_ACTOR_PREFIX = "web:"
+from src.github_jit.requester_ids import email_of
 
 #: The prefix both production identity resolvers write into
 #: `VerifiedGitHubIdentity.evidence_ref` (`"saml:<email>"`).
@@ -38,11 +33,6 @@ def norm_email(value: str | None) -> str:
     if not isinstance(value, str):
         return ""
     return value.strip().casefold()
-
-
-def is_web_actor(actor_id: str | None) -> bool:
-    """Whether `actor_id` is the web-origin shape (`"web:<email>"`)."""
-    return isinstance(actor_id, str) and actor_id.startswith(WEB_ACTOR_PREFIX)
 
 
 def requester_emails(intent, evaluation: dict | None = None) -> frozenset[str]:
@@ -83,8 +73,9 @@ def requester_emails(intent, evaluation: dict | None = None) -> frozenset[str]:
     """
     candidates: list[str] = []
     actor_id = getattr(intent, "actor_id", None)
-    if is_web_actor(actor_id):
-        candidates.append(actor_id[len(WEB_ACTOR_PREFIX) :])
+    actor_email = email_of(actor_id)
+    if actor_email is not None:
+        candidates.append(actor_email)
 
     identity = getattr(intent, "identity", None)
     evidence_ref = getattr(identity, "evidence_ref", None)

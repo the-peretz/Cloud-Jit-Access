@@ -1,8 +1,58 @@
+import json
 import os
+import sys
 from unittest.mock import patch
 
 import pytest
 
+os.environ["AZURE_TENANT_IDS"] = json.dumps(
+    {
+        "azure-primary": "10000000-0000-4000-8000-000000000001",
+        "azure-dev": "10000000-0000-4000-8000-000000000002",
+        "azure-research": "10000000-0000-4000-8000-000000000003",
+    }
+)
+os.environ["AZURE_SOURCE_DOMAINS"] = "acme.example"
+os.environ["GITHUB_TEAM_ORGANIZATION_ID"] = "10000001"
+_TEAM_NAMES = {
+    80000001: "example group 01",
+    80000002: "example group 02",
+    80000003: "example group 03",
+    80000004: "Managed Teams",
+    80000005: "Example Group 05",
+    80000006: "Example Group 06",
+    80000007: "Example Group 07",
+    80000008: "Example Group 08",
+    80000009: "Example Group 09",
+    80000010: "Example Group 10",
+    80000011: "Compliance",
+    80000012: "EXAMPLE GROUP 12",
+    80000013: "example group 13",
+    80000014: "Example Group 14",
+    80000015: "Example Group 15",
+    80000016: "Example Group 16",
+    80000017: "Example Group 17",
+    80000018: "Example Group 18",
+    80000019: "Example Group 19",
+    80000020: "Example Group 20",
+    80000021: "Example Group 21",
+    80000022: "Example Group 22",
+    80000023: "Example Group 23",
+    80000024: "Example Group 24",
+    80000025: "Research",
+    80000026: "Example Group 26",
+    80000027: "Example Group 27",
+    80000028: "Example Group 28",
+    80000029: "Example Group 29",
+    80000030: "EXAMPLE GROUP 30",
+    80000031: "Example Group 31",
+    80000032: "Example Group 32",
+    80000033: "Example Group 33",
+    80000034: "org-owner",
+    80000035: "GH-Admins",
+}
+os.environ["GITHUB_BLOCKED_TEAM_IDS"] = ",".join(map(str, _TEAM_NAMES))
+os.environ["GITHUB_BLOCKED_TEAM_NAMES"] = json.dumps(_TEAM_NAMES)
 os.environ["JIT_PROVIDERS"] = "aws,tencent,alicloud"
 os.environ["SLACK_BOT_TOKEN"] = "xoxb-test-token"
 os.environ["SLACK_SIGNING_SECRET"] = "test-signing-secret"
@@ -328,9 +378,12 @@ def _no_kill_switch_reads(request):
         "_real_kill_switch_seam" in request.fixturenames
         or "aws_gov_flag_state" in request.fixturenames
         or "oci_flag_state" in request.fixturenames
+        or "azure_flag_state" in request.fixturenames
         or "gcp_flag_state" in request.fixturenames
         or "replace_flag_state" in request.fixturenames
         or "console_roles_flag_state" in request.fixturenames
+        or "expiry_sweep_flag_state" in request.fixturenames
+        or "expiry_sweep_auto_flag_state" in request.fixturenames
     ):
         yield
         return
@@ -377,6 +430,27 @@ def console_roles_flag_state(request, monkeypatch):
     kill_switches.reset_cache()
     monkeypatch.setenv("FLAG_CONSOLE_ROLES", rollout)
     monkeypatch.setattr(flags, "_killed", lambda name: killed and name == "console.roles")
+    yield request.param
+    kill_switches.reset_cache()
+
+
+@pytest.fixture
+def api_key_offboarding_flag_state(request, monkeypatch):
+    """Drive the registered API-key offboarding flag through its real rollout and kill readers.
+
+    Parametrize indirectly with ``on``, ``never_enabled`` or ``killed``.
+    """
+    from src.core import flags, kill_switches
+
+    states = {
+        "on": ("true", False),
+        "never_enabled": ("false", False),
+        "killed": ("true", True),
+    }
+    rollout, killed = states[request.param]
+    kill_switches.reset_cache()
+    monkeypatch.setenv("FLAG_API_KEYS_REVOKE_ON_OFFBOARDING", rollout)
+    monkeypatch.setattr(flags, "_killed", lambda name: killed and name == "api_keys.revoke_on_offboarding")
     yield request.param
     kill_switches.reset_cache()
 
@@ -465,20 +539,76 @@ def recent_identical_flag_state(request, monkeypatch):
     kill_switches.reset_cache()
 
 
-@pytest.fixture(autouse=True)
-def _close_leaked_minters():
-    """Close any moto context opened by tests/support/web_assertions.py.
+@pytest.fixture
+def expiry_sweep_flag_state(request, monkeypatch):
+    """Drive revoke.expiry_sweep through its real rollout and kill readers.
 
-    Those helpers cannot register their own teardown (they receive a
-    ``monkeypatch``, which has no ``addfinalizer``), and a leaked
-    ``mock_aws()`` silently changes every later test in the process -- calls
-    that should raise ``NoCredentialsError`` quietly succeed against the mock
-    instead. Draining here makes the leak structurally impossible.
+    Parametrize indirectly with ``on``, ``never_enabled`` or ``killed``.
     """
-    yield
-    from tests.support.web_assertions import close_open_contexts
+    from src.core import flags, kill_switches
 
-    close_open_contexts()
+    states = {
+        "on": ("true", False),
+        "never_enabled": ("false", False),
+        "killed": ("true", True),
+    }
+    rollout, killed = states[request.param]
+    kill_switches.reset_cache()
+    monkeypatch.setenv("FLAG_REVOKE_EXPIRY_SWEEP", rollout)
+    monkeypatch.setattr(flags, "_killed", lambda name: killed and name == "revoke.expiry_sweep")
+    yield request.param
+    kill_switches.reset_cache()
+
+
+@pytest.fixture
+def expiry_sweep_auto_flag_state(request, monkeypatch):
+    """Drive revoke.expiry_sweep AND revoke.expiry_sweep_auto_revoke through their real readers.
+
+    Parametrize indirectly with a ``(sweep, auto)`` pair, each ``on``, ``never_enabled`` or ``killed``.
+    """
+    from src.core import flags, kill_switches
+
+    states = {
+        "on": ("true", False),
+        "never_enabled": ("false", False),
+        "killed": ("true", True),
+    }
+    sweep, auto = request.param
+    (sweep_rollout, sweep_killed), (auto_rollout, auto_killed) = states[sweep], states[auto]
+    kill_switches.reset_cache()
+    monkeypatch.setenv("FLAG_REVOKE_EXPIRY_SWEEP", sweep_rollout)
+    monkeypatch.setenv("FLAG_REVOKE_EXPIRY_SWEEP_AUTO_REVOKE", auto_rollout)
+    monkeypatch.setattr(
+        flags,
+        "_killed",
+        lambda name: (
+            (sweep_killed and name == "revoke.expiry_sweep")
+            or (auto_killed and name == "revoke.expiry_sweep_auto_revoke")
+        ),
+    )
+    yield request.param
+    kill_switches.reset_cache()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item, nextitem):
+    """Close any moto context opened by tests/support/web_assertions.py, before fixtures are torn down.
+
+    A hook, not an autouse fixture: moto restores the AWS credential variables
+    correctly only when mocks stop in reverse start order. The helpers' mocks
+    start in the test body, inside any fixture-owned mock (``make_client``), and
+    an autouse fixture would close them after it, leaving moto's fake keys set
+    for the rest of the process.
+    """
+    support = sys.modules.get("tests.support.web_assertions")
+    try:
+        if support is not None:
+            support.close_open_contexts()
+    finally:
+        # Fixture finalizers must run even when closing failed. No `return` in
+        # here: it would swallow the closing error.
+        result = yield
+    return result
 
 
 @pytest.fixture(autouse=True)
@@ -506,8 +636,13 @@ def _clear_boundary_caches():
     if github_jit is not None:
         github_jit._boundary_stores.cache_clear()
         github_jit._entitlement_store.cache_clear()
+        github_jit._team_entitlement_store.cache_clear()
         github_jit._bounded_catalog_store.cache_clear()
         github_jit._bounded_entitlement_store.cache_clear()
+        github_jit._email_surface_dynamodb.cache_clear()
+        github_jit._email_surface_stores.cache_clear()
+        github_jit._email_surface_entitlement_store.cache_clear()
+        github_jit._email_surface_team_entitlement_store.cache_clear()
 
     boundary = sys.modules.get("src.app_identity_boundary")
     if boundary is not None:
@@ -527,6 +662,15 @@ def _reset_provider_instances():
     reset_provider_instances()
     yield
     reset_provider_instances()
+
+
+@pytest.fixture(autouse=True)
+def _clear_secret_caches():
+    from src.config import clear_secret_caches
+
+    clear_secret_caches()
+    yield
+    clear_secret_caches()
 
 
 @pytest.fixture
@@ -574,3 +718,56 @@ def moto_access_requests_table():
             yield boto3.resource("dynamodb", region_name="us-east-1").Table(get_table_name("access_requests"))
         finally:
             reset_dynamodb()
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "real_expiry_marks: run the real mark_expiry_failed / mark_expiry_status_alert (moto-backed tests)"
+    )
+
+
+@pytest.fixture(autouse=True)
+def _stub_expiry_marks(request):
+    """Never let a scheduled-expiry test reach the real once-per-expiry DynamoDB marks.
+
+    ``_fire``-style tests drive run_scheduled_expiry, whose failure paths call these conditional writes; unstubbed they
+    hit whatever AWS credentials the machine has. Opt out with ``@pytest.mark.real_expiry_marks`` or by using the
+    ``moto_access_requests_table`` fixture (both want the real function against moto). A test that patches either name
+    itself simply overrides this stub for its duration.
+    """
+    if request.node.get_closest_marker("real_expiry_marks") or "moto_access_requests_table" in request.fixturenames:
+        yield
+        return
+    targets = [
+        "src.services.dynamo.mark_expiry_failed",
+        "src.services.dynamo.mark_expiry_status_alert",
+        "src.app_revoke.mark_expiry_failed",
+        "src.app_revoke.mark_expiry_status_alert",
+    ]
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        for target in targets:
+            stack.enter_context(patch(target, return_value=True))
+        yield
+
+
+@pytest.fixture
+def azure_flag_state(request, monkeypatch):
+    """Drive the real flag reader with a (tenant, state) pair or a tenant-to-state mapping."""
+    from src.core import flags, kill_switches
+    from src.core.provider_catalog import get
+
+    tenants = request.param.items() if isinstance(request.param, dict) else [request.param]
+    killed_flags = set()
+    kill_switches.reset_cache()
+    for pid, state in tenants:
+        entry = get(pid)
+        assert entry.family == "azure"
+        rollout = {"on": "true", "never_enabled": "false", "killed": "true"}[state]
+        monkeypatch.setenv(f"FLAG_PROVIDER_{entry.key.upper()}", rollout)
+        if state == "killed":
+            killed_flags.add(entry.flag)
+    monkeypatch.setattr(flags, "_killed", killed_flags.__contains__)
+    yield request.param
+    kill_switches.reset_cache()

@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -54,10 +55,15 @@ logger = logging.getLogger(__name__)
 #: half-registered, served by neither side.
 GITHUB_WEB_PREFIX = "/v1/github/"
 
-#: The three routes, named so a reader can enumerate the surface.
+#: The routes, named so a reader can enumerate the surface.
 SUBMIT_ROUTE = "/v1/github/requests"
 REPOSITORIES_ROUTE = "/v1/github/repositories"
 ACCESS_ROUTE = "/v1/github/access"
+IDENTITY_ROUTE = "/v1/github/identity"
+#: Served only while team requests are enabled; otherwise an unknown route.
+TEAMS_ROUTE = "/v1/github/teams"
+#: The published teams the organization can see, for whoever writes the access rules. Served in every flag state.
+TEAM_CATALOG_ROUTE = "/v1/github/team-catalog"
 
 
 def is_github_web_path(path: Any) -> bool:
@@ -135,6 +141,48 @@ GITHUB_CONFIRM_IN_SLACK = "github_confirm_in_slack"
 GITHUB_CONFIRM_IN_SLACK_MESSAGE = "GitHub repository access is requested in Slack. Open the Cloud Access app in Slack."
 
 
+#: Spec 6.8: the HTTP status of every outcome code the email-surface submit core can answer, shared by
+#: the web routes and (as the same code strings) the MCP tools. A request-time refusal that depends on
+#: the exception's own reason -- the three preflight reasons and every ``PolicyBlocked`` reason -- is
+#: not enumerated: :func:`status_for_code` answers 409 for those.
+ERROR_STATUS: dict[str, int] = {
+    "unauthorized": 401,
+    "github_requires_human": 403,
+    GITHUB_INTAKE_PAUSED: 503,
+    GITHUB_CONFIRM_IN_SLACK: 409,
+    "github_mcp_requests_disabled": 409,
+    "github_team_requests_disabled": 503,
+    # ``TeamRefused`` reasons; the others are a 409 like any unlisted code.
+    "team_blocked": 403,
+    "not_org_member": 403,
+    "team_unavailable": 404,
+    "invalid_request": 400,
+    "idempotency_key_reused": 409,
+    "github_organization_unknown": 400,
+    "github_organization_paused": 409,
+    "github_repository_unavailable": 400,
+    "github_catalog_unavailable": 503,
+    "github_identity_unresolved": 409,
+    "github_subject_mismatch": 409,
+    "already_has_access": 409,
+    "baseline_unresolved": 409,
+    "revocation_pending": 409,
+    "github_identity_inconsistent": 500,
+    "github_request_refused": 409,
+    "github_submit_in_progress": 409,
+    "github_busy": 503,
+    "inconsistent_state": 500,
+}
+
+#: The status for a code with a per-reason name (a ``PolicyBlocked`` reason).
+POLICY_REASON_STATUS = 409
+
+
+def status_for_code(code: str) -> int:
+    """The HTTP status for an outcome code; an unlisted per-reason code is a 409."""
+    return ERROR_STATUS.get(code, POLICY_REASON_STATUS)
+
+
 def accepting_requests() -> bool:
     """Whether a NEW GitHub request may be created at all. THE KILL SWITCH.
 
@@ -173,6 +221,36 @@ def accepting_requests() -> bool:
     return is_enabled(INTAKE_FLAG)
 
 
+#: Registry names of the two request-surface flags. Each is checked AFTER the
+#: intake flag; no worker, revoke, expiry, sync or approval path reads them.
+WEB_REQUESTS_FLAG = "github_jit.web_requests"
+MCP_REQUESTS_FLAG = "github_jit.mcp_requests"
+TEAM_REQUESTS_FLAG = "github_jit.team_requests"
+
+
+def web_requests_enabled() -> bool:
+    """Whether the web console may create/list GitHub requests. Fresh per call."""
+    from src.core.flags import is_enabled
+
+    return accepting_requests() and is_enabled(WEB_REQUESTS_FLAG)
+
+
+def mcp_requests_enabled() -> bool:
+    """Whether MCP clients may use the GitHub request tools. Fresh per call."""
+    from src.core.flags import is_enabled
+
+    return accepting_requests() and is_enabled(MCP_REQUESTS_FLAG)
+
+
+def team_requests_enabled() -> bool:
+    """Whether a new team request may be offered and created. Fresh per call."""
+    from src.core.flags import is_enabled
+
+    from src.github_jit.team_policy import team_policy_configured
+
+    return team_policy_configured() and accepting_requests() and is_enabled(TEAM_REQUESTS_FLAG)
+
+
 # ---------------------------------------------------------------------------
 # The principal rule
 # ---------------------------------------------------------------------------
@@ -181,6 +259,9 @@ def accepting_requests() -> bool:
 #: remedies -- get a human credential, versus this credential is an agent
 #: runtime. One shared code would tell a caller nothing about which rule it hit.
 GITHUB_REQUIRES_HUMAN = "github_requires_human"
+
+#: The code for a malformed body, header or argument (400).
+INVALID_REQUEST = "invalid_request"
 
 
 def is_console_human(identity: Any) -> bool:
@@ -204,6 +285,26 @@ def is_console_human(identity: Any) -> bool:
         and getattr(identity, "first_party", False)
         and not getattr(identity, "agent_context", False)
     )
+
+
+def is_mcp_person(identity: Any) -> bool:
+    """Whether this authenticated identity is a person using an MCP client.
+
+    THE SAME RULE AS AWS OVER MCP (``write_requests._require_not_agent``): an ``oauth_user`` that is
+    not agent-marked. There is no allow-list of people clients; ``first_party`` is NOT required,
+    because a person's Claude Code connector is a self-registered (DCR) client by construction.
+    As defence in depth for the agent classification, a client listed in ``AGENT_OAUTH_CLIENT_IDS``
+    is refused even if its token somehow lacks the agent mark. The list is parsed by the OAuth store's
+    own reader, so the two never disagree about what the variable means.
+
+    Positive rule, like ``is_console_human``: API keys and every principal type added later are
+    refused by default.
+    """
+    if getattr(identity, "actor_type", None) != "oauth_user" or getattr(identity, "agent_context", False):
+        return False
+    from src.api.oauth.store import _agent_client_ids
+
+    return (getattr(identity, "client_id", "") or "") not in _agent_client_ids()
 
 
 # ---------------------------------------------------------------------------
@@ -263,6 +364,31 @@ def baseline_payload(baseline: Any) -> dict:
     }
 
 
+def team_catalog_payload(snapshot: Any) -> dict:
+    """The published team list for the rule editor: no members and no counts.
+
+    Teams that are not visible to the organization (``team_policy.is_visible``) are left out, names
+    and all. Blocked visible teams stay in, so an existing rule can show them; ``blocked`` is the
+    answer ``team_policy`` gave when the snapshot was read.
+    """
+    from src.github_jit.team_policy import is_visible
+
+    visible = [(team_id, team) for team_id, team in snapshot.teams.items() if is_visible(team.facts)]
+    ordered = sorted(visible, key=lambda item: (item[1].facts.name.casefold(), item[0]))
+    return {
+        "teams": [
+            {
+                "team_id": str(team_id),
+                "name": team.facts.name,
+                "slug": team.facts.slug,
+                "blocked": team.block_reason is not None,
+            }
+            for team_id, team in ordered
+        ],
+        "published_at": snapshot.published_at.isoformat(),
+    }
+
+
 def projection_payload(projection: Any) -> dict:
     """One entitlement projection, for the console's GitHub state.
 
@@ -290,6 +416,39 @@ def projection_payload(projection: Any) -> dict:
 # ---------------------------------------------------------------------------
 
 
+#: Justification length ceiling (after strip); the floor is "non-blank".
+JUSTIFICATION_MAX_CHARS = 1000
+
+#: The longest temporary team membership that can be asked for.
+TEAM_MAX_DURATION_HOURS = 168
+
+#: ``Idempotency-Key``: 16..128 URL-safe characters.
+IDEMPOTENCY_KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]{16,128}")
+
+
+def parse_limit(query: Any) -> int:
+    """The ``limit`` query parameter (1..50, default 20), else ``ValueError`` with a code-authored message."""
+    from urllib.parse import parse_qs
+
+    from src.security.github_my_requests import DEFAULT_LIMIT, MAX_LIMIT, MIN_LIMIT
+
+    parsed = parse_qs(query if isinstance(query, str) else "", keep_blank_values=True)
+    raw = (parsed.get("limit") or [""])[0].strip()
+    if not raw:
+        return DEFAULT_LIMIT
+    message = f"limit must be a whole number between {MIN_LIMIT} and {MAX_LIMIT}"
+    if len(raw) > 3 or not raw.isascii() or not raw.isdigit() or not MIN_LIMIT <= int(raw) <= MAX_LIMIT:
+        raise ValueError(message)
+    return int(raw)
+
+
+def parse_idempotency_key(value: Any) -> str:
+    """The header value if it is well-formed, else ``ValueError``."""
+    if not isinstance(value, str) or IDEMPOTENCY_KEY_PATTERN.fullmatch(value) is None:
+        raise ValueError("a valid Idempotency-Key header is required")
+    return value
+
+
 def parse_submit_body(raw: bytes) -> dict:
     """Parse the console's submission. NO PRINCIPAL IS PARSED.
 
@@ -306,25 +465,102 @@ def parse_submit_body(raw: bytes) -> dict:
     optional field the requester may never have touched is worse than using the
     default, and the authority's ``validate_requested_duration`` is the real
     ceiling either way.
+
+    ``shown_github_user_id`` / ``shown_github_login`` (both required) are the GitHub account the
+    console displayed to the person. They land in ``fields["shown_subject"]``; the create refuses
+    when the account resolved now differs by id. They are an assertion about what was SHOWN, never
+    a principal.
+
+    A body with ``target_kind: "team"`` is read by :func:`_parse_team_body`; ``"repository"`` is the
+    same as no kind, and any other value is refused.
     """
     try:
         document = json.loads(raw.decode("utf-8") or "{}")
-    except (UnicodeDecodeError, ValueError) as error:
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
+        # Deep nesting raises RecursionError, which is not a ValueError.
         raise ValueError("request body is not valid JSON") from error
     if not isinstance(document, dict):
         raise ValueError(  # noqa: TRY004 -- ValueError kept uniform with the parse failure above, matching parse_submission
             "request body is not an object"
         )
 
+    if any(isinstance(value, (dict, list)) for value in document.values()):
+        raise ValueError("request fields must be scalar values")
+
+    from src.github_jit.target_kinds import REPOSITORY, TEAM
+
+    # Never guessed: a body that says both, or something else, is refused.
+    kind = document.get("target_kind", REPOSITORY)
+    if kind == TEAM:
+        return _parse_team_body(document)
+    if kind != REPOSITORY:
+        raise ValueError("target_kind is not known")
+    if "team_id" in document:
+        raise ValueError("team_id needs target_kind team")
+
+    fields = _required_texts(document, ("organization_id", "repository_id", "role", "justification"))
+
+    from src.github_jit.models import ROLE_ORDER
+
+    if fields["role"] not in ROLE_ORDER:
+        raise ValueError("role is not a known GitHub role")
+    _check_justification_length(fields["justification"])
+    fields["shown_subject"] = _shown_subject(document)
+    fields["requested_duration_hours"] = _parse_duration(document.get("requested_duration_hours"))
+    return fields
+
+
+def _parse_team_body(document: dict) -> dict:
+    """:func:`parse_submit_body` for a team. The duration is strict: a value that cannot be used is
+    refused, never replaced by the default. Without one the catalog default applies.
+    """
+    from src.github_jit.target_kinds import TEAM
+    from src.github_jit.team_models import PERMANENT, TEMPORARY
+    from src.github_jit.team_policy import TEAM_ORGANIZATION_ID
+
+    if any(name in document for name in ("repository_id", "role", "requested_duration_hours")):
+        raise ValueError("a team request carries no repository field")
+    fields = _required_texts(document, ("organization_id", "team_id", "grant_mode", "justification"))
+    if fields["organization_id"] != TEAM_ORGANIZATION_ID:
+        raise ValueError("this organization does not allow team requests")
+    if fields["grant_mode"] not in (TEMPORARY, PERMANENT):
+        raise ValueError("grant_mode is not known")
+    _check_justification_length(fields["justification"])
+
+    hours = document.get("duration_hours")
+    if hours is not None:
+        if fields["grant_mode"] == PERMANENT:
+            raise ValueError("a permanent request has no duration")
+        # ``type`` and not ``isinstance``: ``True`` is an int.
+        if type(hours) is not int or not 1 <= hours <= TEAM_MAX_DURATION_HOURS:
+            raise ValueError(f"duration_hours must be a whole number from 1 to {TEAM_MAX_DURATION_HOURS}")
+
+    return {
+        "target_kind": TEAM,
+        **fields,
+        "requested_duration_hours": hours,
+        "shown_subject": _shown_subject(document),
+    }
+
+
+def _required_texts(document: dict, names: tuple[str, ...]) -> dict[str, Any]:
     fields: dict[str, Any] = {}
-    for name in ("organization_id", "repository_id", "role", "justification"):
+    for name in names:
         value = document.get(name)
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{name} is required")
         fields[name] = value.strip()
-
-    fields["requested_duration_hours"] = _parse_duration(document.get("requested_duration_hours"))
     return fields
+
+
+def _check_justification_length(justification: str) -> None:
+    if len(justification) > JUSTIFICATION_MAX_CHARS:
+        raise ValueError(f"justification is longer than {JUSTIFICATION_MAX_CHARS} characters")
+
+
+def _shown_subject(document: dict) -> dict[str, str]:
+    shown = _required_texts(document, ("shown_github_user_id", "shown_github_login"))
+    return {name.removeprefix("shown_"): value for name, value in shown.items()}
 
 
 def _parse_duration(value: Any) -> int | None:

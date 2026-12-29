@@ -78,7 +78,7 @@ def review():
         capacity={"main": [50, 2, 2], "api": [35, 5, 5], "unreserved_after": 150},
         reviewed=True,
         providers=[*up.ops.registered_ids(), "github"],
-        lanes=["oci", "gcp"],
+        lanes=["oci", "gcp", "azure"],
     )
 
 
@@ -164,12 +164,18 @@ def live(tmp_path, review, clients, monkeypatch):
             FLAG_PROVIDER_AWS_GOV="true",
             FLAG_PROVIDER_GCP="true",
             FLAG_PROVIDER_OCI="true",
+            FLAG_PROVIDER_AZURE_PRIMARY="true",
+            FLAG_PROVIDER_AZURE_DEV="true",
+            FLAG_PROVIDER_AZURE_RESEARCH="true",
             FLAG_GITHUB_JIT_ACCEPT_REQUESTS="false",
+            FLAG_GITHUB_JIT_TEAM_REQUESTS="false",
+            GITHUB_ORGANIZATIONS="1:example",
+            GITHUB_TEAM_ORGANIZATION_ID="",
             AUDIT_LOG_TABLE=up.ops.tables()["audit_log"],
             GITHUB_CATALOG_TABLE=up.ops.tables()["github_catalog"],
             PRIVATE="private",
         )
-        for lane in ("gcp", "oci"):
+        for lane in ("gcp", "oci", "azure"):
             env[lane.upper() + "_LANE_FUNCTION_NAME"] = (
                 f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:{up.release.PROJECT}-{lane}-lane:live"
             )
@@ -180,7 +186,14 @@ def live(tmp_path, review, clients, monkeypatch):
 
     client.get_function.side_effect = get_function
     client.get_function_configuration.return_value = {
-        "Environment": {"Variables": {"FLAG_GITHUB_JIT_WORKERS_ENABLED": "true"}}
+        "Environment": {
+            "Variables": {
+                "FLAG_GITHUB_JIT_WORKERS_ENABLED": "true",
+                "FLAG_GITHUB_JIT_TEAM_REQUESTS": "false",
+                "GITHUB_ORGANIZATIONS": "1:example",
+                "GITHUB_TEAM_ORGANIZATION_ID": "",
+            }
+        }
     }
     client.invoke.side_effect = lambda **kwargs: {
         "Payload": io.BytesIO(json.dumps(dict(ok=True, git_sha=SHA)).encode())
@@ -196,7 +209,7 @@ def live(tmp_path, review, clients, monkeypatch):
         },
     )
     db = clients["dynamodb"]
-    db.get_item.return_value = {"Item": {"published_at": {"S": published_at}}}
+    db.get_item.return_value = {"Item": {"organization_id": {"S": "1"}, "published_at": {"S": published_at}}}
     args = ["smoke", str(path), "--live", *TARGET]
 
     class Absent(Exception):
@@ -233,7 +246,13 @@ def test_idle_lanes(live, review):
     def idle(**kwargs):
         result = get_function(**kwargs)
         result["Configuration"]["Environment"]["Variables"].update(
-            JIT_PROVIDERS="", FLAG_PROVIDER_AWS_GOV="false", FLAG_PROVIDER_OCI="false", FLAG_PROVIDER_GCP="false"
+            JIT_PROVIDERS="",
+            FLAG_PROVIDER_AWS_GOV="false",
+            FLAG_PROVIDER_OCI="false",
+            FLAG_PROVIDER_GCP="false",
+            FLAG_PROVIDER_AZURE_PRIMARY="false",
+            FLAG_PROVIDER_AZURE_DEV="false",
+            FLAG_PROVIDER_AZURE_RESEARCH="false",
         )
         return result
 
@@ -259,7 +278,7 @@ def test_live(live, review, capsys):
     assert all(json.loads(c.kwargs["Payload"]) == {"action": "readiness"} for c in client.invoke.call_args_list)
     db.scan.assert_not_called()
     assert client.invoke.call_count == len(review["versions"])
-    for omitted in ["tencent", "github", "aws-gov"]:
+    for omitted in ["tencent", "github", "aws-gov", "azure-primary", "azure-dev", "azure-research"]:
         path.write_text(json.dumps(dict(review, providers=[p for p in review["providers"] if p != omitted])))
         assert up.main(args) != 0
     path.write_text(json.dumps(review))
@@ -326,4 +345,36 @@ def test_restore(tmp_path, clients):
         assert up.main(args) != 0
         row[field] = old
     db.get_item.return_value = {}
+    assert up.main(args) != 0
+
+
+@pytest.mark.parametrize(
+    "flag", ["FLAG_PROVIDER_AZURE_PRIMARY", "FLAG_PROVIDER_AZURE_DEV", "FLAG_PROVIDER_AZURE_RESEARCH"]
+)
+def test_azure_lane_flags_match_shared(live, flag):
+    args, _, client, _, get_function = live
+
+    def drift(**kwargs):
+        result = get_function(**kwargs)
+        if kwargs["FunctionName"].endswith("-azure-lane"):
+            result["Configuration"]["Environment"]["Variables"][flag] = "false"
+        return result
+
+    client.get_function.side_effect = drift
+    assert up.main(args) != 0
+
+
+def test_team_publication_required(live):
+    args, _, client, db, get_function = live
+    team = dict(FLAG_GITHUB_JIT_TEAM_REQUESTS="true", GITHUB_TEAM_ORGANIZATION_ID="1")
+    client.get_function_configuration.return_value["Environment"]["Variables"].update(team)
+
+    def enabled(**kwargs):
+        result = get_function(**kwargs)
+        result["Configuration"]["Environment"]["Variables"].update(team)
+        return result
+
+    client.get_function.side_effect = enabled
+    assert up.main(args) == 0
+    db.get_item.side_effect = lambda **kw: {} if kw["Key"]["sk"]["S"] == "TEAMS#1" else db.get_item.return_value
     assert up.main(args) != 0

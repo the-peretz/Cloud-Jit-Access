@@ -191,3 +191,29 @@ subprocess.run([sys.executable, "-c", sys.argv[1], sys.argv[2], str(os.getppid()
     assert (tmp_path / "started").exists()
     assert (tmp_path / "terminated").exists()
     assert not (tmp_path / "escaped").exists()
+
+
+@pytest.mark.parametrize("function", ["azure-lane", "azure-lane/other", "azure-lane;exit 0"])
+def test_azure_recovery_target(tmp_path, function):
+    recovery = yaml.load((ROOT / ".github/workflows/recovery.yml").read_text(), Loader=yaml.BaseLoader)
+    assert "azure-lane" in recovery["on"]["workflow_dispatch"]["inputs"]["function"]["options"]
+    steps = recovery["jobs"]["recover"]["steps"]
+    script = next(step["run"] for step in steps if step.get("name") == "Validate single recovery target")
+    output = tmp_path / "env"
+    result = subprocess.run(
+        ["bash", "-e", "-c", script],
+        env={
+            "FUNCTION": function,
+            "VERSION": "3",
+            "REASON": "incident-1",
+            "JIT_RELEASE_PROJECT": "example",
+            "GITHUB_ENV": str(output),
+        },
+        timeout=5,
+    )
+    if function == "azure-lane":
+        assert result.returncode == 0
+        assert output.read_text() == "TARGET=example-azure-lane\n"
+    else:
+        assert result.returncode != 0
+        assert not output.exists()

@@ -414,8 +414,11 @@ def test_list_accounts_returns_all_pages():
     assert isinstance(accounts[0]["account_id"], str)
 
 
-def test_list_accounts_returns_empty_on_exception():
-    """list_accounts() must return empty list if API call raises."""
+def test_list_accounts_raises_on_exception():
+    """list_accounts() must raise ProviderOperationFailed if the API call raises."""
+    import pytest
+
+    from src.services.providers.errors import ProviderOperationFailed
     from src.services.providers.tencent import TencentProvider
 
     mock_client = MagicMock()
@@ -426,6 +429,5 @@ def test_list_accounts_returns_empty_on_exception():
         patch.object(provider, "_get_org_client", return_value=mock_client),
         patch.object(provider, "_get_credentials", return_value=MagicMock()),
     ):
-        accounts = provider.list_accounts()
-
-    assert accounts == []
+        with pytest.raises(ProviderOperationFailed):
+            provider.list_accounts()

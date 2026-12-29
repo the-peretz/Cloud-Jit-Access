@@ -1,0 +1,14 @@
+{
+  "value": [
+    {
+      "name": "two",
+      "properties": {
+        "scope": "/subscriptions/12345678-1234-1234-abcd-123456789abc",
+        "description": "cab-jit",
+        "roleDefinitionId": "/providers/Microsoft.Authorization/roleDefinitions/acdd72a7-3385-48ef-bd42-f606fba81ae7",
+        "principalId": "second",
+        "principalType": "User"
+      }
+    }
+  ]
+}

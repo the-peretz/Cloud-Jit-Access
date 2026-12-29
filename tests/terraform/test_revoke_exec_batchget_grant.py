@@ -38,15 +38,15 @@ def test_revoke_exec_gets_batchget_on_accounts_only():
     assert "/index/" not in statement, "BatchGetItem needs the table ARN only, not an index ARN"
 
 
-def test_batchget_appears_exactly_once_in_the_whole_configuration():
-    """The base has no BatchGetItem grant at all, so the new revoke_exec statement is the only one.
+def test_batchget_appears_only_where_it_is_expected_in_the_whole_configuration():
+    """The revoke_exec accounts statement, plus the five scim_groups grants in scim_groups_batch_get.tf.
 
-    A whole-configuration count, not one file: a grant added to lambda_exec, api, or any other role
-    fails here even if it is written in a file this test does not name.
+    A whole-configuration count, not one file: a grant added to any other role or file fails here even if
+    it is written in a file this test does not name. The scim_groups grants are pinned per role by
+    test_scim_groups_batch_get.py; this only keeps them out of every other file.
     """
     occurrences = {name: no_comments(text).count(ACTION) for name, text in all_tf_text().items()}
-    assert sum(occurrences.values()) == 1, {k: v for k, v in occurrences.items() if v}
-    assert occurrences["grant_worker.tf"] == 1
+    assert {k: v for k, v in occurrences.items() if v} == {"grant_worker.tf": 1, "scim_groups_batch_get.tf": 5}
 
 
 def test_no_policy_grants_a_dynamodb_wildcard():

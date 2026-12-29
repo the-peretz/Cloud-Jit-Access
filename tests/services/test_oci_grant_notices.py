@@ -28,7 +28,7 @@ def _text(**kwargs) -> str:
 
 def test_copy_is_exact():
     assert notifications._LANE_PROPAGATION_LINES["oci"] == OCI_PROPAGATION_LINE
-    assert set(notifications._LANE_PROPAGATION_LINES) == {"oci", "gcp"}
+    assert set(notifications._LANE_PROPAGATION_LINES) == {"oci", "gcp", "azure"}
     assert notifications._LANE_UNVERIFIED_EMAIL_LINES == {"oci": OCI_UNVERIFIED_EMAIL_LINE}
 
 

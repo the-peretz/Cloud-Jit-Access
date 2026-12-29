@@ -1106,7 +1106,7 @@ def test_crash_after_each_step_converges(monkeypatch, scenario, crash_at):
 # --- operator resolve (F5) ----------------------------------------------------------------------------------
 
 
-OPERATOR = "alexm.smith@acme.example"
+OPERATOR = "alice@example.test"
 
 
 def _resolve(world, lease_id="L1", **kwargs):

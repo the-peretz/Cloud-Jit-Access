@@ -14,6 +14,9 @@ import logging
 from botocore.exceptions import BotoCoreError, ClientError
 from slack_sdk.errors import SlackApiError
 from src.core import requests as core_requests
+from src.core.config import configured_permission_names
+from src.core.provider_catalog import GROUP_OPTION_PREFIX, ProviderEntry, group_members
+from src.core.provider_registry import enabled_providers
 from src.core.errors import PolicyViolation, ProviderDisabled, Transient
 from src.core.sandbox_gate import display_message, refusal_reason, require_sandbox_access_allowed
 from src.core.provider_gate import is_provider_enabled
@@ -23,6 +26,7 @@ from src.core.requestable import account_role_names, requestable_permissions
 from src.models.request import AccessRequest
 from src.services.dynamo import (
     create_or_get_submission_request,
+    default_resource_override,
     get_account,
     get_config_value,
     get_interaction_dynamodb,
@@ -37,8 +41,8 @@ from src.services.submission_delivery import (
     process_submission_request,
 )
 from src.handlers import github_jit
-from src.handlers.interaction_budget import InteractionBudgetExhausted, bounded_config_reader
-from src.security.deadline import Deadline, attempt_fits, deadline_from_context
+from src.handlers.interaction_budget import GatedResource, InteractionBudgetExhausted, bounded_config_reader
+from src.security.deadline import DEADLINE_CONTEXT_KEY, Deadline, attempt_fits, deadline_from_context
 from src.handlers.actions import maybe_auto_approve
 from src.services.notifications import format_provider_name, send_approval_request
 
@@ -50,6 +54,8 @@ logger = logging.getLogger(__name__)
 _PLACEHOLDER_CALLBACK_ID = "request_access_loading_modal"
 _ERROR_CALLBACK_ID = "request_access_error_modal"
 PERMISSION_BLOCK_PREFIX = "permission_block:"
+#: Slack rejects a static_select with more options than this.
+SLACK_SELECT_MAX_OPTIONS = 100
 _ACCOUNT_PICKER_PLACEHOLDER = "Pick an account to see the permissions you can request."
 _NOT_ELIGIBLE_TEXT = "You're not eligible for any permission on this account. Contact an administrator if you believe you should have access."
 
@@ -324,12 +330,21 @@ def build_details_modal(cloud_provider: str, permission_blocks: list[dict], *, a
     }
 
 
-def _permission_input(options: list[dict], block_id: str = "permission_block") -> dict:
+def _permission_input(options: list[dict], block_id: str = "permission_block", *, external: bool = False) -> dict:
+    if external:
+        element = {
+            "type": "external_select",
+            "action_id": "permission_select",
+            "min_query_length": 0,
+            "placeholder": {"type": "plain_text", "text": "Type to search roles"},
+        }
+    else:
+        element = {"type": "static_select", "action_id": "permission_select", "options": options}
     return {
         "type": "input",
         "block_id": block_id,
         "label": {"type": "plain_text", "text": "Permission"},
-        "element": {"type": "static_select", "action_id": "permission_select", "options": options},
+        "element": element,
     }
 
 
@@ -364,20 +379,13 @@ def handle_account_select_lazy(body, client, **kwargs) -> None:
         if email is not None
         else account_role_names(cloud_provider, account_id)
     )
-    total_names = len(names)
-    names = names[:100]
-    if total_names > 100:
-        logger.warning(
-            "Truncating account permission options (provider=%s, account_id=%s, total=%s)",
-            cloud_provider,
-            account_id,
-            total_names,
-        )
     if names:
+        external = len(names) > SLACK_SELECT_MAX_OPTIONS
         permission_blocks = [
             _permission_input(
-                [{"text": {"type": "plain_text", "text": name}, "value": name} for name in names],
+                [] if external else [{"text": {"type": "plain_text", "text": name}, "value": name} for name in names],
                 f"{PERMISSION_BLOCK_PREFIX}{account_id}",
+                external=external,
             )
         ]
     else:
@@ -389,6 +397,85 @@ def handle_account_select_lazy(body, client, **kwargs) -> None:
         response = getattr(error, "response", None)
         error_code = response.get("error") if response is not None and hasattr(response, "get") else None
         logger.error("Account picker view update failed (error=%s, view_id=%s)", error_code, view_id)
+
+
+def handle_permission_options(ack, body, client, context=None) -> None:
+    """Type-ahead for the account-scoped permission picker above 100 roles.
+
+    Everything runs before the ack, inside Slack's 3 s options window. The
+    email lookup is UX filtering only (``None`` is the existing fail-open
+    unfiltered list); submit-time ``check_eligibility`` is the boundary.
+    """
+    try:
+        options = _permission_options(body, client, context)
+    except Exception as error:
+        logger.warning("permission_options_failed exception_class=%s", type(error).__name__)
+        options = []
+    ack(options=options)
+
+
+def _permission_options(body, client, context) -> list[dict]:
+    view = body.get("view") if isinstance(body, dict) else None
+    metadata_raw = view.get("private_metadata") if isinstance(view, dict) else None
+    try:
+        metadata = json.loads(metadata_raw) if isinstance(metadata_raw, str) else {}
+    except (TypeError, ValueError):
+        metadata = {}
+    cloud_provider = metadata.get("cloud_provider") if isinstance(metadata, dict) else None
+    block_id = body.get("block_id")
+    if not isinstance(cloud_provider, str) or not cloud_provider or github_jit.routes_to_authority(cloud_provider):
+        return []
+    if not isinstance(block_id, str) or not block_id.startswith(PERMISSION_BLOCK_PREFIX):
+        return []
+    account_id = block_id[len(PERMISSION_BLOCK_PREFIX) :]
+    if not account_id:
+        return []
+    deadline = deadline_from_context(context) or Deadline.start()
+    email = _resolve_modal_requester_email(client, body) if attempt_fits(deadline) else None
+    if deadline.remaining() <= 0:
+        logger.warning("permission_options_budget_exhausted provider=%s", cloud_provider)
+        return []
+    # Every read below runs on the bounded client and stops once the budget cannot
+    # fit another call; both helpers turn that into an empty list, never a timeout.
+    with default_resource_override(GatedResource(deadline)):
+        names = (
+            requestable_permissions(email, cloud_provider, account_id)
+            if email is not None
+            else account_role_names(cloud_provider, account_id)
+        )
+    query = body.get("value", "")
+    query = query.casefold() if isinstance(query, str) else ""
+    matched = [name for name in names if query in name.casefold()][:SLACK_SELECT_MAX_OPTIONS]
+    # Slack caps option text at 75 characters; the value stays exact.
+    return [{"text": {"type": "plain_text", "text": name[:75]}, "value": name} for name in matched]
+
+
+PROVIDER_GROUP_CALLBACK_ID = "provider_group_select_modal"
+PROVIDER_GROUP_BLOCK_ID = "provider_group_block"
+PROVIDER_GROUP_ACTION_ID = "provider_group_select"
+
+
+def build_provider_group_modal(group_value: str, members: list[ProviderEntry]) -> dict:
+    options = [{"text": {"type": "plain_text", "text": entry.group_label}, "value": entry.id} for entry in members]
+    element = {"type": "static_select", "action_id": PROVIDER_GROUP_ACTION_ID, "options": options}
+    if len(options) == 1:
+        element["initial_option"] = options[0]
+    return {
+        "type": "modal",
+        "callback_id": PROVIDER_GROUP_CALLBACK_ID,
+        "title": {"type": "plain_text", "text": "Cloud Access Request"},
+        "submit": {"type": "plain_text", "text": "Next"},
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "private_metadata": json.dumps({"group": group_value}),
+        "blocks": [
+            {
+                "type": "input",
+                "block_id": PROVIDER_GROUP_BLOCK_ID,
+                "label": {"type": "plain_text", "text": "Tenant"},
+                "element": element,
+            }
+        ],
+    }
 
 
 def handle_system_select_submission(ack, body, client, context=None, **kwargs):
@@ -412,9 +499,52 @@ def handle_system_select_submission(ack, body, client, context=None, **kwargs):
         _ack_github_details_modal(ack, body, _deps=_deps)
         return
 
+    if cloud_provider.startswith(GROUP_OPTION_PREFIX):
+        members = group_members(enabled_providers(), cloud_provider)
+        if not members:
+            ack(response_action="errors", errors={"system_block": "That cloud provider is no longer available."})
+            return
+        ack(response_action="update", view=build_provider_group_modal(cloud_provider, list(members)))
+        return
+
+    _ack_details_for_provider(ack, body, client, cloud_provider, context, error_block="system_block")
+
+
+def handle_provider_group_submission(ack, body, client, context=None, **kwargs):
+    view = body["view"]
+    try:
+        group = json.loads(view["private_metadata"])["group"]
+        selection = view["state"]["values"][PROVIDER_GROUP_BLOCK_ID][PROVIDER_GROUP_ACTION_ID]
+        chosen = selection["selected_option"]["value"]
+    except (KeyError, TypeError, ValueError):
+        group = chosen = None
+
+    deadline = deadline_from_context(context) or Deadline.start()
+    members = group_members(enabled_providers(), group) if isinstance(group, str) else ()
+    if any(entry.id == chosen for entry in members):
+        try:
+            names = configured_permission_names(
+                chosen, fail_soft=False, read_config=bounded_config_reader(deadline, read=get_config_value)
+            )
+        except Exception as exc:
+            logger.warning("Tenant permission lookup failed (provider=%s, error=%s)", chosen, type(exc).__name__)
+            ack(response_action="errors", errors={PROVIDER_GROUP_BLOCK_ID: _NEXT_RETRY_TEXT})
+            return
+    else:
+        names = set()
+    if not names:
+        ack(response_action="errors", errors={PROVIDER_GROUP_BLOCK_ID: "That tenant is no longer available."})
+        return
+
+    _ack_details_for_provider(
+        ack, body, client, chosen, {DEADLINE_CONTEXT_KEY: deadline}, error_block=PROVIDER_GROUP_BLOCK_ID
+    )
+
+
+def _ack_details_for_provider(ack, body, client, cloud_provider: str, context, *, error_block: str) -> None:
     deadline = deadline_from_context(context) or Deadline.start()
     if deadline.remaining() <= 0:
-        ack(response_action="errors", errors={"system_block": _NEXT_RETRY_TEXT})
+        ack(response_action="errors", errors={error_block: _NEXT_RETRY_TEXT})
         return
     # The one pre-ack read with the picker on. Kill-switch refresh semantics are unchanged (R4).
     picker_enabled = is_enabled("slack.account_scoped_permission_picker")
@@ -429,8 +559,11 @@ def handle_system_select_submission(ack, body, client, context=None, **kwargs):
             )
         except InteractionBudgetExhausted:
             logger.warning("Next abandoned: request budget exhausted before the permission read")
-            ack(response_action="errors", errors={"system_block": _NEXT_RETRY_TEXT})
+            ack(response_action="errors", errors={error_block: _NEXT_RETRY_TEXT})
             return
+        if len(names) > SLACK_SELECT_MAX_OPTIONS:
+            logger.warning("Truncating provider permission options (provider=%s, total=%s)", cloud_provider, len(names))
+            names = names[:SLACK_SELECT_MAX_OPTIONS]
         permission_blocks = [_permission_input(names)]
     ack(
         response_action="update",
@@ -448,7 +581,7 @@ def _github_blocked_view(text: str) -> dict:
     }
 
 
-def _ack_github_details_modal(ack, body, _deps=None) -> None:
+def _ack_github_details_modal(ack, body, _deps=None, *, organization_id: str | None = None) -> None:
     """Update the modal to the GitHub details screen.
 
     The identity is resolved HERE so the modal can render it as static text.
@@ -464,11 +597,17 @@ def _ack_github_details_modal(ack, body, _deps=None) -> None:
     mismatch. A login a hand-crafted submission could substitute is exactly
     the alice/malice shape, which is why the MAC exists.
 
+    ``organization_id`` is the organization the requester chose on the org step; ``None``
+    (the one-org and flag-off flows) means the primary. The caller has already checked it
+    against the configured list. It selects the identity snapshot read and is the
+    organization the MAC binds.
+
     Without a bound minter (the general Lambda's bundle) or a ``view.id`` to
     bind to, no form is rendered: the blocked view is acked instead, so the
     requester is never handed a submit button that cannot succeed.
     """
     deps = _deps or github_jit.default_deps()
+    organization_id = organization_id if organization_id is not None else deps.organization_id
     user = body.get("user") if isinstance(body.get("user"), dict) else {}
     slack_user_id = user.get("id")
 
@@ -476,7 +615,7 @@ def _ack_github_details_modal(ack, body, _deps=None) -> None:
         # This modal only DISPLAYS the identity; it has no use for the
         # corporate email `SlackRequesterResolution` also carries -- see that
         # class's docstring for why the Slack resolver returns both.
-        identity = deps.resolve_identity(slack_user_id=slack_user_id).identity
+        identity = deps.resolve_identity(slack_user_id=slack_user_id, organization_id=organization_id).identity
     except github_jit.IdentityUnresolved as unresolved:
         logger.warning("github_jit.modal.identity_unresolved reason=%s", unresolved.reason)
         ack(
@@ -506,7 +645,7 @@ def _ack_github_details_modal(ack, body, _deps=None) -> None:
         return
 
     minted = deps.mint_modal_metadata(
-        organization_id=deps.organization_id,
+        organization_id=organization_id,
         shown_subject={"github_user_id": identity.github_user_id, "github_login": identity.github_login},
         actor_id=slack_user_id,
         view_id=view_id,

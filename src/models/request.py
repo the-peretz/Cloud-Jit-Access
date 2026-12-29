@@ -111,6 +111,12 @@ class AccessRequest:
     requested_duration_hours: Optional[int] = None
     approved_duration_hours: Optional[int] = None
     expiry_attempts: Optional[int] = None
+    # The sweep's own re-drive claim (src.services.dynamo.claim_sweep_redrive), separate from expiry_attempts.
+    sweep_redrive_at: Optional[str] = None
+    sweep_redrive_count: Optional[int] = None
+    # Set once per failed expiry (src.services.dynamo.mark_expiry_failed); expiry_failed_for is the expires_at it covers.
+    expiry_failed_at: Optional[str] = None
+    expiry_failed_for: Optional[str] = None
     approval_mode: Optional[str] = None
     # Where the button-carrying approval message lives, so a HEADLESS resolver
     # (the scheduled grant reconciliation) can re-render it to its terminal
@@ -199,6 +205,8 @@ class AccessRequest:
     lane_member: Optional[str] = None
     lane_end_outcome: Optional[str] = None
     lane_remove_sent_at: Optional[str] = None
+    invariant_alerted_at: Optional[str] = None
+    invariant_alerted_kind: Optional[str] = None
 
     @classmethod
     def create(
@@ -300,6 +308,10 @@ class AccessRequest:
             requested_duration_hours=_optional_int(item.get("requested_duration_hours")),
             approved_duration_hours=_optional_int(item.get("approved_duration_hours")),
             expiry_attempts=_optional_int(item.get("expiry_attempts")),
+            sweep_redrive_at=item.get("sweep_redrive_at"),
+            sweep_redrive_count=_optional_int(item.get("sweep_redrive_count")),
+            expiry_failed_at=item.get("expiry_failed_at"),
+            expiry_failed_for=item.get("expiry_failed_for"),
             approval_mode=item.get("approval_mode"),
             approval_message_channel=item.get("approval_message_channel"),
             approval_message_ts=item.get("approval_message_ts"),
@@ -331,4 +343,6 @@ class AccessRequest:
             lane_member=item.get("lane_member"),
             lane_end_outcome=item.get("lane_end_outcome"),
             lane_remove_sent_at=item.get("lane_remove_sent_at"),
+            invariant_alerted_at=item.get("invariant_alerted_at"),
+            invariant_alerted_kind=item.get("invariant_alerted_kind"),
         )

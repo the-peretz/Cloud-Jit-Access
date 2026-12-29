@@ -57,13 +57,17 @@ interface ToolDoc {
 }
 
 /**
- * The seven tools `src/api/mcp_tools.py`'s `register` puts on the server.
+ * The seven AWS/Tencent/Alicloud tools `src/api/mcp_tools.py`'s `register` puts on the server,
+ * then the six GitHub tools (names from `src/core/github_mcp_contract.py`).
  *
  * Kept in the same order the server registers them so the two read as one list
  * when compared side by side. A tool added there and forgotten here fails
  * `McpPage.test.tsx`, which checks for each name individually rather than
  * counting rows.
  */
+const GITHUB_PERSON_NOTE =
+  "Needs your own signed-in connector (not an API key or agent token).";
+
 const TOOLS: ToolDoc[] = [
   {
     name: "request_access",
@@ -99,6 +103,36 @@ const TOOLS: ToolDoc[] = [
     name: "deny_request",
     who: "Admins",
     what: "Deny a pending request, with a reason. As with approving, not your own.",
+  },
+  {
+    name: "list_github_repositories",
+    who: "Everyone",
+    what: `The GitHub repositories you can request access to (writable, not archived; at most 200), optionally narrowed by organization or name. ${GITHUB_PERSON_NOTE}`,
+  },
+  {
+    name: "request_github_access",
+    who: "Everyone",
+    what: `Requests time-limited access to one GitHub repository, for your own GitHub login. ${GITHUB_PERSON_NOTE} The request waits for Slack approval unless you are an approver; an approver's own requests follow the ruleset.`,
+  },
+  {
+    name: "list_my_github_requests",
+    who: "Everyone",
+    what: `Your own recent GitHub requests, newest first. ${GITHUB_PERSON_NOTE}`,
+  },
+  {
+    name: "get_github_request_status",
+    who: "Everyone",
+    what: `The status of one of your own GitHub requests. ${GITHUB_PERSON_NOTE}`,
+  },
+  {
+    name: "list_github_teams",
+    who: "Everyone",
+    what: `The GitHub teams you can request membership of (at most 200), optionally narrowed by name. ${GITHUB_PERSON_NOTE}`,
+  },
+  {
+    name: "request_github_team_access",
+    who: "Everyone",
+    what: `Requests temporary or permanent membership of one GitHub team, for your own GitHub login. ${GITHUB_PERSON_NOTE} Every team request waits for another person to approve it in Slack, approvers included.`,
   },
 ];
 

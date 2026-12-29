@@ -377,7 +377,7 @@ def install(rs, monkeypatch, group_ids=frozenset({G_SEC}), live=LIVE):
             {"email": email, "active": True, "group_ids": sorted(group_ids)} if group_ids is not None else None
         ),
     )
-    monkeypatch.setattr(policies, "get_scim_group_ids", lambda: set(live))
+    monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: set(live))
 
 
 class TestEvaluateRequestWiring:
@@ -415,7 +415,9 @@ class TestEvaluateRequestWiring:
         monkeypatch.setattr(
             policies, "get_scim_user_by_email", lambda email: {"email": email, "active": True, "group_ids": [G_SEC]}
         )
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: (_ for _ in ()).throw(RuntimeError("dynamo down")))
+        monkeypatch.setattr(
+            policies, "get_scim_group_ids", lambda *_a: (_ for _ in ()).throw(RuntimeError("dynamo down"))
+        )
         with pytest.raises(RuntimeError, match="dynamo down"):
             policies.evaluate_request("dana@acme.example", "aws", "111", "ReadOnly")
         with pytest.raises(RuntimeError, match="dynamo down"):
@@ -431,7 +433,7 @@ class TestEvaluateRequestWiring:
             policies, "get_scim_user_by_email", lambda email: {"email": email, "active": True, "group_ids": []}
         )
         spy_calls = []
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: spy_calls.append(1) or set(LIVE))
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: spy_calls.append(1) or set(LIVE))
         policies.evaluate_request("dana@acme.example", "aws", "111", "ReadOnly")
         assert spy_calls == []
 
@@ -504,7 +506,7 @@ class TestEligiblePermissionsOverRules:
             lambda email: calls.append(email) or {"email": email, "active": True, "group_ids": [G_SEC]},
         )
         snap = policies.RulesetSnapshot(ruleset([rule(rule_id="r", principal={"groups": [G_SEC], "users": []})]))
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: LIVE)
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: LIVE)
         policies.eligible_permissions("d@o.io", "aws", "1", ["A", "B", "C"], snapshot=snap)
         assert len(calls) == 1
 
@@ -518,7 +520,9 @@ class TestEligiblePermissionsOverRules:
         monkeypatch.setattr(
             policies, "get_scim_user_by_email", lambda email: {"email": email, "active": True, "group_ids": [G_SEC]}
         )
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: (_ for _ in ()).throw(RuntimeError("dynamo down")))
+        monkeypatch.setattr(
+            policies, "get_scim_group_ids", lambda *_a: (_ for _ in ()).throw(RuntimeError("dynamo down"))
+        )
         out = policies.eligible_permissions("dana@acme.example", "aws", "111", ["ReadOnly"])
         assert out == []
 
@@ -560,13 +564,13 @@ class TestSaveRuleset:
             "deny",
             [dict(rule(rule_id="r_old")), {k: v for k, v in rule().items() if k != "rule_id"}],
             expected_version=6,
-            updated_by="alexm@acme.example",
+            updated_by="alice@example.test",
         )
         assert written["ev"] == 6
         assert result["version"] == 7
         assert result["rules"][0]["created_at"] == "2026-08-01T00:00:00+00:00"
         assert result["rules"][1]["rule_id"].startswith("r_")
-        assert result["updated_by"] == "alexm@acme.example"
+        assert result["updated_by"] == "alice@example.test"
 
     def test_expected_version_none_writes_version_one_without_reading_current(self, monkeypatch):
         """The first-ever save (no document exists yet): there is no current
@@ -584,7 +588,7 @@ class TestSaveRuleset:
             "deny",
             [dict(rule(rule_id="r_new"))],
             expected_version=None,
-            updated_by="alexm@acme.example",
+            updated_by="alice@example.test",
         )
         assert get_ruleset_spy == []
         assert written["ev"] is None

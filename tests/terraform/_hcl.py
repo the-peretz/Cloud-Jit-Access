@@ -30,6 +30,7 @@ blocks. No genuine ``/* */`` block comment exists in this configuration.
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from pathlib import Path
 
 from src.core.provider_catalog import all_providers
@@ -81,6 +82,7 @@ def _strip_line_comment(line: str) -> str:
     return line
 
 
+@lru_cache(maxsize=128)
 def no_comments(hcl: str) -> str:
     """HCL with every unquoted ``#``/``//`` comment removed. See RULE 1.
 
@@ -97,12 +99,13 @@ def no_comments(hcl: str) -> str:
     return "\n".join(kept)
 
 
-def _interpolation_aware_deltas(text: str) -> list[int]:
+def _interpolation_aware_deltas(text: str, *, stop_at_close: bool = False) -> list[int]:
     """Brace deltas: HCL structure counted, string-literal prose skipped,
     ``${ ... }`` interpolation counted (its braces are real HCL syntax that
     must balance), heredoc bodies skipped entirely.
     """
     deltas = [0] * len(text)
+    depth = 1
     in_string = False
     interp_depth = 0  # nesting depth of ${ } once inside a string
     heredoc_marker: str | None = None
@@ -148,12 +151,17 @@ def _interpolation_aware_deltas(text: str) -> list[int]:
             elif ch == "}" and interp_depth > 0:
                 interp_depth -= 1
                 deltas[i] = -1
+        if stop_at_close:
+            depth += deltas[i]
+            if depth == 0:
+                break
         if ch == "\n":
             line_start = i + 1
         i += 1
     return deltas
 
 
+@lru_cache(maxsize=512)
 def block(text: str, resource_type: str, name: str) -> str:
     """The HCL body of ONE resource, from its declaration to its MATCHING
     closing brace (brace-depth tracked, QUOTE- AND HEREDOC-AWARE, not "the
@@ -191,7 +199,7 @@ def block(text: str, resource_type: str, name: str) -> str:
     m = re.search(rf'resource\s+"{re.escape(resource_type)}"\s+"{re.escape(name)}"\s*\{{', text)
     assert m, f'resource "{resource_type}" "{name}" not found'
     body_start = m.end()
-    deltas = _interpolation_aware_deltas(text[body_start:])
+    deltas = _interpolation_aware_deltas(text[body_start:], stop_at_close=True)
     depth = 1  # the resource's own opening brace, just before body_start
     for offset, delta in enumerate(deltas):
         depth += delta
@@ -242,7 +250,7 @@ def variable_block(text: str, name: str) -> str:
     m = re.search(rf'variable\s+"{re.escape(name)}"\s*\{{', stripped)
     assert m, f'variable "{name}" not found'
     body_start = m.end()
-    deltas = _interpolation_aware_deltas(stripped[body_start:])
+    deltas = _interpolation_aware_deltas(stripped[body_start:], stop_at_close=True)
     depth = 1
     for offset, delta in enumerate(deltas):
         depth += delta

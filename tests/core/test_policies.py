@@ -100,8 +100,8 @@ class TestPoliciedEligibility:
                 "group_ids": [GROUP_DATA],
             },
         )
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_DATA, GROUP_SRE})
-        policies.check_eligibility("A@Acme.Example", "tencent", "acct-1", "Admin")
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_DATA, GROUP_SRE})
+        policies.check_eligibility("A@Acme.example", "tencent", "acct-1", "Admin")
 
     def test_a_mixed_case_whitespace_padded_email_still_resolves(self, monkeypatch):
         """The GSI hash key is the LOWERCASED email, and the core delegator
@@ -112,7 +112,7 @@ class TestPoliciedEligibility:
         presents as a policy bug and is nearly impossible to diagnose in prod.
         """
         monkeypatch.setattr(policies, "get_ruleset", lambda: _denying_ruleset("tencent", "Admin", GROUP_DATA))
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_DATA, GROUP_SRE})
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_DATA, GROUP_SRE})
         seen = []
 
         def get_scim_user_by_email(email):
@@ -139,7 +139,7 @@ class TestPoliciedEligibility:
                 "group_ids": [],
             },
         )
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_SRE})
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_SRE})
         with pytest.raises(PolicyViolation) as excinfo:
             policies.check_eligibility("a@acme.example", "tencent", "acct-1", "Admin")
         message = str(excinfo.value)
@@ -158,7 +158,7 @@ class TestPoliciedEligibility:
                 "group_ids": [],
             },
         )
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_SRE})
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_SRE})
         with pytest.raises(PolicyViolation) as excinfo:
             policies.check_eligibility("a@acme.example", "tencent", "acct-1", "Admin")
         assert GROUP_SRE not in str(excinfo.value)
@@ -176,7 +176,7 @@ class TestPoliciedEligibility:
                 "group_ids": [],
             },
         )
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_SRE})
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_SRE})
         with pytest.raises(PolicyViolation) as excinfo:
             policies.check_eligibility("a@acme.example", "tencent", "acct-1", "Admin")
         assert "a@acme.example" not in str(excinfo.value)
@@ -192,7 +192,7 @@ class TestPoliciedEligibility:
                 "group_ids": [],
             },
         )
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_SRE})
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_SRE})
         with pytest.raises(PolicyViolation) as excinfo:
             policies.check_eligibility("a@acme.example", "tencent", "acct-1", "Admin")
         assert excinfo.value.code == "policy_violation"
@@ -261,7 +261,7 @@ class TestNoSideEffects:
                 "group_ids": [GROUP_DATA],
             },
         )
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_SRE, GROUP_DATA})
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_SRE, GROUP_DATA})
         with patch("src.core.audit.emit") as emit, patch("src.core.audit.put_audit_event") as put_event:
             with pytest.raises(PolicyViolation):
                 policies.check_eligibility("a@acme.example", "tencent", "acct-1", "Admin")
@@ -275,7 +275,7 @@ class TestNoSideEffects:
             "get_scim_user_by_email",
             lambda email: {"email": "a@acme.example", "active": True, "group_ids": [GROUP_DATA]},
         )
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_DATA})
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_DATA})
         with patch("src.core.audit.emit") as emit, patch("src.core.audit.put_audit_event") as put_event:
             policies.check_eligibility("a@acme.example", "tencent", "acct-1", "Admin")
         emit.assert_not_called()
@@ -305,7 +305,7 @@ class TestNoSideEffects:
             "get_scim_user_by_email",
             lambda email: {"email": email, "active": True, "group_ids": [GROUP_DATA]},
         )
-        monkeypatch.setattr(policies, "get_scim_group_ids", lambda: {GROUP_SRE, GROUP_DATA})
+        monkeypatch.setattr(policies, "get_scim_group_ids", lambda *_a: {GROUP_SRE, GROUP_DATA})
         with patch("src.core.audit.emit") as emit, patch("src.core.audit.put_audit_event") as put_event:
             policies.eligible_permissions("a@acme.example", "tencent", "acct-1", ["Admin", "Billing", "ReadOnly"])
         emit.assert_not_called()

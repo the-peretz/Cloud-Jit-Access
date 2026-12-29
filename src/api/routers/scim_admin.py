@@ -97,10 +97,10 @@ SCIM_BASE_PATH = "/scim/v2"
 class ScimTokenRecord(BaseModel):
     """An explicit allowlist, never a passthrough of the stored row.
 
-    ``last_used`` is absent from every real record -- Task 5 deliberately
-    skipped ``touch_last_used`` for SCIM tokens so the provisioning hot path
-    pays no write for telemetry -- and ``revoked_at`` only exists after a
-    revoke, so both default to ``None`` rather than failing construction.
+    ``last_used`` is written by the boundary (``directory_ingress``), at most
+    hourly, and is absent from a token that has never been used;
+    ``revoked_at`` only exists after a revoke, so both default to ``None``
+    rather than failing construction.
     """
 
     token_id: str

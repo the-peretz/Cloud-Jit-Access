@@ -552,6 +552,9 @@ describe("ApiClient write surface is an exact allowlist (Phase 4)", () => {
         // `getMySandbox` and `listSandboxLeases` are GETs and do not.
         "createSandboxLease",
         "createSandboxExtension",
+        // GitHub JIT web requests: POST /v1/github/requests. The three GitHub
+        // reads are GETs and do not match.
+        "createGitHubRequest",
       ].sort(),
     );
   });

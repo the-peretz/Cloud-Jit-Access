@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.services.providers.alicloud import AlicloudProvider
+from src.services.providers.errors import ProviderOperationFailed
 
 MASTER_ID = "9000000010067262"
 MASTER_LABEL = "Resource Directory Management Account"
@@ -67,28 +68,31 @@ def test_pagination_still_works_with_master_appended_once():
     assert client.get_resource_directory.call_count == 1
 
 
-def test_get_resource_directory_failure_returns_empty_and_logs(caplog):
+def test_get_resource_directory_failure_raises(caplog):
     client = MagicMock()
     client.list_accounts.return_value = _page([("111", "Prod")], 1)
     client.get_resource_directory.side_effect = RuntimeError("throttled")
 
     with caplog.at_level("ERROR"):
-        assert _list(client) == []
+        with pytest.raises(ProviderOperationFailed):
+            _list(client)
     assert "throttled" in caplog.text
 
 
 @pytest.mark.parametrize("missing", [None, "", "   "])
-def test_missing_or_blank_master_id_returns_empty(missing):
+def test_missing_or_blank_master_id_raises(missing):
     client = MagicMock()
     client.list_accounts.return_value = _page([("111", "Prod")], 1)
     client.get_resource_directory.return_value = _rd(master_id=missing)
 
-    assert _list(client) == []
+    with pytest.raises(ProviderOperationFailed):
+        _list(client)
 
 
-def test_missing_resource_directory_body_returns_empty():
+def test_missing_resource_directory_body_raises():
     client = MagicMock()
     client.list_accounts.return_value = _page([("111", "Prod")], 1)
     client.get_resource_directory.return_value = SimpleNamespace(body=SimpleNamespace(resource_directory=None))
 
-    assert _list(client) == []
+    with pytest.raises(ProviderOperationFailed):
+        _list(client)

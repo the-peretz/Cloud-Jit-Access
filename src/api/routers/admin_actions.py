@@ -5,6 +5,10 @@ the body, call exactly one core entry point, translate the result or the
 raised ``CoreError``. It contains no status logic, no Dynamo access, and no
 Slack calls of its own.
 
+**Who may call.** A full admin or an ``approvals:write`` key, as before, or a
+console person holding ``requests: edit`` (``src.api.scopes.require_approver``).
+Only the last of these is refused approving their own request, by core.
+
 **Why approve/deny call ``*_for_actor`` and not the bare engines.**
 ``core.approvals.approve``/``deny`` are Slack-shaped -- they return ``None``
 unconditionally and report request-not-found and wrong-status through the
@@ -38,9 +42,9 @@ from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel, field_validator
 
 from src.api.audit_identity import audit_identity
-from src.api.deps import AdminPrincipal, get_slack_client
+from src.api.deps import get_slack_client
 from src.api.routers.write_requests import source_for
-from src.api.scopes import require_scope
+from src.api.scopes import Approver, require_approver
 from src.core.approvals import (
     DENIAL_REASON_MAX_LENGTH,
     approve_for_actor,
@@ -111,9 +115,11 @@ def _audit_failure(
     "/v1/requests/{request_id}/approve",
     response_model=AdminActionResponse,
     summary="Approve an access request",
-    dependencies=[Depends(require_scope("approvals:write"))],
 )
-def post_approve(request_id: str, principal: AdminPrincipal):
+def post_approve(
+    request_id: str, approver: Approver = Depends(require_approver("POST /v1/requests/{request_id}/approve"))
+):
+    principal = approver.principal
     source = source_for(principal)
     # approver_id=principal.email is UNCHANGED here -- it is the STORED
     # approver identity on the request record and the Slack-visible approver
@@ -135,6 +141,7 @@ def post_approve(request_id: str, principal: AdminPrincipal):
             actor_type=principal.actor_type,
             actor=audit_actor,
             presenter=stored_copies_presenter(client),
+            forbid_self_approval_by=principal.email if approver.via_role else None,
         )
     except CoreError as exc:
         _audit_failure("request.approve_failed", principal, request_id, exc, source)
@@ -148,9 +155,13 @@ def post_approve(request_id: str, principal: AdminPrincipal):
     "/v1/requests/{request_id}/deny",
     response_model=AdminActionResponse,
     summary="Deny an access request",
-    dependencies=[Depends(require_scope("approvals:write"))],
 )
-def post_deny(request_id: str, body: DenyBody, principal: AdminPrincipal):
+def post_deny(
+    request_id: str,
+    body: DenyBody,
+    approver: Approver = Depends(require_approver("POST /v1/requests/{request_id}/deny")),
+):
+    principal = approver.principal
     source = source_for(principal)
     # approver_id=principal.email is UNCHANGED here -- see the identical note
     # in post_approve above; the audit-actor gap is closed the same way, via
@@ -180,9 +191,14 @@ def post_deny(request_id: str, body: DenyBody, principal: AdminPrincipal):
     "/v1/grants/{request_id}/revoke",
     response_model=AdminActionResponse,
     summary="Revoke an active grant",
-    dependencies=[Depends(require_scope("approvals:write"))],
 )
-def post_revoke(request_id: str, principal: AdminPrincipal, response: Response, body: RevokeBody = RevokeBody()):
+def post_revoke(
+    request_id: str,
+    response: Response,
+    body: RevokeBody = RevokeBody(),
+    approver: Approver = Depends(require_approver("POST /v1/grants/{request_id}/revoke")),
+):
+    principal = approver.principal
     source = source_for(principal)
     # core.grants.revoke's actor param is NOT uniformly display-free like the
     # comment here previously (incorrectly) claimed. Two different things

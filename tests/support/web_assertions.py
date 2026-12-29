@@ -26,15 +26,25 @@ from src.security import web_ingress
 
 DEFAULT_EMAIL = "alice@acme.example"
 
-#: moto contexts opened by ``authenticate_as_oauth_human``, drained after each
-#: test by the autouse fixture in ``tests/conftest.py``.
+#: moto contexts opened by ``authenticate_as_oauth_human`` and
+#: ``authenticate_as_api_key``, drained by the teardown hook in
+#: ``tests/conftest.py`` before any fixture is torn down.
 _OPEN_CONTEXTS: list = []
 
 
 def close_open_contexts() -> None:
-    """Close every moto context this module opened. Idempotent."""
+    """Close every moto context this module opened, newest first. Idempotent.
+
+    Every context is tried even if one fails; the first error is then raised.
+    """
+    errors = []
     while _OPEN_CONTEXTS:
-        _OPEN_CONTEXTS.pop().__exit__(None, None, None)
+        try:
+            _OPEN_CONTEXTS.pop().__exit__(None, None, None)
+        except Exception as error:
+            errors.append(error)
+    if errors:
+        raise errors[0]
 
 
 class AssertionMinter:
@@ -181,19 +191,12 @@ def authenticate_as_oauth_human(monkeypatch, client, record, *, admin_emails=())
     no other change, and the assertion rides on a per-request hook because it
     binds the method, route, body digest and query digest.
 
-    The moto mock is started here and stopped by ``monkeypatch``'s own
-    finalizer, so no test leaks a live mock into the ones that follow.
+    The moto mock is started here and stopped when the test ends (see
+    ``_OPEN_CONTEXTS``), so no test leaks a live mock into the ones that follow.
     """
     from src.api import auth
     from src.api.principal import principal_from_oauth_token_record
 
-    # Teardown without relying on GC timing: monkeypatch has no
-    # addfinalizer, but `request.addfinalizer` does -- and every caller of
-    # this helper already has a monkeypatch, so the moto context is closed by
-    # the autouse `_close_leaked_minters` fixture in tests/conftest.py, which
-    # drains this module-level registry after each test. Leaking a live mock
-    # would silently change every later test in the process: calls that
-    # should raise NoCredentialsError would quietly succeed against it.
     context = minting()
     minter = context.__enter__()
     _OPEN_CONTEXTS.append(context)

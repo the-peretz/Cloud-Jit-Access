@@ -74,7 +74,29 @@ def switch_snapshot(db):
         return UNKNOWN
 
 
-def integration_health(db, now, *, providers, github):
+def _publication_health(db, now, kind, organizations):
+    """Report the oldest publication. Missing or mismatched pointers fail closed."""
+    rows = []
+    for organization in organizations:
+        try:
+            item = db.get_item(
+                TableName=get_table_name("github_catalog"),
+                Key={"pk": {"S": "CURRENT"}, "sk": {"S": f"{kind}#{organization}"}},
+                ProjectionExpression="published_at, organization_id",
+                ConsistentRead=True,
+            )["Item"]
+            if item["organization_id"]["S"] != organization:
+                return UNKNOWN
+            row = _freshness(item["published_at"]["S"], now, timedelta(minutes=15))
+            if row["status"] == "unknown":
+                return UNKNOWN
+            rows.append(row)
+        except Exception:
+            return UNKNOWN
+    return min(rows, key=lambda row: row["at"], default=UNKNOWN)
+
+
+def integration_health(db, now, *, providers, github, github_settings=None):
     sync = {key: UNKNOWN for key in providers}
     try:
         for row in account_sync_status()["providers"] if sync else ():
@@ -85,18 +107,18 @@ def integration_health(db, now, *, providers, github):
     result = {"sync": sync}
     if not github:
         return result
+    from src.github_jit.org_config import parse_organizations
+
+    settings = os.environ if github_settings is None else github_settings
+    try:
+        organizations = parse_organizations(settings.get("GITHUB_ORGANIZATIONS", "")).ids
+    except ValueError:
+        organizations = ()
     for kind in ("CATALOG", "IDENTITY"):
-        key = "github_" + kind.lower()
-        try:
-            response = db.get_item(
-                TableName=get_table_name("github_catalog"),
-                Key={"pk": {"S": "CURRENT"}, "sk": {"S": kind}},
-                ProjectionExpression="published_at",
-                ConsistentRead=True,
-            )
-            result[key] = _freshness(response["Item"]["published_at"]["S"], now, timedelta(minutes=15))
-        except Exception:
-            result[key] = UNKNOWN
+        result["github_" + kind.lower()] = _publication_health(db, now, kind, organizations)
+    team = settings.get("GITHUB_TEAM_ORGANIZATION_ID")
+    if team:
+        result["github_teams"] = _publication_health(db, now, "TEAMS", [team]) if team in organizations else UNKNOWN
     return result
 
 

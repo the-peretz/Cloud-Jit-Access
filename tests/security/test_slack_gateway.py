@@ -2055,3 +2055,60 @@ def test_a_real_token_value_is_passed_through_unchanged():
     adapter.auth_test(token="unit-test-real-token")
 
     assert seen == [("auth.test", {"token": "unit-test-real-token"})]
+
+
+# ---------------------------------------------------------------------------
+# lookup_user_by_email (result DMs for web/MCP requesters)
+# ---------------------------------------------------------------------------
+
+
+class _LookupSlack(_RecordingSlack):
+    def __init__(self, response=None, error=None):
+        super().__init__(response)
+        self._error = error
+
+    def api_call(self, api_method, **kwargs):
+        if self._error is not None:
+            from slack_sdk.errors import SlackApiError
+
+            self.calls.append((api_method, kwargs))
+            raise SlackApiError(message=self._error, response={"ok": False, "error": self._error})
+        return super().api_call(api_method, **kwargs)
+
+
+def test_lookup_user_by_email_returns_the_user_id():
+    slack = _LookupSlack({"ok": True, "user": {"id": "U9"}})
+
+    assert _gateway(slack).lookup_user_by_email(email="alice@example.test") == "U9"
+
+    assert slack.calls == [("users.lookupByEmail", {"http_verb": "GET", "params": {"email": "alice@example.test"}})]
+
+
+@pytest.mark.parametrize(
+    "response,error",
+    [
+        (None, "users_not_found"),
+        (None, "user_not_found"),
+        ({"ok": True, "user": {"id": "U9", "deleted": True}}, None),
+        ({"ok": True, "user": {"id": "U9", "is_bot": True}}, None),
+        ({"ok": True, "user": {"id": "  "}}, None),
+        ({"ok": True}, None),
+    ],
+)
+def test_lookup_user_by_email_is_none_for_not_found_deleted_or_bot(response, error):
+    assert _gateway(_LookupSlack(response, error)).lookup_user_by_email(email="alice@example.test") is None
+
+
+@pytest.mark.parametrize("error", ["ratelimited", "internal_error"])
+def test_lookup_user_by_email_raises_on_ratelimit_or_other_slack_errors(error):
+    from slack_sdk.errors import SlackApiError
+
+    with pytest.raises(SlackApiError):
+        _gateway(_LookupSlack(error=error)).lookup_user_by_email(email="alice@example.test")
+
+
+def test_the_gateway_and_slack_identity_share_one_terminal_code_set():
+    from src.core import slack_identity, slack_lookup_errors
+
+    assert slack_identity._TERMINAL_LOOKUP_ERRORS is slack_lookup_errors.TERMINAL_LOOKUP_ERRORS
+    assert slack_lookup_errors.TERMINAL_LOOKUP_ERRORS == {"users_not_found", "user_not_found"}

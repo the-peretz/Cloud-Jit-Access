@@ -85,7 +85,17 @@ def test_the_boundary_read_grant_names_no_index():
     """
     policy = _boundary_authority_policy()
 
-    offenders = [line.strip() for line in policy.splitlines() if "/index/" in line]
+    # The sanctioned indexes, each in its own statement: project 2's "my GitHub
+    # requests" list (pinned in test_github_jit.py), and one person's open team
+    # grants, which only an index can list (pinned in test_team_boundary_wiring.py).
+    allowed = {
+        f'Resource = ["${{aws_dynamodb_table.{index}"]'
+        for index in (
+            "github_authority.arn}/index/github-subject-index",
+            "github_team_entitlements.arn}/index/subject-index",
+        )
+    }
+    offenders = [line.strip() for line in policy.splitlines() if "/index/" in line and line.strip() not in allowed]
     assert not offenders, (
         f"the boundary's github read grant names an index: {offenders}. Both of its Query "
         "calls are consistent reads on the table key; an index ARN here is unearned."

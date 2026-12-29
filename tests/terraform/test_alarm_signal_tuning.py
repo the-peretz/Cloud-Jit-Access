@@ -1,6 +1,4 @@
-"""2026-11-26 triage of #cloud-access-ops: a Slack ingress latency alarm, the
-boundary spillover retuned to 30/h, and ok_actions on five alarms so recoveries
-are announced."""
+"""Check Slack ingress latency, boundary spillover and recovery notifications."""
 
 from __future__ import annotations
 
@@ -74,8 +72,8 @@ def test_the_out_of_scope_spillover_alarms_gained_no_ok_actions():
         assert "ok_actions" not in _alarm("alarms.tf", name), name
 
 
-def test_exactly_the_five_approved_alarms_declare_ok_actions():
-    """Pins the whole set across every terraform file, so a sixth alarm gaining
+def test_exactly_the_eight_approved_alarms_declare_ok_actions():
+    """Pins the whole set across every terraform file, so a ninth alarm gaining
     ok_actions (or one of these losing it) fails here."""
     from tests.terraform._hcl import REPO_ROOT
 
@@ -91,4 +89,7 @@ def test_exactly_the_five_approved_alarms_declare_ok_actions():
         "github_revoke_cleanup_alert",
         "github_reconcile_sweep_alert",
         "github_sync_partial_failure",
+        "github_team_broker_grant_errors",
+        "github_team_broker_revoke_errors",
+        "github_sync_teams_failed",
     }

@@ -1,15 +1,25 @@
 import pytest
 
 
+def _item(provider_id, display_name, family, group=None, group_label=None):
+    return {
+        "id": provider_id,
+        "display_name": display_name,
+        "family": family,
+        "group": group,
+        "group_label": group_label,
+    }
+
+
 @pytest.mark.parametrize("aws_gov_flag_state", ["never_enabled", "killed"], indirect=True)
 def test_enabled_only_by_default_flag_off(make_client, aws_gov_flag_state):
     response = make_client().get("/v1/providers")
     assert response.status_code == 200
     assert response.json() == {
         "items": [
-            {"id": "tencent", "display_name": "Tencent Cloud", "family": "tencent"},
-            {"id": "alicloud", "display_name": "Alicloud", "family": "alicloud"},
-            {"id": "aws", "display_name": "AWS", "family": "aws"},
+            _item("tencent", "Tencent Cloud", "tencent"),
+            _item("alicloud", "Alicloud", "alicloud"),
+            _item("aws", "AWS", "aws"),
         ]
     }
 
@@ -20,10 +30,10 @@ def test_flag_on_includes_aws_gov(make_client, aws_gov_flag_state):
     assert response.status_code == 200
     assert response.json() == {
         "items": [
-            {"id": "tencent", "display_name": "Tencent Cloud", "family": "tencent"},
-            {"id": "alicloud", "display_name": "Alicloud", "family": "alicloud"},
-            {"id": "aws", "display_name": "AWS", "family": "aws"},
-            {"id": "aws-gov", "display_name": "AWS GovCloud", "family": "aws"},
+            _item("tencent", "Tencent Cloud", "tencent"),
+            _item("alicloud", "Alicloud", "alicloud"),
+            _item("aws", "AWS", "aws"),
+            _item("aws-gov", "AWS GovCloud", "aws"),
         ]
     }
 
@@ -38,12 +48,15 @@ def test_scope_all_requires_admin(make_client, aws_gov_flag_state):
     assert response.status_code == 200
     assert response.json() == {
         "items": [
-            {"id": "tencent", "display_name": "Tencent Cloud", "family": "tencent"},
-            {"id": "alicloud", "display_name": "Alicloud", "family": "alicloud"},
-            {"id": "aws", "display_name": "AWS", "family": "aws"},
-            {"id": "aws-gov", "display_name": "AWS GovCloud", "family": "aws"},
-            {"id": "oci", "display_name": "Oracle Cloud", "family": "oci"},
-            {"id": "gcp", "display_name": "Google Cloud", "family": "gcp"},
+            _item("tencent", "Tencent Cloud", "tencent"),
+            _item("alicloud", "Alicloud", "alicloud"),
+            _item("aws", "AWS", "aws"),
+            _item("aws-gov", "AWS GovCloud", "aws"),
+            _item("oci", "Oracle Cloud", "oci"),
+            _item("gcp", "Google Cloud", "gcp"),
+            _item("azure-primary", "Azure · Primary", "azure", "Azure", "Primary"),
+            _item("azure-dev", "Azure · Dev", "azure", "Azure", "Dev"),
+            _item("azure-research", "Azure · Research", "azure", "Azure", "Research"),
         ]
     }
 

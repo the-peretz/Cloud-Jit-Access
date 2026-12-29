@@ -28,7 +28,7 @@ MANIFEST = EntrypointManifest(
         "GCP_EXPIRY_CEILING_HOURS",
     ),
     required_protected_docs=(),
-    flags_read=("provider.gcp",),
+    flags_read=("provider.gcp", "lanes.gcp_prune_expired_bindings"),
 )
 
 _HANDLERS: dict = {
@@ -82,7 +82,10 @@ def lambda_handler(event, context) -> dict:
         project = event.get("project_id")
         shown = project if isinstance(project, str) and actions.PROJECT_ID_RE.fullmatch(project) else "-"
         logger.warning("lane.refused action=%s project=%s error_code=%s", action, shown, refusal.error_code)
-        return _fail(refusal.error_code)
+        failed = _fail(refusal.error_code)
+        if refusal.pruned:
+            failed["pruned"] = refusal.pruned
+        return failed
     except Exception as exc:  # noqa: BLE001 -- the handler never raises
         logger.error("lane.failed action=%s exception_class=%s", action, type(exc).__name__)
         return _fail(lc.ERR_CLOUD_UNAVAILABLE)

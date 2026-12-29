@@ -4,14 +4,14 @@
 // the ordered access-rules console's own test harness: MSW against the real
 // hooks, so the transport, the query keys, and the invalidation all
 // genuinely run.
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse, delay } from "msw";
 
 import { renderApp } from "../../../test/render";
 import { server } from "../../../mocks/server";
 import { API_BASE, setMockIdentity } from "../../../mocks/handlers";
-import { ME_ADMIN, ME_USER } from "../../../mocks/data";
+import { ME_ADMIN, ME_USER, meWithPermissions } from "../../../mocks/data";
 import { WorkflowsList } from "../WorkflowsList";
 import type { Workflow } from "../../../api/types";
 
@@ -72,6 +72,7 @@ beforeEach(() => {
   installWorkflowRoutes();
 });
 afterEach(() => {
+  server.events.removeAllListeners();
   server.resetHandlers();
   setMockIdentity(ME_USER);
 });
@@ -121,6 +122,8 @@ describe("WorkflowsList", () => {
     const ids = Array.from(providersSelect.options).map((option) => option.value);
     expect(ids).toEqual(["aws", "tencent", "alicloud", "aws-gov", "github"]);
     expect(within(providersSelect).getAllByRole("option", { name: "github" })).toHaveLength(1);
+    // Team rules are written in the access rules only.
+    expect(ids).not.toContain("github-team");
   });
   it("renders rules in priority order", async () => {
     renderApp(<WorkflowsList />);
@@ -365,5 +368,138 @@ describe("the account condition picker's dependency query must not fail silently
     renderApp(<WorkflowsList />);
     const button = await screen.findByRole("button", { name: /new workflow/i });
     await waitFor(() => expect(button).not.toBeDisabled());
+  });
+});
+
+describe("WorkflowsList as a view-only role holder", () => {
+  it("renders the rules with no way to change them", async () => {
+    setMockIdentity(meWithPermissions({ workflows: "read" }));
+    const writes: string[] = [];
+    server.events.on("request:start", ({ request }) => {
+      if (request.method !== "GET") writes.push(request.method);
+    });
+    renderApp(<WorkflowsList />);
+
+    const rows = await findWorkflowRows();
+    expect(rows).toHaveLength(3);
+    expect(screen.getByText("Auto-approve read-only")).toBeInTheDocument();
+    expect(screen.getByText("permissions: ReadOnly")).toBeInTheDocument();
+    for (const name of [/new workflow/i, /^edit$/i, /^delete$/i, /move up/i, /move down/i]) {
+      expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    }
+    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+    expect(within(rows[0]!).getByText("On")).toBeInTheDocument();
+    expect(within(rows[2]!).getByText("Off")).toBeInTheDocument();
+    expect(writes).toEqual([]);
+  });
+
+  function recordUrls(): string[] {
+    const urls: string[] = [];
+    server.events.on("request:start", ({ request }) => {
+      const url = new URL(request.url);
+      urls.push(url.pathname + url.search);
+    });
+    return urls;
+  }
+
+  it("refuses an audit-only viewer without requesting the list or its lookups", async () => {
+    // The stock handlers, not the suite's always-200 list: a request would 403.
+    server.resetHandlers();
+    setMockIdentity(meWithPermissions({ audit: "read" }));
+    const urls = recordUrls();
+    renderApp(<WorkflowsList />);
+
+    const refusal = await screen.findByTestId("workflows-refused");
+    expect(refusal).toHaveTextContent(/workflows view/i);
+    expect(refusal).toHaveTextContent(/an administrator can grant it/i);
+    await act(async () => {});
+    for (const url of [
+      "/v1/workflows",
+      "/v1/scim/groups",
+      "/v1/admin/permissions",
+      "/v1/providers?scope=all",
+    ]) {
+      expect(urls).not.toContain(url);
+    }
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
+
+  it("shows a busy state, not a refusal, while identity is pending", async () => {
+    server.use(http.get(`${API_BASE}/v1/me`, () => delay("infinite")));
+    const urls = recordUrls();
+    const { container } = renderApp(<WorkflowsList />);
+
+    await waitFor(() => expect(urls).toContain("/v1/me"));
+    expect(container.querySelector('[aria-busy="true"]')).not.toBeNull();
+    expect(screen.queryByTestId("workflows-refused")).not.toBeInTheDocument();
+    expect(urls).not.toContain("/v1/workflows");
+  });
+
+  it("shows the identity error, not a refusal or an endless load, when /v1/me fails", async () => {
+    server.use(
+      http.get(`${API_BASE}/v1/me`, () =>
+        HttpResponse.json(
+          { code: "internal_error", message: "Identity is unavailable", request_id: "r" },
+          { status: 500 },
+        ),
+      ),
+    );
+    const urls = recordUrls();
+    const { container } = renderApp(<WorkflowsList />);
+
+    expect(await screen.findByText("Identity is unavailable")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /try again/i })).toBeInTheDocument();
+    expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+    expect(screen.queryByTestId("workflows-refused")).not.toBeInTheDocument();
+    expect(urls).not.toContain("/v1/workflows");
+  });
+});
+
+describe("WorkflowsList as a workflows editor", () => {
+  it("offers every control, and loads the lookups the builder needs", async () => {
+    server.resetHandlers();
+    setMockIdentity(meWithPermissions({ workflows: "edit" }));
+    const answered: string[] = [];
+    server.events.on("response:mocked", ({ request, response }) => {
+      answered.push(`${response.status} ${new URL(request.url).pathname}`);
+    });
+    renderApp(<WorkflowsList />);
+
+    await waitFor(() => {
+      for (const path of ["/v1/scim/groups", "/v1/admin/permissions", "/v1/accounts", "/v1/providers"]) {
+        expect(answered).toContain(`200 ${path}`);
+      }
+    });
+    expect(answered.filter((line) => !line.startsWith("200 "))).toEqual([]);
+    await userEvent.click(await screen.findByRole("button", { name: /new workflow/i }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    for (const name of [/^edit$/i, /^delete$/i, /move up/i, /move down/i]) {
+      expect(screen.getAllByRole("button", { name }).length).toBeGreaterThan(0);
+    }
+    expect(screen.getAllByRole("switch").length).toBeGreaterThan(0);
+  });
+
+  it("keeps an open form when a /v1/me refetch fails", async () => {
+    setMockIdentity(meWithPermissions({ workflows: "edit" }));
+    const { queryClient } = renderApp(<WorkflowsList />);
+    await userEvent.click(await screen.findByRole("button", { name: /new workflow/i }));
+    await userEvent.type(within(await screen.findByRole("dialog")).getByLabelText(/^name/i), "Half typed");
+
+    server.use(
+      http.get(`${API_BASE}/v1/me`, () =>
+        HttpResponse.json(
+          { code: "internal_error", message: "Identity is unavailable", request_id: "r" },
+          { status: 500 },
+        ),
+      ),
+    );
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      // TanStack notifies observers on a timer; without this the page has not
+      // re-rendered yet and the assertion below would pass whatever it did.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(queryClient.getQueryState(["me"])?.status).toBe("error");
+    expect(within(screen.getByRole("dialog")).getByLabelText(/^name/i)).toHaveValue("Half typed");
   });
 });

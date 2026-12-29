@@ -155,7 +155,7 @@ def _parse_body(body: bytes | str | dict) -> dict:
         return body
     try:
         document = json.loads(body if isinstance(body, str) else body.decode())
-    except (ValueError, AttributeError, UnicodeDecodeError) as error:
+    except (ValueError, AttributeError, UnicodeDecodeError, RecursionError) as error:
         raise AdminWriteRefused("the request body is not valid JSON", code="invalid_request") from error
     if not isinstance(document, dict):
         raise AdminWriteRefused("the request body must be a JSON object", code="invalid_request")
@@ -208,7 +208,7 @@ def handle_admin_ruleset_write(*, identity: Any, body: bytes | str | dict) -> di
     existing read model. Raises :class:`AdminWriteRefused` (403/400),
     :class:`AdminWriteConflict` (409) or :class:`BaselineMissing`.
     """
-    from src.core.policies import build_ruleset_document
+    from src.core.policies import build_ruleset_document, named_group_ids
     from src.core.policy_store import get_scim_group_ids
     from src.core.ruleset_authoring import normalise_console_rules
 
@@ -279,6 +279,7 @@ def handle_admin_ruleset_write(*, identity: Any, body: bytes | str | dict) -> di
         )
 
     try:
+        normalised_rules = normalise_console_rules(rules)
         built = build_ruleset_document(
             default_action,
             # THE CONSOLE'S SHAPE IS NOT CORE'S SHAPE, and skipping this was a
@@ -288,10 +289,11 @@ def handle_admin_ruleset_write(*, identity: Any, body: bytes | str | dict) -> di
             # such a rule would have been a hard 400. Shared with
             # ``api/routers/rules.py`` so the two writers cannot disagree
             # about what a persistable rule looks like.
-            normalise_console_rules(rules),
+            normalised_rules,
             expected_version=expected_version,
             updated_by=actor,
-            live_group_ids=get_scim_group_ids(),
+            # Only the groups the submitted rules name: validation checks nothing else.
+            live_group_ids=get_scim_group_ids(named_group_ids(normalised_rules)),
             current=current.value if isinstance(current.value, dict) else None,
         )
     except ValueError as error:

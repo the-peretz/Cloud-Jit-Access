@@ -19,7 +19,7 @@ import { flattenPages, useGrantsQuery, useRequestsQuery } from "../api/queries";
 import { retryList } from "../api/retryList";
 import { useMe } from "../api/ApiProvider";
 import type { Grant, Provider, RequestRecord, RequestStatus } from "../api/types";
-import { formatDateTime, formatRelative } from "../lib/time";
+import { formatDateTime, formatRelative, lastNDays } from "../lib/time";
 import { sameEmail } from "../lib/email";
 
 const DASH = "—";
@@ -34,6 +34,9 @@ const DASH = "—";
  * and `approved`/`granted` mean access exists right now, so none of those
  * belong either.
  */
+/** 30-day maximum grant (src/core/workflows.py) plus 15 days of recency. */
+export const RECENTLY_ENDED_WINDOW_DAYS = 45;
+const RECENTLY_ENDED_PAGE_LIMIT = 100;
 const ENDED_STATUSES = new Set<RequestStatus>(["denied", "expired", "revoked", "failed"]);
 
 /**
@@ -50,11 +53,12 @@ export function HomePage() {
 
   // Active access comes from /v1/grants?active=true. The client-side email
   // filter is not redundant with the API's scoping: a NON-admin is already
-  // scoped to themselves server-side, but an ADMIN receives everyone's grants,
-  // so without this an admin's Home page would list the whole company.
+  // scoped to themselves server-side, but an ADMIN or a console `requests`
+  // viewer receives everyone's grants, so without this their Home page would
+  // list the whole company.
   //
   // The filter is deliberately NOT sent as `requester=`: that param is honored
-  // for admins only and silently discarded otherwise (client.ts), so it would
+  // only for those two and silently discarded otherwise (client.ts), so it would
   // look like scoping while doing nothing — and it would change the query key,
   // and with it the filter set a next_token is bound to (§7b).
   const grantFilters = useMemo(() => ({ active: true }), []);
@@ -72,7 +76,19 @@ export function HomePage() {
   // The cost is real and is why those splits matter here — in-flight and active
   // rows arrive and are discarded, so ended rows can sit several pages deep and
   // early pages legitimately render nothing.
-  const requestFilters = useMemo(() => ({}), []);
+  //
+  // The query is bounded to requests CREATED in the last RECENTLY_ENDED_WINDOW_DAYS
+  // UTC days (the API's from_date/to_date are UTC day strings, inclusive), which
+  // caps the worst-case walk. 45 = the 30-day maximum grant plus 15 days of
+  // recency; a permanent role revoked later than that is still in Requests.
+  // `limit` is the router's MAX_LIMIT: the fan-out returns limit/10 rows per
+  // status per page, so 100 cuts the Load more clicks about 3x versus the
+  // default 25. Neither is part of the cursor fingerprint's moving parts: the
+  // window is computed once per mount so a next_token never meets a new filter.
+  const requestFilters = useMemo(
+    () => ({ ...lastNDays(RECENTLY_ENDED_WINDOW_DAYS), limit: RECENTLY_ENDED_PAGE_LIMIT }),
+    [],
+  );
   const requests = useRequestsQuery(requestFilters);
 
   const activeRows = flattenPages<Grant>(grants.data).filter((grant) =>
@@ -153,8 +169,8 @@ export function HomePage() {
         onRetry={retry(retryList(requests))}
         onLoadMore={() => void requests.fetchNextPage()}
         rowCount={endedRows.length}
-        emptyTitle="Nothing has ended recently"
-        emptyDescription="Access that expires, is revoked, or is denied will appear here."
+        emptyTitle="Nothing has ended in the last 45 days"
+        emptyDescription="Requests from the last 45 days that expired, were revoked, failed or were denied appear here."
         headers={["Status", "Provider", "Account", "Role", "Ended", ""]}
       >
         {endedRows.map((record) => (

@@ -27,6 +27,12 @@ class NotAuthorized(CoreError):
     code = "not_authorized"
 
 
+class SelfApproval(CoreError):
+    """The approver is the requester, or that cannot be ruled out."""
+
+    code = "self_approval"
+
+
 class InvalidState(CoreError):
     """Request is not in a state that permits this transition."""
 

@@ -611,14 +611,13 @@ def _sandbox_gate_plan(after_statements: list[dict]) -> dict:
     return {"resource_changes": [_main_digest_move(), policy]}
 
 
-def test_widening_a_statements_resource_list_beside_a_digest_move_is_refused():
-    """PR #93's deploy failure. Statements are compared whole, so adding one ARN
-    to an existing statement is the REMOVAL of the old statement."""
+def test_widening_a_statements_resource_list_beside_a_digest_move_is_allowed():
+    """Every atom of the old statement survives in the widened one: nothing was
+    removed. (Pre-fix this compared whole statements and refused; it blocked the
+    Release B deploy, run 90000000009.)"""
     plan = _sandbox_gate_plan([_WIDENED_TOMBSTONE_READ])
 
-    assert ("expand_contract", "aws_iam_role_policy.agent_vend_exec") in _violation_pairs(plan)
-    detail = next(v.detail for v in evaluate(plan, legacy_image_uri="warn") if v.rule == "expand_contract")
-    assert _REQUESTS_ARN in detail and _ACCOUNTS_ARN not in detail
+    assert "expand_contract" not in {rule for rule, _address in _violation_pairs(plan)}
 
 
 def test_adding_a_separate_statement_beside_a_digest_move_is_allowed():
@@ -628,11 +627,195 @@ def test_adding_a_separate_statement_beside_a_digest_move_is_allowed():
     assert "expand_contract" not in {rule for rule, _address in _violation_pairs(plan)}
 
 
-def test_cli_exit_codes_for_the_widened_and_the_separate_statement_shapes(tmp_path):
+def test_cli_exit_codes_for_the_widened_narrowed_and_separate_statement_shapes(tmp_path):
     widened = tmp_path / "widened.json"
     separate = tmp_path / "separate.json"
+    narrowed = tmp_path / "narrowed.json"
     widened.write_text(json.dumps(_sandbox_gate_plan([_WIDENED_TOMBSTONE_READ])))
     separate.write_text(json.dumps(_sandbox_gate_plan([_TOMBSTONE_READ, _ACCOUNTS_READ])))
+    narrowed.write_text(json.dumps(_sandbox_gate_plan([{**_TOMBSTONE_READ, "Resource": [_REQUESTS_ARN]}])))
 
-    assert _run_cli(widened, legacy_image_uri="warn").returncode == 1
+    assert _run_cli(widened, legacy_image_uri="warn").returncode == 0
     assert _run_cli(separate, legacy_image_uri="warn").returncode == 0
+    assert _run_cli(narrowed, legacy_image_uri="warn").returncode == 1
+
+
+_GH_KEY_ARN = "arn:aws:secretsmanager:us-east-1:900000000007:secret:cloud-access-bot/github-app-private-key-ABC123"
+_GH_KEY2_ARN = "arn:aws:secretsmanager:us-east-1:900000000007:secret:cloud-access-bot/github-app-private-key-2-AbCdEf"
+_GH_SECRET_READ = {"Effect": "Allow", "Action": ["secretsmanager:GetSecretValue"], "Resource": [_GH_KEY_ARN]}
+
+
+def _policy_change(before: list[dict], after: list[dict]) -> dict:
+    policy = _resource(
+        "aws_iam_role_policy.github_broker_grant_exec",
+        ["update"],
+        {"policy": _policy_json(before)},
+        {"policy": _policy_json(after)},
+    )
+    return {"resource_changes": [_main_digest_move(), policy]}
+
+
+def _expand_details(plan: dict) -> list[str]:
+    return [v.detail for v in evaluate(plan, legacy_image_uri="warn") if v.rule == "expand_contract"]
+
+
+def test_release_b_shape_adding_a_second_secret_arn_is_not_a_removal():
+    plan = _policy_change(
+        [_SSM_READ, _GH_SECRET_READ],
+        [_SSM_READ, {**_GH_SECRET_READ, "Resource": [_GH_KEY_ARN, _GH_KEY2_ARN]}],
+    )
+
+    assert _expand_details(plan) == []
+
+
+def test_adding_an_action_to_a_statement_is_not_a_removal():
+    plan = _policy_change(
+        [_GH_SECRET_READ],
+        [{**_GH_SECRET_READ, "Action": ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]}],
+    )
+
+    assert _expand_details(plan) == []
+
+
+def test_splitting_a_statement_into_two_equivalent_statements_is_not_a_removal():
+    plan = _policy_change(
+        [_TOMBSTONE_READ],
+        [
+            {**_TOMBSTONE_READ, "Resource": [_REQUESTS_ARN]},
+            {**_TOMBSTONE_READ, "Resource": [_TOMBSTONES_ARN]},
+        ],
+    )
+
+    assert _expand_details(plan) == []
+
+
+def test_string_and_list_forms_of_action_and_resource_are_equivalent():
+    plan = _policy_change(
+        [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::b/*"}],
+        [{"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::b/*"]}],
+    )
+
+    assert _expand_details(plan) == []
+
+
+def test_narrowing_a_resource_list_names_the_removed_arn():
+    plan = _policy_change([_TOMBSTONE_READ], [{**_TOMBSTONE_READ, "Resource": [_REQUESTS_ARN]}])
+
+    (detail,) = _expand_details(plan)
+    assert _TOMBSTONES_ARN in detail and _REQUESTS_ARN not in detail
+    assert detail.startswith("removes ")
+
+
+def test_removing_an_action_from_a_statement_is_a_removal():
+    plan = _policy_change(
+        [{**_GH_SECRET_READ, "Action": ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]}],
+        [_GH_SECRET_READ],
+    )
+
+    (detail,) = _expand_details(plan)
+    assert "secretsmanager:DescribeSecret" in detail
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"Effect": "Deny"},
+        {"Condition": {"StringEquals": {"aws:RequestedRegion": "us-east-1"}}},
+    ],
+)
+def test_changing_the_effect_or_condition_of_an_atom_is_a_removal(changed):
+    plan = _policy_change([_GH_SECRET_READ], [{**_GH_SECRET_READ, **changed}])
+
+    assert _expand_details(plan) != []
+
+
+def test_a_wildcard_replaced_by_a_specific_arn_is_conservatively_a_removal():
+    """No wildcard subsumption reasoning: '*' -> one ARN counts as removing '*'."""
+    plan = _policy_change([_SSM_READ], [{**_SSM_READ, "Resource": [_GH_KEY_ARN]}])
+
+    assert _expand_details(plan) != []
+
+
+_DENY = {"Effect": "Deny", "Action": ["s3:PutObject"], "Resource": ["arn:aws:s3:::b/*"]}
+_ALLOW_NOT_ACTION = {"Effect": "Allow", "NotAction": ["iam:*"], "Resource": ["*"]}
+_ALLOW_NOT_RESOURCE = {"Effect": "Allow", "Action": ["s3:GetObject"], "NotResource": ["arn:aws:s3:::x/*"]}
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "word"),
+    [
+        ([_GH_SECRET_READ, _DENY], [_GH_SECRET_READ, {**_DENY, "Action": ["s3:PutObject", "s3:GetObject"]}], "adds"),
+        ([_GH_SECRET_READ, _DENY], [_GH_SECRET_READ, {**_DENY, "Resource": ["arn:aws:s3:::b/*", "arn:x"]}], "adds"),
+        ([_GH_SECRET_READ], [_GH_SECRET_READ, _DENY], "adds"),
+        (
+            [_ALLOW_NOT_ACTION],
+            [{**_ALLOW_NOT_ACTION, "NotAction": ["iam:*", "s3:*"]}],
+            "adds",
+        ),
+        (
+            [_ALLOW_NOT_RESOURCE],
+            [{**_ALLOW_NOT_RESOURCE, "NotResource": ["arn:aws:s3:::x/*", "arn:aws:s3:::y/*"]}],
+            "adds",
+        ),
+        ([_GH_SECRET_READ, _DENY], [_GH_SECRET_READ], "removes restrictive"),
+    ],
+    ids=["deny+action", "deny+resource", "new-deny", "notaction+entry", "notresource+entry", "deny-removed"],
+)
+def test_changing_a_restrictive_statement_is_refused_in_both_directions(before, after, word):
+    details = _expand_details(_policy_change(before, after))
+
+    # An in-place edit is both a removed and an added restrictive statement.
+    assert any(d.startswith(word) for d in details)
+
+
+def test_an_unchanged_restrictive_statement_and_a_sid_only_edit_are_clean():
+    plan = _policy_change([_GH_SECRET_READ, _DENY], [_GH_SECRET_READ, {**_DENY, "Sid": "Renamed"}])
+
+    assert _expand_details(plan) == []
+
+
+def test_an_unparseable_before_policy_keeps_the_old_no_violation_behaviour():
+    policy = _resource(
+        "aws_iam_role_policy.github_broker_grant_exec",
+        ["update"],
+        {"policy": "not json"},
+        {"policy": _policy_json([_SSM_READ])},
+    )
+
+    assert _expand_details({"resource_changes": [_main_digest_move(), policy]}) == []
+
+
+def _import_change(address: str) -> dict:
+    return {
+        "address": address,
+        "mode": "managed",
+        "type": "aws_cloudwatch_log_group",
+        "name": "github_sync",
+        "change": {
+            "actions": ["update"],
+            "before": {"retention_in_days": 0},
+            "after": {"retention_in_days": 30},
+            "importing": {"id": "/aws/lambda/cloud-access-bot-github-sync"},
+        },
+    }
+
+
+def test_a_resource_import_is_listed_and_never_fails_the_gate(tmp_path, capsys):
+    plan = load("clean")
+    plan["resource_changes"] = [*plan["resource_changes"], _import_change("aws_cloudwatch_log_group.github_sync[0]")]
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+
+    assert evaluate(plan) == []
+    assert main(["--plan-json", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "import: aws_cloudwatch_log_group.github_sync[0]" in out
+    assert "plan policy: clean" in out
+
+
+def test_a_plan_without_imports_lists_none(tmp_path, capsys):
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(load("clean")))
+
+    assert main(["--plan-json", str(path)]) == 0
+    assert "import:" not in capsys.readouterr().out

@@ -51,7 +51,7 @@ def _audit(action, event_id, event_time, **extra):
 def _pages(mapping, default=([], None)):
     """A query_requests_by_status side_effect driven by a {status: (rows, key)} map."""
 
-    def _side_effect(status, *, limit, start_key=None):
+    def _side_effect(status, *, limit, start_key=None, **_window):
         return mapping.get(status, default)
 
     return _side_effect
@@ -512,7 +512,7 @@ class TestListRequestsPagination:
         page_one = [_request(request_id=f"r{i}", created_at=f"2026-08-0{i + 1}T09:00:00+00:00") for i in range(5)]
         page_two = [_request(request_id="r5", created_at="2026-08-06T09:00:00+00:00")]
 
-        def _side_effect(status, *, limit, start_key=None):
+        def _side_effect(status, *, limit, start_key=None, **_window):
             if status != "granted":
                 return [], None
             return (page_one, first_key) if start_key is None else (page_two, None)
@@ -532,7 +532,7 @@ class TestListRequestsPagination:
     def test_admin_fan_out_loses_no_rows_when_every_status_has_more(self, mock_query, make_client):
         """The common admin path: 11 statuses all reporting a LastEvaluatedKey."""
 
-        def _side_effect(status, *, limit, start_key=None):
+        def _side_effect(status, *, limit, start_key=None, **_window):
             if start_key is not None:
                 return [], None
             return (
@@ -567,7 +567,7 @@ class TestListRequestsPagination:
             "approved": ["approved-0"],
         }
 
-        def _side_effect(status, *, limit, start_key=None):
+        def _side_effect(status, *, limit, start_key=None, **_window):
             rows_for_status = table.get(status, [])
             # start_key names the last row returned; resume strictly after it.
             offset = 0
@@ -621,7 +621,7 @@ class TestListRequestsPagination:
         # 4 rows belonging to someone else, then alice's single row last.
         owners = [f"bob-{n}" for n in range(4)] + ["alice-1"]
 
-        def _side_effect(status, *, limit, start_key=None):
+        def _side_effect(status, *, limit, start_key=None, **_window):
             if status != "granted":
                 return [], None
             offset = 0
@@ -781,7 +781,7 @@ class TestListRequestsFilters:
 
     @patch("src.api.routers.requests.query_requests_by_status")
     def test_admin_requester_filter_matches_a_partial_email(self, mock_query, make_client):
-        """Admin substring filter: `alexm` matches `alexm.smith@acme.example`.
+        """Admin substring filter: `alice` matches `alice@example.test`.
 
         Unlike the account filter, this one is admin-only -- a non-admin's
         `requester` is discarded outright (see
@@ -792,7 +792,7 @@ class TestListRequestsFilters:
             {
                 "granted": (
                     [
-                        _request(request_id="mine", user_email="alexm.smith@acme.example"),
+                        _request(request_id="mine", user_email="alice@example.test"),
                         _request(request_id="theirs", user_email="someone-else@acme.example"),
                     ],
                     None,
@@ -801,7 +801,7 @@ class TestListRequestsFilters:
         )
         client = make_client(email="admin@acme.example", is_admin=True)
 
-        items = client.get("/v1/requests?requester=alexm").json()["items"]
+        items = client.get("/v1/requests?requester=alice").json()["items"]
         assert [i["request_id"] for i in items] == ["mine"]
 
     @patch("src.api.routers.requests.query_requests_by_status")
@@ -809,17 +809,17 @@ class TestListRequestsFilters:
         mock_query.side_effect = _pages(
             {
                 "granted": (
-                    [_request(request_id="mine", user_email="Alexm.Smith@Acme.Example")],
+                    [_request(request_id="mine", user_email="Alice@Example.Test")],
                     None,
                 )
             }
         )
         client = make_client(email="admin@acme.example", is_admin=True)
 
-        items = client.get("/v1/requests?requester=%20%20ALEXM%20%20").json()["items"]
+        items = client.get("/v1/requests?requester=%20%20ALICE%20%20").json()["items"]
         assert [i["request_id"] for i in items] == ["mine"]
 
-    @patch("src.api.routers.requests.query_requests_by_status")
+    @patch("src.api.routers.requests.query_requests_by_status_between")
     def test_date_range_filter_is_inclusive(self, mock_query, make_client):
         mock_query.side_effect = _pages(
             {
@@ -837,6 +837,146 @@ class TestListRequestsFilters:
 
         items = client.get("/v1/requests?from_date=2026-08-05&to_date=2026-08-05").json()["items"]
         assert [i["request_id"] for i in items] == ["inside"]
+
+    @patch("src.api.routers.requests.query_requests_by_status")
+    @patch("src.api.routers.requests.query_requests_by_status_between")
+    def test_date_filters_are_pushed_into_the_key_condition(self, mock_between, mock_status, make_client):
+        mock_between.side_effect = lambda status, **kw: ([], None)
+        client = make_client(email="a@acme.example", is_admin=True)
+        client.get("/v1/requests?from_date=2026-08-05&to_date=2026-08-31")
+        assert {(c.kwargs["created_from"], c.kwargs["created_before"]) for c in mock_between.call_args_list} == {
+            ("2026-08-05", "2026-09-01")
+        }
+        assert mock_between.call_count == 11 and not mock_status.called
+
+    @patch("src.api.routers.requests.query_requests_by_status")
+    @patch("src.api.routers.requests.query_requests_by_status_between")
+    def test_to_date_only_sends_no_lower_bound(self, mock_between, mock_status, make_client):
+        mock_between.side_effect = lambda status, **kw: ([], None)
+        make_client(email="a@acme.example", is_admin=True).get("/v1/requests?to_date=2026-08-05")
+        assert {(c.kwargs["created_from"], c.kwargs["created_before"]) for c in mock_between.call_args_list} == {
+            (None, "2026-08-06")
+        }
+
+    @patch("src.api.routers.requests.query_requests_by_status")
+    @patch("src.api.routers.requests.query_requests_by_status_between")
+    def test_to_date_rolls_over_month_and_year(self, mock_between, mock_status, make_client):
+        mock_between.side_effect = lambda status, **kw: ([], None)
+        make_client(email="a@acme.example", is_admin=True).get("/v1/requests?to_date=2026-12-31")
+        assert {c.kwargs["created_before"] for c in mock_between.call_args_list} == {"2027-01-01"}
+
+    @patch("src.api.routers.requests.query_requests_by_status")
+    @patch("src.api.routers.requests.query_requests_by_status_between")
+    def test_undated_listing_keeps_the_status_query(self, mock_between, mock_status, make_client):
+        mock_status.side_effect = lambda status, **kw: ([], None)
+        make_client(email="a@acme.example", is_admin=True).get("/v1/requests")
+        assert mock_status.call_count == 11 and not mock_between.called
+
+    @patch("src.api.routers.requests.query_requests_by_status")
+    @patch("src.api.routers.requests.query_requests_by_status_between")
+    def test_inverted_date_range_returns_empty_without_querying(self, mock_between, mock_status, make_client):
+        response = make_client(email="a@acme.example", is_admin=True).get(
+            "/v1/requests?from_date=2026-08-06&to_date=2026-08-05"
+        )
+        assert response.status_code == 200
+        assert response.json() == {"items": [], "next_token": None}
+        assert not mock_between.called and not mock_status.called
+
+    @patch("src.api.routers.requests.query_requests_by_status_between")
+    def test_a_resume_key_outside_the_window_is_a_clean_400(self, mock_between, make_client):
+        mock_between.side_effect = ClientError({"Error": {"Code": "ValidationException"}}, "Query")
+        from src.api.pagination import encode_token
+        from src.api.routers.requests import FAN_STATUSES, _filter_fingerprint
+
+        token = encode_token(
+            {
+                "statuses": list(FAN_STATUSES),
+                "keys": {"granted": {"bogus": "x"}},
+                "filters": _filter_fingerprint(None, None, "2026-08-05", None),
+            }
+        )
+        response = make_client(email="a@acme.example", is_admin=True).get(
+            f"/v1/requests?from_date=2026-08-05&next_token={token}"
+        )
+        assert mock_between.call_count > 0
+        assert response.status_code == 400
+        assert response.json()["code"] == "invalid_next_token"
+
+    @patch("src.api.routers.requests.query_requests_by_status_between")
+    def test_rows_outside_the_window_are_still_post_filtered(self, mock_between, make_client):
+        mock_between.side_effect = lambda status, **kw: (
+            [
+                _request(request_id="in", created_at="2026-08-06T23:00:00+00:00"),
+                _request(request_id="out", created_at="2026-08-07T00:00:00+00:00"),
+            ]
+            if status == "granted"
+            else [],
+            None,
+        )
+        items = make_client(email="alice@acme.example").get("/v1/requests?to_date=2026-08-06").json()["items"]
+        assert [i["request_id"] for i in items] == ["in"]
+
+    @patch("src.api.routers.requests.query_requests_by_status_between")
+    def test_non_admin_scope_still_applies_inside_a_window(self, mock_between, make_client):
+        mock_between.side_effect = lambda status, **kw: (
+            [
+                _request(request_id="mine", user_email="alice@acme.example"),
+                _request(request_id="bobs", user_email="bob@acme.example"),
+            ]
+            if status == "granted"
+            else [],
+            None,
+        )
+        items = make_client(email="alice@acme.example").get("/v1/requests?from_date=2026-08-01").json()["items"]
+        assert [i["request_id"] for i in items] == ["mine"]
+
+    @patch("src.api.routers.requests.query_requests_by_status")
+    @patch("src.api.routers.requests.query_requests_by_status_between")
+    def test_to_date_that_cannot_form_a_bound_falls_back_to_the_undated_read(
+        self, mock_between, mock_status, make_client
+    ):
+        rows = {
+            "granted": (
+                [
+                    _request(request_id="early", created_at="2026-02-10T00:00:00+00:00"),
+                    _request(request_id="late", created_at="2026-03-05T00:00:00+00:00"),
+                ],
+                None,
+            )
+        }
+        mock_status.side_effect = _pages(rows)
+        client = make_client(email="alice@acme.example")
+        for to_date in ("2026-02-30", "2026-02-29", "9999-12-31"):
+            response = client.get(f"/v1/requests?to_date={to_date}")
+            assert response.status_code == 200, to_date
+            expected = ["early"] if to_date == "2026-02-30" or to_date == "2026-02-29" else ["late", "early"]
+            assert [i["request_id"] for i in response.json()["items"]] == expected, to_date
+        assert not mock_between.called
+
+    @patch("src.api.routers.requests.query_requests_by_status")
+    @patch("src.api.routers.requests.query_requests_by_status_between")
+    def test_unboundable_to_date_with_from_date_keeps_the_lower_bound(self, mock_between, mock_status, make_client):
+        mock_between.side_effect = lambda status, **kw: ([], None)
+        client = make_client(email="a@acme.example", is_admin=True)
+        for to_date in ("9999-12-31", "2026-02-30"):
+            assert client.get(f"/v1/requests?from_date=2026-01-01&to_date={to_date}").status_code == 200
+        assert {(c.kwargs["created_from"], c.kwargs["created_before"]) for c in mock_between.call_args_list} == {
+            ("2026-01-01", None)
+        }
+        assert not mock_status.called
+
+    @patch("src.api.routers.requests.query_requests_by_status")
+    @patch("src.api.routers.requests.query_requests_by_status_between")
+    def test_leap_day_is_a_real_bound_only_in_a_leap_year(self, mock_between, mock_status, make_client):
+        mock_between.side_effect = lambda status, **kw: ([], None)
+        mock_status.side_effect = lambda status, **kw: ([], None)
+        client = make_client(email="a@acme.example", is_admin=True)
+        client.get("/v1/requests?to_date=2028-02-29")
+        assert {c.kwargs["created_before"] for c in mock_between.call_args_list} == {"2028-03-01"}
+        assert not mock_status.called
+        mock_between.reset_mock()
+        client.get("/v1/requests?to_date=2026-02-29")
+        assert not mock_between.called and mock_status.called
 
     def test_limit_above_max_is_422(self, make_client):
         client = make_client(email="alice@acme.example")
@@ -940,6 +1080,22 @@ class TestGetRequestDetail:
         response = client.get("/v1/requests/req-1")
         assert response.status_code == 200
         assert [e["action"] for e in response.json()["audit_timeline"]] == ["grant.expired"]
+
+    @patch("src.api.routers.requests.query_audit_events_for_request", return_value=[])
+    @patch("src.api.routers.requests.get_access_request")
+    def test_detail_reads_the_days_the_request_ended(self, mock_get, mock_audit, make_client):
+        mock_get.return_value = _request(
+            status="revoked",
+            expires_at="2026-08-20T09:00:00+00:00",
+            revoked_at="2026-08-19T11:00:00+00:00",
+        )
+        client = make_client(email="alice@acme.example")
+
+        assert client.get("/v1/requests/req-1").status_code == 200
+        hints = mock_audit.call_args.kwargs["extra_date_hints"]
+        assert "2026-08-20T09:00:00+00:00" in hints
+        assert "2026-08-19T11:00:00+00:00" in hints
+        assert all(hints)
 
     @patch("src.api.routers.requests.query_audit_events_for_request", return_value=[])
     @patch("src.api.routers.requests.get_access_request")
@@ -1185,17 +1341,17 @@ class TestListRequestsCursorFilterBinding:
         mock_query.side_effect = _pages(
             {
                 "granted": (
-                    [_request(request_id="a", user_email="alexm.smith@acme.example")],
+                    [_request(request_id="a", user_email="alice@example.test")],
                     {"request_id": "a"},
                 )
             }
         )
         client = make_client(email="admin@acme.example", is_admin=True)
 
-        token = client.get("/v1/requests?status=granted&requester=alexm").json()["next_token"]
+        token = client.get("/v1/requests?status=granted&requester=alice").json()["next_token"]
         assert token, "a resume key must mint a token for this test to mean anything"
 
-        replayed = client.get(f"/v1/requests?status=granted&requester=%20alexm%20&next_token={token}")
+        replayed = client.get(f"/v1/requests?status=granted&requester=%20alice%20&next_token={token}")
         assert replayed.status_code == 200
 
     @patch("src.api.routers.requests.query_requests_by_status")
@@ -1203,14 +1359,14 @@ class TestListRequestsCursorFilterBinding:
         mock_query.side_effect = _pages(
             {
                 "granted": (
-                    [_request(request_id="a", user_email="alexm.smith@acme.example")],
+                    [_request(request_id="a", user_email="alice@example.test")],
                     {"request_id": "a"},
                 )
             }
         )
         client = make_client(email="admin@acme.example", is_admin=True)
 
-        token = client.get("/v1/requests?status=granted&requester=alexm").json()["next_token"]
+        token = client.get("/v1/requests?status=granted&requester=alice").json()["next_token"]
         replayed = client.get(f"/v1/requests?status=granted&requester=someone-else&next_token={token}")
         assert replayed.status_code == 400
         assert replayed.json()["code"] == "invalid_next_token"

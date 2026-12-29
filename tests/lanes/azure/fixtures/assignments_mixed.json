@@ -1,0 +1,33 @@
+{
+  "value": [
+    {
+      "name": "inherited",
+      "properties": {
+        "scope": "/providers/Microsoft.Management/managementGroups/root",
+        "description": "cab-jit",
+        "roleDefinitionId": "/providers/Microsoft.Authorization/roleDefinitions/acdd72a7-3385-48ef-bd42-f606fba81ae7",
+        "principalId": "object-id",
+        "principalType": "User"
+      }
+    },
+    {
+      "name": "manual",
+      "properties": {
+        "scope": "/subscriptions/12345678-1234-1234-abcd-123456789abc",
+        "roleDefinitionId": "/subscriptions/12345678-1234-1234-abcd-123456789abc/providers/Microsoft.Authorization/roleDefinitions/acdd72a7-3385-48ef-bd42-f606fba81ae7",
+        "principalId": "other",
+        "principalType": "User"
+      }
+    },
+    {
+      "name": "tagged",
+      "properties": {
+        "scope": "/subscriptions/12345678-1234-1234-abcd-123456789abc",
+        "description": "cab-jit",
+        "roleDefinitionId": "/subscriptions/12345678-1234-1234-abcd-123456789abc/providers/Microsoft.Authorization/roleDefinitions/ACDD72A7-3385-48EF-BD42-F606FBA81AE7",
+        "principalId": "object-id",
+        "principalType": "User"
+      }
+    }
+  ]
+}

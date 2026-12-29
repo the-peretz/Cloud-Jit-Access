@@ -49,3 +49,77 @@ test("New request: submit carries an Idempotency-Key and the new row appears aft
   await expect(table.getByRole("link", { name: /^r-e2e-new-/ })).toBeVisible();
 
 });
+
+// A layout check no unit test can make: jsdom has no heights, and the GitHub form is the tallest one.
+test.describe("on a short screen", () => {
+  test.use({ viewport: { width: 1280, height: 720 } });
+
+  test("New request with the GitHub form stays inside the viewport and can be submitted", async ({
+    signedIn: page,
+  }) => {
+    const organization = { organization_id: "10000001", organization_login: "example-org" };
+    await page.route("**/v1/github/identity", (route) =>
+      route.fulfill({
+        json: {
+          web_requests_enabled: true,
+          organizations: [{ ...organization, github_login: "e2e", github_user_id: "42", unresolved_reason: null }],
+        },
+      }),
+    );
+    await page.route("**/v1/github/repositories", (route) =>
+      route.fulfill({
+        json: {
+          items: [{ ...organization, repository_id: "1", node_id: "n", name: "example-org/e2e", private: true, archived: false, writable: true }],
+          organization_id: organization.organization_id,
+          generation: 1,
+          published_at: "2026-08-20T00:00:00+00:00",
+        },
+      }),
+    );
+    let submitted = false;
+    await page.route("**/v1/github/requests*", (route, request) => {
+      if (request.method() !== "POST") return route.fulfill({ json: { requests: [] } });
+      submitted = true;
+      return route.fulfill({
+        status: 201,
+        json: {
+          ...organization,
+          request_id: "gh_e2e",
+          status: "awaiting_approval",
+          route: "approval",
+          repository_id: "1",
+          repository_name: "example-org/e2e",
+          role: "read",
+          github_login: "e2e",
+          requested_duration_hours: null,
+          approved_duration_hours: 8,
+          replayed: false,
+        },
+      });
+    });
+
+    await page.goto("/requests");
+    await page.getByRole("button", { name: "New request" }).click();
+    const dialog = page.getByRole("dialog", { name: "New request" });
+    await dialog.getByLabel("Provider").selectOption("github");
+    await dialog.getByLabel("Repository", { exact: true }).selectOption("1");
+    await dialog.getByLabel("Role").selectOption("read");
+    await dialog.getByLabel("Justification").fill("E2E short screen");
+
+    const card = dialog.locator("> div");
+    const box = (await card.boundingBox())!;
+    expect(box.y).toBeGreaterThanOrEqual(0);
+    expect(box.y + box.height).toBeLessThanOrEqual(720);
+    // The form is taller than the card, so the button is reachable only by scrolling.
+    expect(await card.evaluate((node) => node.scrollHeight > node.clientHeight)).toBe(true);
+
+    // Scrolled with the wheel, as a person would: `click` alone can also move clipped containers.
+    await card.evaluate((node) => node.scrollTo(0, 0));
+    await card.hover();
+    await page.mouse.wheel(0, 2000);
+    const submit = dialog.getByRole("button", { name: "Submit request" });
+    await expect(submit).toBeInViewport({ ratio: 1 });
+    await submit.click();
+    await expect.poll(() => submitted).toBe(true);
+  });
+});

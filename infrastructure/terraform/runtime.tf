@@ -38,23 +38,6 @@ variable "initial_access" {
   }
 }
 
-variable "provider_settings" {
-  description = "Non-secret provider configuration as JSON strings. Use SSM for credentials."
-  type        = map(string)
-  default     = {}
-  validation {
-    condition = alltrue([for key, value in var.provider_settings :
-      contains(["aws_identity_store_id", "aws_sso_instance_arn", "aws_region", "aws_gov_region",
-        "aws_gov_identity_store_id", "aws_gov_sso_instance_arn", "aws_gov_org_role_arn",
-        "gcp_role_ids", "gcp_role_limits", "oci_group_ids", "sandbox_pool_root_ou_id",
-        "role_config_ids", "alicloud_access_config_ids", "aws_permission_set_ids", "aws_gov_permission_set_ids",
-        "isb_hub_account_id", "isb_api_url", "isb_lease_template_id", "ops_channel"
-      ], key) && can(jsondecode(value))
-    ])
-    error_message = "Use only documented provider setting names with valid JSON values."
-  }
-}
-
 locals {
   operator_settings = merge({
     api_base_url     = "https://${var.api_domain}"
@@ -78,12 +61,16 @@ locals {
     rules          = []
     version        = 1
   }
-  github_installation = {
-    organization_id = var.github_organization_id
-    installation_id = var.github_installation_id
-  }
+  github_installations = { for org in var.github_organizations : "github_installation#${org.organization_id}" => {
+    organization_id = org.organization_id
+    installation_id = org.installation_id
+  } }
   github_limits = { for role in ["read", "triage", "write", "maintain", "admin"] :
     role => { maximum_hours = var.github_max_hours, default_hours = 1 }
+  }
+  github_catalogs = {
+    "duration_catalog#github"      = local.github_limits
+    "duration_catalog#github-team" = { member = { maximum_hours = var.github_max_hours, default_hours = 1 } }
   }
   initial_documents = merge({
     admin_emails = { L = [for email in local.admin_emails : { S = email }] }
@@ -91,36 +78,25 @@ locals {
     auto_approve = { BOOL = false }
     workflows    = { L = [] }
     ruleset      = { M = { default_action = { S = "deny" }, rules = { L = [] }, version = { N = "1" } } }
-    }, { for key, value in {
-      github_installation = { M = { for k, v in local.github_installation : k => { S = v } } }
-      "duration_catalog#github" = { M = { for role, limits in local.github_limits : role => {
+    }, { for key, doc in local.github_installations : key => { M = { for k, v in doc : k => { S = v } } } },
+    { for key, roles in local.github_catalogs : key => {
+      M = { for role, limits in roles : role => {
         M = { for k, v in limits : k => { N = tostring(v) } }
-      } } }
-  } : key => value if var.github_installation_id != "" })
+      } }
+  } if length(var.github_organizations) > 0 })
   initial_hashes = merge({
     admin_emails = sha256(jsonencode(local.admin_emails))
     admin_users  = sha256(jsonencode(local.admin_users))
     auto_approve = sha256("false")
     workflows    = sha256("[]")
     ruleset      = sha256(jsonencode(local.initial_ruleset))
-    }, var.github_installation_id == "" ? {} : {
-    github_installation       = sha256(jsonencode(local.github_installation))
-    "duration_catalog#github" = sha256(jsonencode(local.github_limits))
-  })
-}
-
-variable "github_installation_id" {
-  description = "Reviewed GitHub App installation for the configured organization"
-  type        = string
-  default     = ""
-  validation {
-    condition     = (var.github_installation_id == "" && !var.flag_github_jit_workers_enabled) || (can(regex("^[1-9][0-9]*$", var.github_installation_id)) && var.github_organization_id != "")
-    error_message = "Provide both the GitHub organization and reviewed installation before enabling workers."
-  }
+    }, { for key, doc in local.github_installations : key => sha256(jsonencode(doc)) },
+    { for key, roles in local.github_catalogs : key => sha256(jsonencode(roles)) if length(var.github_organizations) > 0 }
+  )
 }
 
 variable "github_max_hours" {
-  description = "First-install repository access ceiling for all five roles"
+  description = "First-install repository and team access ceiling"
   type        = number
   default     = 1
   validation {

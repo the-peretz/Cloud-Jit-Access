@@ -15,6 +15,9 @@ MODAL_METADATA_KEY_LABEL = b"cloud-access/github-modal-metadata/v1"
 MODAL_METADATA_VERSION = 1
 MODAL_METADATA_TTL_SECONDS = 3600
 MODAL_METADATA_FUTURE_SKEW_SECONDS = 60
+#: The only kind that is written into the metadata. A repository form carries no
+#: ``target_kind`` at all, so its MAC is the one earlier releases minted.
+_TEAM_KIND = "team"
 
 
 class MetadataRejected(Exception):
@@ -30,6 +33,7 @@ class VerifiedMetadata:
     organization_id: str
     shown_subject: dict
     issued_at: int
+    target_kind: str = "repository"
 
 
 def derive_metadata_key(signing_secret: str) -> bytes:
@@ -44,20 +48,20 @@ def _mac(
     actor_id: str,
     view_id: str,
     issued_at: int,
+    target_kind: str | None,
 ) -> str:
     # Subject values are serialised as given: their JSON types are part of the MAC.
-    payload = json.dumps(
-        {
-            "v": MODAL_METADATA_VERSION,
-            "org": organization_id,
-            "subject": dict(shown_subject),
-            "actor": actor_id,
-            "view": view_id,
-            "iat": issued_at,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    signed = {
+        "v": MODAL_METADATA_VERSION,
+        "org": organization_id,
+        "subject": dict(shown_subject),
+        "actor": actor_id,
+        "view": view_id,
+        "iat": issued_at,
+    }
+    if target_kind == _TEAM_KIND:
+        signed["target_kind"] = _TEAM_KIND
+    payload = json.dumps(signed, sort_keys=True, separators=(",", ":"))
     return hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
 
 
@@ -69,9 +73,12 @@ def mint_metadata(
     actor_id: str,
     view_id: str,
     issued_at: int,
+    target_kind: str | None = None,
 ) -> dict:
     subject = dict(shown_subject)
+    kind = {"target_kind": _TEAM_KIND} if target_kind == _TEAM_KIND else {}
     return {
+        **kind,
         "cloud_provider": "github",
         "organization_id": organization_id,
         "shown_subject": subject,
@@ -83,6 +90,7 @@ def mint_metadata(
             actor_id=actor_id,
             view_id=view_id,
             issued_at=issued_at,
+            target_kind=target_kind,
         ),
     }
 
@@ -110,6 +118,7 @@ def verify_metadata(
         or "github_user_id" not in subject
         or "github_login" not in subject
         or not isinstance(organization_id, str)
+        or ("target_kind" in metadata and metadata["target_kind"] != _TEAM_KIND)
     ):
         raise MetadataRejected("missing")
 
@@ -120,6 +129,7 @@ def verify_metadata(
         actor_id=actor_id,
         view_id=view_id,
         issued_at=issued_at,
+        target_kind=metadata.get("target_kind"),
     )
     # Bytes, not str: compare_digest raises TypeError on non-ASCII str input.
     if not hmac.compare_digest(expected.encode(), mac.encode("utf-8", errors="replace")):
@@ -132,4 +142,5 @@ def verify_metadata(
         organization_id=organization_id,
         shown_subject=dict(subject),
         issued_at=issued_at,
+        target_kind=metadata.get("target_kind", "repository"),
     )

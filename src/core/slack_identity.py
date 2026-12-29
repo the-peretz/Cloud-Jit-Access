@@ -16,6 +16,8 @@ import logging
 
 from src.config import get_table_name
 from src.core.errors import PolicyViolation, Transient
+from src.core.slack_lookup_errors import TERMINAL_LOOKUP_ERRORS
+from src.core.slack_ratelimit import RateLimitBudget, call_with_ratelimit_retry
 from src.services.dynamo import (
     get_cached_slack_user_id,
     put_cached_slack_user_id,
@@ -28,8 +30,12 @@ logger = logging.getLogger(__name__)
 # Slack in-process before giving the caller a retryable error.
 SLACK_LOOKUP_ATTEMPTS = 3
 
+# Total seconds one users.list walk may sleep on 429s. The walk runs in the revoke
+# Lambda's sync, which has its own run budget that counts this time.
+SLACK_WALK_RATELIMIT_BUDGET_SECONDS = 30.0
+
 # Slack error codes that will never succeed on retry for this email.
-_TERMINAL_LOOKUP_ERRORS = frozenset({"users_not_found", "user_not_found"})
+_TERMINAL_LOOKUP_ERRORS = TERMINAL_LOOKUP_ERRORS
 
 _NO_SLACK_ACCOUNT_MESSAGE = "requester has no Slack account"
 
@@ -139,36 +145,51 @@ def resolve_slack_user_id(email: str, *, client) -> str:
     )
 
 
-def refresh_slack_user_cache(client) -> dict:
-    """Repopulate the cache from a full users.list walk.
+def walk_slack_members(client) -> list[dict]:
+    """Every ``users.list`` member (deleted accounts and bots included), following pagination.
 
-    Called by the daily sync job. Delegates to ``dynamo.sync_users``, whose
-    empty-fetch guard and delete-absent semantics are exactly right here.
-    Returns ``{"upserted": int, "deleted": int}``.
+    A Slack 429 is waited out within ``SLACK_WALK_RATELIMIT_BUDGET_SECONDS`` for the
+    whole walk; a walk that stays limited raises, so the caller writes nothing.
     """
-    users = []
+    budget = RateLimitBudget(SLACK_WALK_RATELIMIT_BUDGET_SECONDS)
+    members: list[dict] = []
     cursor = None
     while True:
         kwargs = {"limit": 200}
         if cursor:
             kwargs["cursor"] = cursor
-        response = client.users_list(**kwargs)
+        response = call_with_ratelimit_retry(lambda: client.users_list(**kwargs), budget=budget)
         payload = _to_payload_dict(response)
-        members = payload.get("members") if isinstance(payload, dict) else None
-        for member in members or []:
-            if not isinstance(member, dict) or member.get("deleted") or member.get("is_bot"):
-                continue
-            profile = member.get("profile")
-            email = profile.get("email") if isinstance(profile, dict) else None
-            user_id = member.get("id")
-            if not (isinstance(email, str) and email.strip()):
-                continue
-            if not (isinstance(user_id, str) and user_id.strip()):
-                continue
-            users.append({"email": email.strip().lower(), "user_id": user_id.strip()})
+        page = payload.get("members") if isinstance(payload, dict) else None
+        members.extend(member for member in page or [] if isinstance(member, dict))
         metadata = payload.get("response_metadata") if isinstance(payload, dict) else None
         cursor = metadata.get("next_cursor") if isinstance(metadata, dict) else None
         if not cursor:
             break
+    return members
+
+
+def refresh_slack_user_cache(client, *, members: list[dict] | None = None) -> dict:
+    """Repopulate the cache from a full users.list walk.
+
+    Called by the daily sync job. Delegates to ``dynamo.sync_users``, whose
+    empty-fetch guard and delete-absent semantics are exactly right here.
+    ``members`` is a walk the caller already did; the walk runs only when it is None.
+    Returns ``{"upserted": int, "deleted": int}``.
+    """
+    if members is None:
+        members = walk_slack_members(client)
+    users = []
+    for member in members:
+        if member.get("deleted") or member.get("is_bot"):
+            continue
+        profile = member.get("profile")
+        email = profile.get("email") if isinstance(profile, dict) else None
+        user_id = member.get("id")
+        if not (isinstance(email, str) and email.strip()):
+            continue
+        if not (isinstance(user_id, str) and user_id.strip()):
+            continue
+        users.append({"email": email.strip().lower(), "user_id": user_id.strip()})
 
     return sync_users(get_table_name("slack_users"), users)

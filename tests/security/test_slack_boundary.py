@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import functools
 import hashlib
 import hmac
 import io
@@ -1457,7 +1458,7 @@ class TestEverySubmissionRefusalIsAValidModalResponse:
         elif case == "identity_unresolved":
             from src.handlers.github_jit import IdentityUnresolved
 
-            def _unresolved(*, slack_user_id):
+            def _unresolved(*, slack_user_id, organization_id):
                 raise IdentityUnresolved("corporate_identity_unavailable")
 
             response = self._submit_with(submit_backend, monkeypatch, resolve_identity=_unresolved)
@@ -1603,9 +1604,9 @@ class TestEverySubmissionRefusalIsAValidModalResponse:
         elif case == "policy_floor":
             real = submit_deps(submit_backend, requires_human=False).resolve_identity
 
-            def _slow(*, slack_user_id):
+            def _slow(*, slack_user_id, organization_id):
                 clock["now"] += 1.2
-                return real(slack_user_id=slack_user_id)
+                return real(slack_user_id=slack_user_id, organization_id=organization_id)
 
             install_deps(submit_backend, monkeypatch, requires_human=False, resolve_identity=_slow)
             expected = boundary.GITHUB_SUBMIT_BUSY_MESSAGE
@@ -1722,8 +1723,8 @@ class TestEverySubmissionRefusalIsAValidModalResponse:
         drives; mutation proved it passes a reverted branch it never
         exercises -- see Troubleshooting.md).
 
-        Parses ``handle_github_jit_submission``'s own source and inspects
-        EVERY ``return`` statement in the function body: each one must
+        Parses the source of both submit handlers and of the claim and commit
+        steps they share, and inspects EVERY ``return`` statement: each one must
         either call ``_modal_refusal(...)`` or be the exact empty-200
         success literal ``{"statusCode": 200, "body": "", "headers": {}}``.
         Anything else fails -- a bare ``_ephemeral(...)`` call, an aliased
@@ -1737,9 +1738,15 @@ class TestEverySubmissionRefusalIsAValidModalResponse:
 
         import src.app_identity_boundary as boundary
 
-        source = inspect.getsource(boundary.handle_github_jit_submission)
-        tree = ast.parse(source)
-        (function_def,) = tree.body
+        functions = []
+        for function in (
+            boundary.handle_github_jit_submission,
+            boundary.handle_github_team_submission,
+            boundary._claim_view,
+            boundary._commit_and_answer,
+        ):
+            (function_def,) = ast.parse(inspect.getsource(function)).body
+            functions.append(function_def)
 
         def _is_modal_refusal_call(node: ast.AST) -> bool:
             if not isinstance(node, ast.Call):
@@ -1777,16 +1784,45 @@ class TestEverySubmissionRefusalIsAValidModalResponse:
                 and not headers.keys
             )
 
+        def _calls(node: ast.AST, name: str) -> bool:
+            return isinstance(node, ast.Call) and getattr(node.func, "id", None) == name
+
+        def _claim_answers(function_def) -> set:
+            """Names that only ever hold what ``_claim_view(...)`` returned."""
+            values: dict[str, list] = {}
+            for node in ast.walk(function_def):
+                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for target in targets:
+                        for name in ast.walk(target):
+                            if isinstance(name, ast.Name):
+                                values.setdefault(name.id, []).append(node.value)
+            return {name for name, held in values.items() if all(_calls(value, "_claim_view") for value in held)}
+
+        def _is_shared_step(node: ast.AST, answers: set) -> bool:
+            """The answer of a step walked here too."""
+            if isinstance(node, ast.Name):
+                return node.id in answers
+            return _calls(node, "_commit_and_answer")
+
         bad_returns = []
-        for node in ast.walk(function_def):
-            if not isinstance(node, ast.Return) or node.value is None:
-                continue
-            if _is_modal_refusal_call(node.value) or _is_empty_200_literal(node.value):
-                continue
-            bad_returns.append(node)
+        for function_def in functions:
+            answers = _claim_answers(function_def)
+            for node in ast.walk(function_def):
+                if not isinstance(node, ast.Return) or node.value is None:
+                    continue
+                # "No answer yet, go on": only the claim step may say that.
+                if function_def.name == "_claim_view":
+                    if isinstance(node.value, ast.Constant) and node.value.value is None:
+                        continue
+                if _is_modal_refusal_call(node.value) or _is_empty_200_literal(node.value):
+                    continue
+                if _is_shared_step(node.value, answers):
+                    continue
+                bad_returns.append((function_def.name, node.lineno))
 
         assert not bad_returns, (
-            "every return in handle_github_jit_submission must be a _modal_refusal(...) or "
+            "every return of a submit path must be a _modal_refusal(...) or "
             f"_modal_errors(...) call or the exact empty-200 literal (found {len(bad_returns)} return(s) that are "
             "neither -- Slack rejects a response_type body for a view_submission and shows a "
             "generic connection error)"
@@ -1955,7 +1991,13 @@ def _stub_boundary_deps(monkeypatch):
     """The Task 28 routing tests are about WHICH PROCESS answers, not about
     the bundle -- ``boundary_deps`` has its own tests, and building it here
     would only assert that six env vars are set."""
-    sentinel = object()
+    import types
+
+    from src.github_jit.org_config import GitHubOrganization, OrganizationConfig
+
+    sentinel = types.SimpleNamespace(
+        organizations=OrganizationConfig((GitHubOrganization("10000001", "acmesecurity"),))
+    )
     monkeypatch.setattr("src.handlers.github_jit.boundary_deps", lambda: sentinel)
     return sentinel
 
@@ -1989,7 +2031,7 @@ class TestTheRepositoryPickerIsServedByTheBoundary:
         # the general handler could have produced.
         used = {}
 
-        def _fake_options(ack, body, _deps=None):
+        def _fake_options(ack, body, _deps=None, **_):
             used["deps"] = _deps
             ack(
                 options=[
@@ -2029,7 +2071,7 @@ class TestTheRepositoryPickerIsServedByTheBoundary:
         _stub_boundary_deps(monkeypatch)
         seen = {}
 
-        def _fake_options(ack, body, _deps=None):
+        def _fake_options(ack, body, _deps=None, **_):
             seen["value"] = body.get("value")
             ack(options=[])
 
@@ -2058,13 +2100,38 @@ class TestTheRepositoryPickerIsServedByTheBoundary:
         called = {}
         monkeypatch.setattr(
             "src.handlers.github_jit.handle_repository_options",
-            lambda ack, body, _deps=None: called.setdefault("hit", True),
+            lambda ack, body, _deps=None, **_: called.setdefault("hit", True),
         )
 
         boundary.handle_slack_request(_slack_event(_block_suggestion_body(action_id="account_select")))
 
         assert forwarded.get("hit") is True
         assert "hit" not in called, "the GitHub picker must not answer an accounts suggestion"
+
+    def test_a_permission_suggestion_forwards_to_the_general_handler(self, monkeypatch):
+        """The type-ahead permission picker reads the accounts table, so like ``account_select`` it is main's."""
+        import src.app_identity_boundary as boundary
+
+        forwarded = {}
+        monkeypatch.setattr(
+            boundary,
+            "_forward",
+            lambda event, token: forwarded.setdefault("hit", True) or {"statusCode": 200, "body": "{}"},
+        )
+        monkeypatch.setattr(boundary, "_get_signer", lambda: type("S", (), {"sign": staticmethod(lambda a: "t")})())
+        monkeypatch.setattr(boundary, "_config", lambda: {"SLACK_SIGNING_SECRET": SIGNING_SECRET})
+        _stub_boundary_deps(monkeypatch)
+
+        called = {}
+        monkeypatch.setattr(
+            "src.handlers.github_jit.handle_repository_options",
+            lambda ack, body, _deps=None, **_: called.setdefault("hit", True),
+        )
+
+        boundary.handle_slack_request(_slack_event(_block_suggestion_body(action_id="permission_select")))
+
+        assert forwarded.get("hit") is True
+        assert "hit" not in called
 
 
 class TestTheProviderScreenRoutesGithubToTheBoundary:
@@ -2199,6 +2266,379 @@ class TestTheProviderScreenRoutesGithubToTheBoundary:
         assert forwarded["event"]["body"] == event["body"], (
             "the general handler must receive the ORIGINAL signed body -- a reshaped one would not verify"
         )
+
+
+def test_the_boundary_forwards_the_tenant_step_to_main(monkeypatch):
+    from urllib.parse import urlencode
+
+    import src.app_identity_boundary as boundary
+
+    forwarded = []
+    monkeypatch.setattr(boundary, "_forward", lambda event, token: forwarded.append(event) or {"statusCode": 200})
+    monkeypatch.setattr(boundary, "_get_signer", lambda: type("S", (), {"sign": staticmethod(lambda a: "t")})())
+    monkeypatch.setattr(boundary, "_config", lambda: {"SLACK_SIGNING_SECRET": SIGNING_SECRET})
+    _stub_boundary_deps(monkeypatch)
+    payload = {
+        "type": "view_submission",
+        "team": {"id": WORKSPACE},
+        "user": {"id": "U_REQUESTER", "team_id": WORKSPACE},
+        "view": {
+            "id": "V1",
+            "callback_id": "provider_group_select_modal",
+            "private_metadata": json.dumps({"group": "group:azure"}),
+            "state": {
+                "values": {
+                    "provider_group_block": {"provider_group_select": {"selected_option": {"value": "azure-dev"}}}
+                }
+            },
+        },
+    }
+    event = _slack_event(urlencode({"payload": json.dumps(payload)}).encode())
+    boundary.handle_slack_request(event)
+    assert [item["body"] for item in forwarded] == [event["body"]]
+
+
+# ---------------------------------------------------------------------------
+# The second GitHub organization: the org step, the MAC-bound picker
+# ---------------------------------------------------------------------------
+
+ORG_A = "10000001"
+ORG_B = "100000002"
+ORG_KEY = b"k" * 32
+ORG_NOW = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
+PAUSED_COPY = (
+    "GitHub access requests for this organization are paused right now. Existing grants are "
+    "unaffected and will still expire and be revoked on schedule."
+)
+
+
+def _org_deps(*, orgs=("both",), catalogs=None):
+    """A real ``github_jit.Deps`` with the REAL minter and verifier on a fixed key and clock.
+
+    ``resolved`` records every resolver call, so a test can prove WHICH org's
+    identity snapshot was asked for."""
+    import types
+
+    from src.github_jit.models import VerifiedGitHubIdentity
+    from src.github_jit.org_config import GitHubOrganization, OrganizationConfig
+    from src.handlers import github_jit
+    from src.security.modal_metadata import mint_metadata, verify_metadata
+
+    members = [GitHubOrganization(ORG_A, "acmesecurity")]
+    if orgs == ("both",):
+        members.append(GitHubOrganization(ORG_B, "acme-playground"))
+    organizations = OrganizationConfig(tuple(members))
+    catalogs = catalogs or {
+        ORG_A: [("A1", "acmesecurity/alpha")],
+        ORG_B: [("B1", "acme-playground/beta")],
+    }
+    resolved: list[dict] = []
+
+    def _resolve(*, slack_user_id, organization_id):
+        resolved.append({"slack_user_id": slack_user_id, "organization_id": organization_id})
+        identity = VerifiedGitHubIdentity(
+            actor_id=slack_user_id, github_user_id="1234", github_login="alice", evidence_ref="saml:alice@example.com"
+        )
+        return github_jit.SlackRequesterResolution(identity=identity, corporate_email="alice@example.com")
+
+    def _read_catalog(*, organization_id):
+        rows = [
+            types.SimpleNamespace(repository_id=rid, name=name, writable=True)
+            for rid, name in catalogs[organization_id]
+        ]
+        return types.SimpleNamespace(repositories=tuple(rows))
+
+    def _verify(metadata, *, actor_id, view_id):
+        return verify_metadata(
+            metadata, key=ORG_KEY, actor_id=actor_id, view_id=view_id, now_epoch=int(ORG_NOW.timestamp())
+        )
+
+    deps = github_jit.Deps(
+        resolve_identity=_resolve,
+        read_catalog=_read_catalog,
+        load_inputs=None,
+        create_request=None,
+        post_confirmation=None,
+        read_entitlement=None,
+        read_prior=None,
+        organization_id=ORG_A,
+        organizations=organizations,
+        now=ORG_NOW,
+        mint_modal_metadata=functools.partial(mint_metadata, key=ORG_KEY),
+        verify_modal_metadata=_verify,
+    )
+    deps.resolved = resolved
+    return deps
+
+
+def _org_boundary(monkeypatch, deps, *, flag):
+    """Wire the boundary to ``deps``; ``flag`` sets the multi-org rollout variable."""
+    import src.app_identity_boundary as boundary
+    from src.handlers import github_jit
+
+    monkeypatch.setattr(boundary, "_config", lambda: {"SLACK_SIGNING_SECRET": SIGNING_SECRET})
+    monkeypatch.setattr(github_jit, "boundary_deps", lambda **_: deps)
+    monkeypatch.setenv(env_var_name("github_jit.multi_org_picker"), "true" if flag else "false")
+    return boundary
+
+
+def _org_select_body(value: str, *, user_id: str = "U_REQUESTER") -> bytes:
+    from urllib.parse import urlencode
+
+    payload = {
+        "type": "view_submission",
+        "team": {"id": WORKSPACE},
+        "user": {"id": user_id, "team_id": WORKSPACE},
+        "trigger_id": "TRIGGER-ORG",
+        "view": {
+            "id": "V0",
+            "callback_id": "github_org_select_modal",
+            "private_metadata": "",
+            "state": {"values": {"github_org_block": {"github_org_select": {"selected_option": {"value": value}}}}},
+        },
+    }
+    return urlencode({"payload": json.dumps(payload)}).encode()
+
+
+def _minted_org_blob(*, org: str, actor: str = "U_REQUESTER", view_id: str = "V9") -> dict:
+    from src.security.modal_metadata import mint_metadata
+
+    return mint_metadata(
+        key=ORG_KEY,
+        organization_id=org,
+        shown_subject={"github_user_id": "1234", "github_login": "alice"},
+        actor_id=actor,
+        view_id=view_id,
+        issued_at=int(ORG_NOW.timestamp()),
+    )
+
+
+def _picker_event(metadata, *, user_id: str = "U_REQUESTER", view_id: str = "V9", value: str = "") -> dict:
+    from urllib.parse import urlencode
+
+    view = {"id": view_id, "callback_id": "details_submit_modal"}
+    if metadata is not None:
+        view["private_metadata"] = metadata if isinstance(metadata, str) else json.dumps(metadata)
+    payload = {
+        "type": "block_suggestion",
+        "team": {"id": WORKSPACE},
+        "user": {"id": user_id, "team_id": WORKSPACE},
+        "action_id": "repository_select",
+        "block_id": "repository_block",
+        "value": value,
+        "view": view,
+    }
+    return _slack_event(urlencode({"payload": json.dumps(payload)}).encode())
+
+
+def _option_values(response) -> list[str]:
+    assert response["statusCode"] == 200
+    return [option["value"] for option in json.loads(response["body"])["options"]]
+
+
+class TestOneOrgAndFlagOffAreByteIdentical:
+    def test_one_org_provider_selection_is_byte_identical_to_the_previous_release(self, monkeypatch):
+        from tests.security.github_provider_selection_golden import ONE_ORG_PROVIDER_SELECTION_BODY
+
+        boundary = _org_boundary(monkeypatch, _org_deps(orgs=("one",)), flag=True)
+
+        response = boundary.handle_slack_request(_slack_event(_system_select_body()))
+
+        assert response["body"] == ONE_ORG_PROVIDER_SELECTION_BODY
+
+    def test_flag_off_two_orgs_skip_the_org_step(self, monkeypatch):
+        from tests.security.github_provider_selection_golden import ONE_ORG_PROVIDER_SELECTION_BODY
+
+        deps = _org_deps()
+        boundary = _org_boundary(monkeypatch, deps, flag=False)
+
+        response = boundary.handle_slack_request(_slack_event(_system_select_body()))
+
+        assert response["body"] == ONE_ORG_PROVIDER_SELECTION_BODY
+        assert deps.resolved == [{"slack_user_id": "U_REQUESTER", "organization_id": ORG_A}]
+
+    def test_a_form_minted_by_the_previous_release_still_serves_the_picker(self, monkeypatch):
+        """The blob inside the golden was minted before this release: same key, same ``org``."""
+        from tests.security.github_provider_selection_golden import ONE_ORG_PROVIDER_SELECTION_BODY
+
+        old_blob = json.loads(json.loads(ONE_ORG_PROVIDER_SELECTION_BODY)["view"]["private_metadata"])
+        boundary = _org_boundary(monkeypatch, _org_deps(), flag=False)
+
+        response = boundary.handle_slack_request(_picker_event(old_blob, view_id="V0"))
+
+        assert _option_values(response) == ["A1"]
+
+
+class TestTheOrgStep:
+    def test_flag_on_two_orgs_shows_the_org_view(self, monkeypatch):
+        boundary = _org_boundary(monkeypatch, _org_deps(), flag=True)
+
+        response = boundary.handle_slack_request(_slack_event(_system_select_body()))
+
+        document = json.loads(response["body"])
+        assert document["response_action"] == "update"
+        assert document["view"]["callback_id"] == "github_org_select_modal"
+        options = document["view"]["blocks"][0]["element"]["options"]
+        assert [o["value"] for o in options] == [ORG_A, ORG_B]
+
+    def test_flag_on_one_org_skips_the_org_step(self, monkeypatch):
+        boundary = _org_boundary(monkeypatch, _org_deps(orgs=("one",)), flag=True)
+
+        response = boundary.handle_slack_request(_slack_event(_system_select_body()))
+
+        assert json.loads(response["body"])["view"]["callback_id"] == "details_submit_modal"
+
+    def test_the_org_submission_is_routed_to_the_boundary_and_not_classified_github_jit(self, monkeypatch):
+        boundary = _org_boundary(monkeypatch, _org_deps(), flag=True)
+        forwarded = {}
+        monkeypatch.setattr(boundary, "_forward", lambda event, token: forwarded.setdefault("hit", True) or {})
+        event = _slack_event(_org_select_body(ORG_B))
+
+        assertion = slack_ingress.assert_slack_request(event, signing_secret=SIGNING_SECRET, now=datetime.now(UTC))
+        response = boundary.handle_slack_request(event)
+
+        assert assertion.is_github_jit is False
+        assert "hit" not in forwarded, "the org submission must be answered here, not forwarded"
+        assert json.loads(response["body"])["view"]["callback_id"] == "details_submit_modal"
+
+    def test_choosing_an_org_resolves_identity_in_that_org_and_macs_that_org(self, monkeypatch):
+        deps = _org_deps()
+        boundary = _org_boundary(monkeypatch, deps, flag=True)
+
+        response = boundary.handle_slack_request(_slack_event(_org_select_body(ORG_B)))
+
+        view = json.loads(response["body"])["view"]
+        assert deps.resolved == [{"slack_user_id": "U_REQUESTER", "organization_id": ORG_B}]
+        assert json.loads(view["private_metadata"])["organization_id"] == ORG_B
+
+    def test_the_actor_of_the_org_step_comes_from_the_assertion(self, monkeypatch):
+        from src.security.slack_ingress import SlackAssertion
+
+        deps = _org_deps()
+        boundary = _org_boundary(monkeypatch, deps, flag=True)
+        monkeypatch.setattr(
+            "src.security.slack_ingress.assert_slack_request",
+            lambda event, **kwargs: SlackAssertion(
+                actor_id="U_ASSERTED",
+                workspace_id=WORKSPACE,
+                body_sha256="0" * 64,
+                signed_at=int(time.time()),
+                is_github_jit=False,
+                action_id=None,
+            ),
+        )
+
+        boundary.handle_slack_request(_slack_event(_org_select_body(ORG_B, user_id="U_MALICE")))
+
+        assert deps.resolved[0]["slack_user_id"] == "U_ASSERTED"
+
+    def test_an_org_value_outside_the_list_is_refused(self, monkeypatch):
+        deps = _org_deps()
+        boundary = _org_boundary(monkeypatch, deps, flag=True)
+
+        response = boundary.handle_slack_request(_slack_event(_org_select_body("4242")))
+
+        assert boundary.GITHUB_FORM_STALE_MESSAGE in response["body"]
+        assert deps.resolved == []
+
+    def test_the_org_view_with_the_flag_off_is_refused(self, monkeypatch):
+        """A stale view opened before a kill."""
+        deps = _org_deps()
+        boundary = _org_boundary(monkeypatch, deps, flag=False)
+
+        response = boundary.handle_slack_request(_slack_event(_org_select_body(ORG_B)))
+
+        assert PAUSED_COPY in response["body"]
+        assert deps.resolved == []
+
+    def test_a_malformed_org_submission_is_refused(self, monkeypatch):
+        deps = _org_deps()
+        boundary = _org_boundary(monkeypatch, deps, flag=True)
+        body = _org_select_body(ORG_B).replace(b"%22github_org_select%22", b"%22somethingelse%22")
+
+        response = boundary.handle_slack_request(_slack_event(body))
+
+        assert boundary.GITHUB_FORM_STALE_MESSAGE in response["body"]
+        assert deps.resolved == []
+
+
+def test_the_boundarys_org_step_ids_match_the_handlers():
+    """The classifier keys on literals defined here; the view that carries them is built in
+    the handler. A rename on one side would silently unroute the org step."""
+    import src.app_identity_boundary as boundary
+    from src.handlers import github_jit
+
+    assert boundary.GITHUB_ORG_SELECT_CALLBACK_ID == github_jit.GITHUB_ORG_SELECT_CALLBACK_ID
+    assert boundary.GITHUB_ORG_BLOCK_ID == github_jit.GITHUB_ORG_BLOCK_ID
+    assert boundary.GITHUB_ORG_ACTION_ID == github_jit.GITHUB_ORG_ACTION_ID
+    view = github_jit.build_org_select_view(_org_deps().organizations)
+    assert view["callback_id"] == boundary.GITHUB_ORG_SELECT_CALLBACK_ID
+    assert view["blocks"][0]["block_id"] == boundary.GITHUB_ORG_BLOCK_ID
+    assert view["blocks"][0]["element"]["action_id"] == boundary.GITHUB_ORG_ACTION_ID
+
+
+class TestTheMacBoundPickerAtTheBoundary:
+    def test_the_picker_serves_only_the_macd_orgs_catalog(self, monkeypatch):
+        boundary = _org_boundary(monkeypatch, _org_deps(), flag=True)
+
+        a = boundary.handle_slack_request(_picker_event(_minted_org_blob(org=ORG_A)))
+        b = boundary.handle_slack_request(_picker_event(_minted_org_blob(org=ORG_B)))
+
+        assert _option_values(a) == ["A1"]
+        assert _option_values(b) == ["B1"]
+
+    def test_a_mac_for_org_a_never_serves_org_bs_repositories(self, monkeypatch):
+        boundary = _org_boundary(monkeypatch, _org_deps(), flag=True)
+        edited = {**_minted_org_blob(org=ORG_A), "organization_id": ORG_B}
+
+        assert _option_values(boundary.handle_slack_request(_picker_event(edited))) == []
+
+    @pytest.mark.parametrize("metadata", [None, "", "{not json", "[]", {"cloud_provider": "github"}])
+    def test_a_missing_or_bad_mac_returns_an_empty_list(self, monkeypatch, metadata):
+        boundary = _org_boundary(monkeypatch, _org_deps(), flag=True)
+
+        assert _option_values(boundary.handle_slack_request(_picker_event(metadata))) == []
+
+    def test_a_non_primary_mac_with_the_flag_off_returns_an_empty_list(self, monkeypatch):
+        boundary = _org_boundary(monkeypatch, _org_deps(), flag=False)
+
+        response = boundary.handle_slack_request(_picker_event(_minted_org_blob(org=ORG_B)))
+
+        assert _option_values(response) == []
+
+    def test_the_primary_org_is_served_with_the_flag_off(self, monkeypatch):
+        boundary = _org_boundary(monkeypatch, _org_deps(), flag=False)
+
+        response = boundary.handle_slack_request(_picker_event(_minted_org_blob(org=ORG_A)))
+
+        assert _option_values(response) == ["A1"]
+
+    def test_the_picker_binds_the_assertions_actor_not_the_bodys(self, monkeypatch):
+        """Metadata minted for U_MALICE must not serve a request the assertion says is U_ASSERTED."""
+        from src.security.slack_ingress import SlackAssertion
+
+        boundary = _org_boundary(monkeypatch, _org_deps(), flag=True)
+        monkeypatch.setattr(
+            "src.security.slack_ingress.assert_slack_request",
+            lambda event, **kwargs: SlackAssertion(
+                actor_id="U_ASSERTED",
+                workspace_id=WORKSPACE,
+                body_sha256="0" * 64,
+                signed_at=int(time.time()),
+                is_github_jit=False,
+                action_id=None,
+            ),
+        )
+
+        refused = boundary.handle_slack_request(
+            _picker_event(_minted_org_blob(org=ORG_A, actor="U_MALICE"), user_id="U_MALICE")
+        )
+        served = boundary.handle_slack_request(
+            _picker_event(_minted_org_blob(org=ORG_A, actor="U_ASSERTED"), user_id="U_MALICE")
+        )
+
+        assert _option_values(refused) == []
+        assert _option_values(served) == ["A1"]
 
 
 def test_the_boundary_constants_match_the_registrations_in_app_py():
@@ -3012,7 +3452,7 @@ def _set_followup_env(monkeypatch):
     monkeypatch.setenv("POLICY_AUTHORITY_TABLE", "gh-policy")
     monkeypatch.setenv("PROTECTED_MESSAGES_TABLE", "gh-protected-messages")
     monkeypatch.setenv("GITHUB_ENTITLEMENTS_TABLE", "gh-entitlements")
-    monkeypatch.setenv("GITHUB_ORGANIZATION_ID", "4242")
+    monkeypatch.setenv("GITHUB_ORGANIZATIONS", "4242:acmesecurity")
     monkeypatch.setenv("GITHUB_CATALOG_TABLE", "gh-catalog")
     monkeypatch.setenv("GITHUB_AUTHORITY_FUNCTION_NAME", "cloud-access-bot-github-authority")
 
@@ -3321,14 +3761,16 @@ def test_the_followup_repository_name_closure_is_the_boundary_deps_point_reader(
 
     def _spy_boundary_deps():
         deps = real_boundary_deps()
-        return dataclasses.replace(deps, read_repository_name=lambda repository_id: f"name-for-{repository_id}")
+        return dataclasses.replace(
+            deps, read_repository_name=lambda repository_id, *, organization_id: f"name-for-{repository_id}"
+        )
 
     monkeypatch.setattr(github_jit, "boundary_deps", _spy_boundary_deps)
 
     boundary.lambda_handler({"action": "github_jit_followup", "intent_id": "intent-followup-repo"}, None)
 
     deps = captured["deps"]
-    assert deps.repository_name("840000002") == "name-for-840000002"
+    assert deps.repository_name("900000019", organization_id="1") == "name-for-900000019"
 
 
 def test_a_followup_exception_propagates_so_the_async_retry_re_drives_f(monkeypatch):
@@ -3704,7 +4146,6 @@ class TestTheSubmitPathIsBoundedByTheIngressDeadline:
 
         from src.handlers import github_jit
         from tests.security.test_github_submit_on_create import (
-            ORG_ID,
             created_intent_ids,
             signed_submit,
             submit_deps,
@@ -3729,7 +4170,7 @@ class TestTheSubmitPathIsBoundedByTheIngressDeadline:
         def _deps(*, deadline=None):
             return dataclasses.replace(
                 submit_deps(backend, requires_human=False),
-                resolve_identity=github_jit._production_identity_resolver(object(), ORG_ID, deadline=deadline),
+                resolve_identity=github_jit._production_identity_resolver(object(), deadline=deadline),
             )
 
         monkeypatch.setattr(github_jit, "boundary_deps", _deps)
@@ -3810,3 +4251,74 @@ def test_slack_url_verification_stays_at_signed_boundary(encoded, signed, challe
         assert json.loads(response["body"]) == {"challenge": "probe"}
     else:
         assert "probe" not in response["body"]
+
+
+def test_the_followup_lookup_gateway_has_no_retry_handlers_and_the_configured_timeout(monkeypatch):
+    """Task 14b item 1: the result-DM email lookup gets its own client (no resend, bounded timeout)."""
+    import slack_sdk
+
+    import src.app_identity_boundary as boundary
+    from src.security.deadline import SLACK_EMAIL_LOOKUP_TIMEOUT_SECONDS
+
+    _set_followup_env(monkeypatch)
+    built = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            built.append(kwargs)
+
+        def api_call(self, *a, **k):
+            return {}
+
+    monkeypatch.setattr(slack_sdk, "WebClient", FakeClient)
+    monkeypatch.setattr(boundary, "_config", lambda: {"SLACK_BOT_TOKEN": "x", "SLACK_SIGNING_SECRET": "s"})
+
+    deps = boundary._followup_deps()
+    built.clear()
+    gateway = deps.lookup_gateway()
+
+    assert gateway is not None
+    (kwargs,) = built
+    assert kwargs["retry_handlers"] == []
+    assert SLACK_EMAIL_LOOKUP_TIMEOUT_SECONDS - 0.5 < kwargs["timeout"] <= SLACK_EMAIL_LOOKUP_TIMEOUT_SECONDS
+
+
+def test_the_approver_sees_the_plain_refusal(monkeypatch):
+    """A signed approve click on a stored request of another kind: the clicker is told, nothing else happens."""
+    from unittest import mock
+
+    import src.app_identity_boundary as boundary
+    from src.github_jit.authority_store import UnsupportedTargetKind
+    from src.security.deadline import Deadline
+
+    monkeypatch.setenv("SLACK_WORKSPACE_ID", WORKSPACE)
+    authority_store = mock.MagicMock()
+    authority_store.read_intent_for_action.side_effect = UnsupportedTargetKind("INT-1", "team")
+    stores = {
+        "authority_store": authority_store,
+        "replay_store": mock.MagicMock(),
+        "policy_authority": mock.MagicMock(),
+    }
+    ack_gateway = mock.MagicMock()
+
+    with (
+        mock.patch.object(boundary, "_config", return_value={"SLACK_SIGNING_SECRET": SIGNING_SECRET}),
+        mock.patch.object(boundary, "_get_decision_stores", return_value=stores),
+        mock.patch.object(boundary, "_get_ack_verify_gateway", return_value=_AcceptingGateway()),
+        mock.patch.object(boundary, "_ack_gateway", return_value=ack_gateway),
+        mock.patch.object(boundary, "_invoke_followup") as followup,
+        mock.patch.object(boundary, "_invoke_authority_if_budget_allows") as authority,
+    ):
+        # A frozen clock, so a slow runner cannot spend the handler budget before the refusal.
+        result = boundary.handle_slack_request(
+            _slack_event(_interaction_body(action_id="github_jit_approve")),
+            deadline=Deadline.start(0.0, clock=lambda: 0.0),
+        )
+
+    assert result == {"statusCode": 200, "body": "", "headers": {}}
+    (method, args), _ = ack_gateway.call.call_args
+    assert ack_gateway.call.call_count == 1
+    assert method == "chat.postEphemeral"
+    assert args["text"] == "This request can't be decided right now. Nothing was recorded. Please try again later."
+    followup.assert_not_called()
+    authority.assert_not_called()

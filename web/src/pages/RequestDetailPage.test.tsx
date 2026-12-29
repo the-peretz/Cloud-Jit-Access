@@ -4,7 +4,8 @@ import { Route, Routes } from "react-router";
 import { renderApp } from "../test/render";
 import { CONTROL_SELECTOR, controlName, expectOnlyReadOnlyControls } from "../test/readOnly";
 import { server } from "../mocks/server";
-import { API_BASE } from "../mocks/handlers";
+import { API_BASE, setMockIdentity } from "../mocks/handlers";
+import { ME_USER, REQUESTS, meWithPermissions } from "../mocks/data";
 import { RequestDetailPage } from "./RequestDetailPage";
 
 // MSW is not started globally (src/test/setup.ts is jest-dom + cleanup only).
@@ -118,6 +119,23 @@ describe("RequestDetailPage", () => {
       "href",
       "/requests",
     );
+  });
+
+  it("labels a failed request’s reason 'Why it failed'", async () => {
+    const record = {
+      ...REQUESTS[0],
+      status: "failed",
+      denial_reason: "You have no account in Dev.",
+    };
+    server.use(
+      http.get(`${API_BASE}/v1/requests/:id`, () =>
+        HttpResponse.json({ request: record, audit_timeline: [] }),
+      ),
+    );
+    renderDetail(record.request_id);
+    expect(await screen.findByText(record.denial_reason)).toBeInTheDocument();
+    expect(screen.getByText("Why it failed")).toBeInTheDocument();
+    expect(screen.queryByText("Denial reason")).not.toBeInTheDocument();
   });
 
   it("shows a denial reason only when the request carries one", async () => {
@@ -464,5 +482,20 @@ describe("RequestDetailPage", () => {
       await vi.advanceTimersByTimeAsync(30_000);
       expect(calls).toBe(2);
     });
+  });
+});
+
+describe("RequestDetailPage as a view-only role holder", () => {
+  afterEach(() => setMockIdentity(ME_USER));
+  it("shows the request with no action buttons", async () => {
+    setMockIdentity(meWithPermissions({ requests: "read" }));
+    renderApp(
+      <Routes>
+        <Route path="requests/:id" element={<RequestDetailPage />} />
+      </Routes>,
+      { route: "/requests/r-1001" },
+    );
+    expect(await screen.findByText("Investigating alert 44")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /approve|deny|revoke/i })).not.toBeInTheDocument();
   });
 });

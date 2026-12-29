@@ -45,9 +45,10 @@ from moto import mock_aws
 from src import app_github_reconcile
 from src.github_jit import pending as pending_mod
 from src.github_jit.authority_store import AuthorityStore
-from src.github_jit.catalog import CatalogStore
+from src.github_jit.catalog import CatalogStore, SnapshotLayout
 from src.github_jit.entitlement_store import EntitlementStore
 from src.github_jit.models import VerifiedGitHubIdentity
+from src.github_jit.org_config import GitHubOrganization, OrganizationConfig
 from src.security.deadline import HANDLER_BUDGET_SECONDS, Deadline
 from src.security.evidence import intent_digest
 from src.security.protected_messages import ProtectedMessageStore
@@ -370,8 +371,7 @@ class Flow:
         mp.setenv("GITHUB_AUTHORITY_TABLE", AUTHORITY_TABLE)
         mp.setenv("GITHUB_AUTHORITY_AUDIT_TABLE", AUDIT_TABLE)
         mp.setenv("EVIDENCE_REPLAY_TABLE", REPLAY_TABLE)
-        mp.setenv("GITHUB_ORGANIZATION_LOGIN", ORG_LOGIN)
-        mp.setenv("GITHUB_ORGANIZATION_ID", ORG_ID)
+        mp.setenv("GITHUB_ORGANIZATIONS", f"{ORG_ID}:{ORG_LOGIN}")
         mp.setenv("GITHUB_REVOKE_QUEUE_ARN", REVOKE_QUEUE_ARN)
         mp.setenv("GITHUB_EXPIRY_SCHEDULER_ROLE_ARN", SCHEDULER_ROLE_ARN)
         mp.setenv("GITHUB_GRANT_BROKER_FUNCTION_NAME", GRANT_BROKER)
@@ -393,7 +393,7 @@ class Flow:
         own 10-minute push-out, which the drain cap would catch as a hang
         rather than explain."""
         self.policy_store.put(
-            "github_installation",
+            f"github_installation#{ORG_ID}",
             {"organization_id": ORG_ID, "installation_id": INSTALLATION_ID},
             expected_version=None,
             updated_by="test-fixture",
@@ -557,7 +557,8 @@ class Flow:
                 "lambda_client": self.broker_lane,
                 "scheduler_client": boto3.client("scheduler", region_name="us-east-1"),
                 "broker_function_name": GRANT_BROKER,
-                "organization_login": ORG_LOGIN,
+                "organization_logins": {ORG_ID: ORG_LOGIN},
+                "admit_organization": lambda org: None if org == ORG_ID else "organization_not_configured",
                 "revoke_queue_arn": REVOKE_QUEUE_ARN,
                 "scheduler_role_arn": SCHEDULER_ROLE_ARN,
                 "opener": self.grant_opener,
@@ -626,9 +627,10 @@ class Flow:
             ((CATALOG_POINTER_SK, repositories), (IDENTITY_POINTER_SK, identities))
         ):
             generation = self.catalog.next_generation(now=self.now) + offset + (publications * 10)
-            assert self.catalog.stage_items(items=[r.to_item(generation=generation) for r in records])
+            layout = SnapshotLayout(ORG_ID)
+            assert self.catalog.stage_items(items=[r.to_item(layout=layout, generation=generation) for r in records])
             assert self.catalog.publish_pointer(
-                kind=kind, generation=generation, item_count=len(records), organization_id=ORG_ID, published_at=self.now
+                layout=layout, kind=kind, generation=generation, item_count=len(records), published_at=self.now
             )
 
     def create_request(self, *, requires_human: bool) -> None:
@@ -689,7 +691,7 @@ class Flow:
         if self._real_minter is None:
             self._real_minter = self._production_boundary_deps().mint_modal_metadata
 
-        def _resolve(*, slack_user_id):
+        def _resolve(*, slack_user_id, organization_id):
             identity = VerifiedGitHubIdentity(
                 actor_id=slack_user_id,
                 github_user_id=GH_USER_ID,
@@ -709,10 +711,14 @@ class Flow:
             read_entitlement=handlers._production_entitlement_reader("us-east-1"),
             read_prior=None,
             organization_id=ORG_ID,
+            organizations=OrganizationConfig((GitHubOrganization(ORG_ID, ORG_LOGIN),)),
             now=datetime.now(UTC),
             read_approval_channel=lambda: APPROVAL_CHANNEL,
-            read_repository_name=lambda _id: REPO_NAME,
+            read_repository_name=lambda _id, *, organization_id: REPO_NAME,
             mint_modal_metadata=self._real_minter,
+            repository_in_catalog=lambda *, organization_id, repository_id: (
+                (organization_id, repository_id) == (ORG_ID, REPO_ID)
+            ),
         )
 
     def _signed_view_submission(self, document: dict) -> dict:

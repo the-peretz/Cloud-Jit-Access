@@ -13,10 +13,12 @@ resource "aws_lambda_function" "api" {
   package_type  = "Image"
   # PLAN 3 TASK 8: the terraform-owned digest, not `:latest`. Same shape as
   # agent_vend/grant_worker/revoke -- see the null-digest precondition below.
-  image_uri                      = "${aws_ecr_repository.app.repository_url}@${var.image_digest}"
-  timeout                        = 29 # API Gateway HTTP API caps integration timeout at 30s
-  memory_size                    = 1024
-  reserved_concurrent_executions = 35
+  image_uri   = "${aws_ecr_repository.app.repository_url}@${var.image_digest}"
+  timeout     = 29 # API Gateway HTTP API caps integration timeout at 30s
+  memory_size = 1024
+  # Leave room for cold starts and overlapping versions during a traffic
+  # shift. Provisioned concurrency comes out of this reservation.
+  reserved_concurrent_executions = 60
 
   image_config {
     command = ["src.api.handler.lambda_handler"]
@@ -153,10 +155,16 @@ resource "aws_lambda_function" "api" {
       FLAG_PROVIDER_AWS_GOV                       = tostring(var.flag_provider_aws_gov)
       FLAG_PROVIDER_OCI                           = tostring(var.flag_provider_oci)
       FLAG_PROVIDER_GCP                           = tostring(var.flag_provider_gcp)
+      AZURE_TENANT_IDS                            = local.azure_tenant_ids
+      AZURE_SOURCE_DOMAINS                        = join(",", sort(tolist(var.azure_source_domains)))
+      FLAG_PROVIDER_AZURE_PRIMARY                 = tostring(var.flag_provider_azure_primary)
+      FLAG_PROVIDER_AZURE_DEV                     = tostring(var.flag_provider_azure_dev)
+      FLAG_PROVIDER_AZURE_RESEARCH                = tostring(var.flag_provider_azure_research)
       FLAG_REQUESTS_REPLACE_AUTOMATED_PENDING     = tostring(var.flag_requests_replace_automated_pending)
       FLAG_REQUESTS_REFUSE_RECENT_IDENTICAL_GRANT = tostring(var.flag_requests_refuse_recent_identical_grant)
       FLAG_REVOKE_TENCENT_ABSENT_CODES            = tostring(var.flag_revoke_tencent_absent_codes)
       FLAG_REVOKE_ALICLOUD_EXACT_ABSENT_CODES     = tostring(var.flag_revoke_alicloud_exact_absent_codes)
+      FLAG_REVOKE_AWS_CONFIRM_DELETION            = tostring(var.flag_revoke_aws_confirm_deletion)
       FLAG_GRANTS_KEEP_SCHEDULE_ON_DECLINE        = tostring(var.flag_grants_keep_schedule_on_decline)
       FLAG_GRANTS_CREATE_CONFLICT_RETRY           = tostring(var.flag_grants_create_conflict_retry)
       FLAG_GRANTS_REFUSE_PERMANENT_ROLES          = tostring(var.flag_grants_refuse_permanent_roles)
@@ -211,8 +219,9 @@ resource "aws_lambda_alias" "api_live" {
 }
 
 resource "aws_lambda_provisioned_concurrency_config" "api_version" {
-  function_name                     = aws_lambda_function.api.function_name
-  qualifier                         = aws_lambda_function.api.version
+  function_name = aws_lambda_function.api.function_name
+  qualifier     = aws_lambda_function.api.version
+  # During a release the reservation must cover two provisioned versions.
   provisioned_concurrent_executions = var.api_provisioned_concurrency
   skip_destroy                      = true
 }
@@ -295,8 +304,8 @@ resource "aws_apigatewayv2_stage" "api_v1_default" {
   # the burst value the effective ceiling and the rate value dead config. AWS's
   # own defaults keep the same ordering.
   default_route_settings {
-    throttling_burst_limit = 100
-    throttling_rate_limit  = 50
+    throttling_burst_limit = 200
+    throttling_rate_limit  = 100
   }
 
   # The anonymous OAuth surface: register/token/revoke are also app-side

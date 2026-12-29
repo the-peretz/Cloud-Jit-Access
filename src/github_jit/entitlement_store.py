@@ -51,6 +51,7 @@ import dataclasses
 import enum
 import hashlib
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -68,6 +69,11 @@ from src.github_jit.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: The in-flight scan is a full-table filtered Scan, so its cost grows with the
+#: table, not with the matches. A quarter of the reconcile function's 240 s
+#: timeout is where it starts to matter.
+IN_FLIGHT_SCAN_SLOW_SECONDS = 60.0
 
 #: The only states in which a provider call may still be in flight, and so
 #: the only ones that block a new operation for the same entitlement. Notably
@@ -91,6 +97,9 @@ _OPERATION_SK = "OPERATION"
 _IMPORT_AUDIT_SK = "IMPORT_AUDIT"
 _GRANT_SK_PREFIX = "GRANT#"
 _NONCE_SK_PREFIX = "NONCE#"
+
+#: One audit row per unfreeze, written in the same transaction as the clear.
+_UNFREEZE_SK_PREFIX = "UNFREEZE#"
 
 #: TASK 16. THE EXPIRY RESERVATION: the row that makes "we can always take it
 #: back" true BEFORE any GitHub write happens. Its own item type, deliberately
@@ -221,6 +230,20 @@ class OperationNotFound(EntitlementStoreError):
     """No operation row exists for that entitlement."""
 
 
+class GrantStillInForce(EntitlementStoreError):
+    """``unfreeze_entitlement`` refused: a grant of this entitlement is not
+    revoked, or its row cannot be read. The live role may be the bot's own
+    temporary one, and saving it as the baseline would make it permanent.
+    """
+
+
+class StaleObservation(EntitlementStoreError):
+    """``unfreeze_entitlement`` refused: GitHub was not read after the
+    operation last changed (or the reading is dated in the future), so it may
+    show a role that has since been taken back.
+    """
+
+
 class GrantAdmissionRefused(EntitlementStoreError):
     """TASK 19. A NEW GRANT was refused for a reason that has nothing to do
     with serialization: the entitlement is not in a fit state to take on more
@@ -244,9 +267,10 @@ class EntitlementFrozen(GrantAdmissionRefused):
     grants for the entitlement and enter urgent manual reconciliation instead
     of clobbering another administrator's change."
 
-    Cleared only by Task 20's protected ``resolve_review`` action -- never by
-    the passage of time and never by a worker, because nothing automated can
-    establish that a human's out-of-band change was understood.
+    Cleared only by ``EntitlementStore.unfreeze_entitlement``, called by
+    ``scripts/github_jit_unfreeze.py`` -- never by the passage of time and
+    never by a worker, because nothing automated can establish that a human's
+    out-of-band change was understood.
     """
 
 
@@ -377,6 +401,10 @@ class StoredOperation:
     #: worker's lease (see ``record_refusal_reason``). Defaulted and read with
     #: ``.get`` so every pre-Task-8 row reads as ``None`` rather than raising.
     resolution_reason: str | None = None
+    #: Why and when new grants were last suspended. Kept after an unfreeze as
+    #: history; ``frozen_at`` is what tells one freeze from the next.
+    frozen_reason: str | None = None
+    frozen_at: datetime | None = None
 
 
 #: How long an in-flight operation may sit WITHOUT A LIVE LEASE before the
@@ -965,7 +993,7 @@ class EntitlementStore:
         provably issued no call (outcome NOT_ATTEMPTED): synthesising a grant
         there would manufacture cleanup for access that never existed.
         """
-        from src.github_jit.revoke import revoke_operation_nonce
+        from src.github_jit.operation_ids import revoke_operation_nonce
 
         nonce = revoke_operation_nonce(grant_id)
         operation_id = f"op_{nonce}"
@@ -1328,9 +1356,9 @@ class EntitlementStore:
         than convenient: ``_start_next_operation`` reuses this row with an
         UPDATE whose SET/REMOVE lists never name ``frozen``, and
         ``advance_generation`` likewise -- so the flag survives every
-        subsequent operation. Nothing in this module clears it; only Task
-        20's protected ``resolve_review`` may, because no automated actor can
-        establish that a human's out-of-band change was understood.
+        subsequent operation. Only ``unfreeze_entitlement``, called by
+        ``scripts/github_jit_unfreeze.py``, clears it, because no automated
+        actor can establish that a human's out-of-band change was understood.
 
         The generation is NOT advanced. This does not resolve or move the
         operation -- it records a fact about the entitlement -- and bumping
@@ -1365,6 +1393,187 @@ class EntitlementStore:
             reason,
         )
         return self._deserialize_operation(response["Attributes"])
+
+    def unfreeze_entitlement(
+        self,
+        entitlement_key: str,
+        *,
+        operation: StoredOperation,
+        stored_baseline: DirectBaseline,
+        observed_baseline: DirectBaseline,
+        unfreeze_id: str,
+        actor: str,
+        reason: str,
+        now: datetime,
+    ) -> StoredOperation:
+        """Clear a freeze, re-record the direct baseline and audit both, in ONE
+        transaction. An operator's action: no Lambda calls this.
+
+        REQUIRED ORDER: read the operation, then read GitHub, then call this.
+        ``observed_baseline`` must be dated after ``operation.updated_at`` and
+        not after ``now`` (``StaleObservation``), or a role read while a grant
+        was live could be saved after its revoke. This catches misuse; it is
+        not proof. ``updated_at`` is the writer's own ``now``, which a worker
+        takes when it starts, so it can precede the GitHub change it records.
+
+        ``operation`` and ``stored_baseline`` are what the operator was shown.
+        The write is refused if either has moved: a different generation or
+        freeze, an operation that is not terminal (``StaleGeneration``), or a
+        baseline with another state or observation time (``BaselineConflict``).
+        A freeze alone does not advance the generation, hence ``frozen_at``.
+
+        EVERY GRANT MUST BE REVOKED (``GrantStillInForce``). A terminal
+        operation can sit beside an earlier grant that is still unrevoked, and
+        the observed role is then the bot's own temporary one. A grant past
+        its deadline counts until it is revoked.
+
+        That read needs no condition in the transaction:
+        ``record_active_grant`` and ``hand_off_to_revocation`` are the only
+        writes that create a grant row or make a revoked one active again, and
+        both move the generation in the same transaction.
+
+        Returns ``operation`` with ``frozen`` cleared, which the conditions
+        prove is the stored row: a read after the commit could only fail.
+
+        ``generation`` and ``updated_at`` are left alone: nothing is in flight
+        to fence. ``frozen_reason`` and ``frozen_at`` stay as history.
+        ``INCIDENT#`` rows are keyed by grant or operation id, so a later
+        freeze still pages.
+        """
+        if not (stored_baseline.known and observed_baseline.known):
+            raise ValueError("baseline_unresolved")
+        if not (actor.strip() and reason.strip()):
+            raise ValueError("actor_and_reason_required")
+        if not operation.updated_at < observed_baseline.observed_at <= now:
+            raise StaleObservation(
+                f"GitHub was read at {_isoformat(observed_baseline.observed_at)}; it must be after the last change "
+                f"to {entitlement_key} ({_isoformat(operation.updated_at)}) and not in the future; nothing was written"
+            )
+        self.refuse_unrevoked_grants(entitlement_key)
+
+        pk = self._pk(entitlement_key)
+        baseline_key = self._to_wire({"pk": pk, "sk": _BASELINE_SK})
+        baseline_unmoved = {
+            "ConditionExpression": "baseline_state = :old_state AND baseline_observed_at = :old_observed_at",
+            "ExpressionAttributeValues": self._to_wire(
+                {
+                    ":old_state": stored_baseline.state.value,
+                    ":old_observed_at": _isoformat(stored_baseline.observed_at),
+                }
+            ),
+        }
+        if (observed_baseline.state, observed_baseline._direct_role) == (
+            stored_baseline.state,
+            stored_baseline._direct_role,
+        ):
+            baseline_item = {"ConditionCheck": {"TableName": self._table_name, "Key": baseline_key, **baseline_unmoved}}
+        else:
+            baseline_item = {
+                "Put": {
+                    "TableName": self._table_name,
+                    "Item": self._to_wire(
+                        {
+                            "pk": pk,
+                            "sk": _BASELINE_SK,
+                            "entitlement_key": entitlement_key,
+                            **self._baseline_attributes(observed_baseline),
+                            "saved_at": _isoformat(now),
+                        }
+                    ),
+                    **baseline_unmoved,
+                }
+            }
+
+        frozen_at = None if operation.frozen_at is None else _isoformat(operation.frozen_at)
+        terminal = {f":terminal{index}": state for index, state in enumerate(sorted(s.value for s in TERMINAL_STATES))}
+        try:
+            self._client.transact_write_items(
+                TransactItems=[
+                    {
+                        "Update": {
+                            "TableName": self._table_name,
+                            "Key": self._to_wire({"pk": pk, "sk": _OPERATION_SK}),
+                            "UpdateExpression": "SET frozen = :false, unfrozen_at = :now, unfrozen_by = :actor",
+                            "ConditionExpression": (
+                                "generation = :seen AND frozen = :true AND frozen_at = :seen_frozen_at "
+                                f"AND #state IN ({', '.join(terminal)})"
+                            ),
+                            "ExpressionAttributeNames": {"#state": "state"},
+                            "ExpressionAttributeValues": self._to_wire(
+                                {
+                                    ":false": False,
+                                    ":true": True,
+                                    ":now": _isoformat(now),
+                                    ":actor": actor,
+                                    ":seen": operation.generation,
+                                    ":seen_frozen_at": frozen_at,
+                                    **terminal,
+                                }
+                            ),
+                        }
+                    },
+                    baseline_item,
+                    {
+                        "Put": {
+                            "TableName": self._table_name,
+                            "Item": self._to_wire(
+                                {
+                                    "pk": pk,
+                                    "sk": f"{_UNFREEZE_SK_PREFIX}{unfreeze_id}",
+                                    "entitlement_key": entitlement_key,
+                                    "actor": actor,
+                                    "reason": reason,
+                                    "recorded_at": _isoformat(now),
+                                    "generation": operation.generation,
+                                    "frozen_reason": operation.frozen_reason,
+                                    "frozen_at": frozen_at,
+                                    "previous_baseline": self._baseline_attributes(stored_baseline),
+                                    "observed_baseline": self._baseline_attributes(observed_baseline),
+                                }
+                            ),
+                            "ConditionExpression": "attribute_not_exists(pk)",
+                        }
+                    },
+                ]
+            )
+        except ClientError as error:
+            if not _is_transaction_cancelled(error):
+                raise
+            self._reraise_unexpected_cancellation(error)
+            if self._condition_failed_at(error, index=1):
+                raise BaselineConflict(
+                    f"the baseline for {entitlement_key} changed after it was read; nothing was written",
+                    stored=self.read_baseline_for_action(entitlement_key),
+                ) from error
+            raise StaleGeneration(
+                f"could not unfreeze {entitlement_key}: the operation or its freeze is no longer as read "
+                f"at generation {operation.generation}, or unfreeze id {unfreeze_id} is already used; "
+                "nothing was written"
+            ) from error
+        logger.warning(
+            "github_jit.entitlement.unfrozen entitlement_key=%s unfreeze_id=%s", entitlement_key, unfreeze_id
+        )
+        return dataclasses.replace(operation, frozen=False)
+
+    def refuse_unrevoked_grants(self, entitlement_key: str) -> None:
+        """Pass only if every grant row reads cleanly and is revoked.
+
+        Public because the operator's dry run applies the same rule.
+
+        ``revoked`` is checked on the raw item: ``_deserialize_grant`` coerces
+        it with ``bool``, which would read the string ``"false"`` as revoked.
+        """
+        for item in self._grant_items(entitlement_key):
+            try:
+                self._deserialize_grant(item)
+            except (KeyError, TypeError, ValueError, CorruptBaselineItem) as error:
+                raise GrantStillInForce(
+                    f"{entitlement_key} has an unreadable grant row {item['sk']}; nothing was written"
+                ) from error
+            if item["revoked"] is not True:
+                raise GrantStillInForce(
+                    f"{entitlement_key} still has an unrevoked grant {item['grant_id']}; nothing was written"
+                )
 
     def _refuse_grant_admission(self, entitlement_key: str, current: StoredOperation, now: datetime) -> None:
         """TASK 19. The two conditions under which an entitlement may not
@@ -1719,13 +1928,35 @@ class EntitlementStore:
             & Attr("state").is_in([state.value for state in sorted(_IN_FLIGHT_STATES, key=lambda s: s.value)]),
             "ProjectionExpression": "entitlement_key",
         }
+        started = time.monotonic()
+        pages = 0
+        scanned = 0
         while True:
             response = self._table.scan(**kwargs)
+            pages += 1
+            scanned += int(response.get("ScannedCount", 0))
             keys.extend(item["entitlement_key"] for item in response.get("Items", []))
             last_key = response.get("LastEvaluatedKey")
             if not last_key:
-                return keys
+                break
             kwargs["ExclusiveStartKey"] = last_key
+        seconds = time.monotonic() - started
+        logger.info(
+            "github_jit.reconcile.in_flight_scan pages=%d scanned=%d matched=%d seconds=%.1f",
+            pages,
+            scanned,
+            len(keys),
+            seconds,
+        )
+        if seconds >= IN_FLIGHT_SCAN_SLOW_SECONDS:
+            logger.warning(
+                "github_jit.reconcile.in_flight_scan_slow pages=%d scanned=%d matched=%d seconds=%.1f",
+                pages,
+                scanned,
+                len(keys),
+                seconds,
+            )
+        return keys
 
     def read_operation_for_action(self, entitlement_key: str) -> StoredOperation | None:
         """Strongly consistent read of the operation row -- the read every
@@ -2497,18 +2728,21 @@ class EntitlementStore:
         the maximum-role computation that decides what GitHub should hold
         must never run on eventually consistent data.
         """
-        grants: list[ManagedGrant] = []
+        return [self._deserialize_grant(item) for item in self._grant_items(entitlement_key)]
+
+    def _grant_items(self, entitlement_key: str) -> list[dict]:
+        """Every grant row, revoked and expired ones included, as stored."""
+        items: list[dict] = []
         kwargs: dict[str, Any] = {
             "KeyConditionExpression": Key("pk").eq(self._pk(entitlement_key)) & Key("sk").begins_with(_GRANT_SK_PREFIX),
             "ConsistentRead": True,
         }
         while True:
             response = self._table.query(**kwargs)
-            for item in response.get("Items", []):
-                grants.append(self._deserialize_grant(item))
+            items.extend(response.get("Items", []))
             last_key = response.get("LastEvaluatedKey")
             if not last_key:
-                return grants
+                return items
             kwargs["ExclusiveStartKey"] = last_key
 
     # -- operator incidents ------------------------------------------------
@@ -3039,6 +3273,8 @@ class EntitlementStore:
             call_role=item.get("call_role"),
             nonce=item.get("nonce"),
             resolution_reason=item.get("resolution_reason"),
+            frozen_reason=item.get("frozen_reason"),
+            frozen_at=None if item.get("frozen_at") is None else _parse_datetime(item["frozen_at"]),
         )
 
     def _to_wire(self, item: dict) -> dict:

@@ -765,15 +765,17 @@ def test_scim_deprovision_worker_exceptions_propagate_for_retry(mock_process, mo
 
 @patch("src.app_revoke._get_slack_client")
 @patch("src.app_revoke.process_scim_deprovision")
-def test_a_malformed_scim_deprovision_payload_is_swallowed_not_retried(mock_process, mock_client):
+def test_a_malformed_scim_deprovision_payload_is_swallowed_not_retried(mock_process, mock_client, caplog):
     """A poison payload can never succeed, so retrying it forever is worse than
     dropping it. ValueError (the worker's malformed-event signal) is the only
     exception swallowed."""
     import src.app_revoke as revoke_module
 
     mock_process.side_effect = ValueError("invalid deprovision event")
-    result = revoke_module.lambda_handler({"action": "scim_deprovision", "reason": "deleted"}, {})
+    with caplog.at_level("ERROR"):
+        result = revoke_module.lambda_handler({"action": "scim_deprovision", "reason": "deleted"}, {})
     assert result["statusCode"] == 400
+    assert any("cloud_access.scim.deprovision_lost stage=malformed_event" in r.getMessage() for r in caplog.records)
 
 
 @patch("src.app_revoke.sync_slack_users")

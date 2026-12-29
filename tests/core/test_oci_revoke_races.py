@@ -495,4 +495,6 @@ def test_followup_action_routed_before_request_id_read():
     source = ast.unparse(handler)
     assert "lane_cleanup.FOLLOWUP_ACTION" in source
     assert source.index("lane_cleanup.FOLLOWUP_ACTION") > source.index("SANDBOX_IDLE_CHECK_ACTION")
-    assert source.index("lane_cleanup.FOLLOWUP_ACTION") < source.index("event['request_id']\n    account_id")
+    assert source.index("lane_cleanup.FOLLOWUP_ACTION") < source.index(
+        "return run_scheduled_expiry(event, context, origin='schedule')"
+    )

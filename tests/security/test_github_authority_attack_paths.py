@@ -221,7 +221,7 @@ class _System:
                 evidence_ref="saml-evidence-1",
             ),
             actor_id=REQUESTER,
-            organization_id="org-1",
+            organization_id="10000001",
             repository_id="repo-1",
             role="write",
             requested_duration_hours=4,
@@ -273,6 +273,7 @@ class _System:
         monkeypatch.setenv("GITHUB_AUTHORITY_AUDIT_TABLE", AUDIT_TABLE)
         monkeypatch.setenv("EVIDENCE_REPLAY_TABLE", REPLAY_TABLE)
         monkeypatch.setenv("POLICY_AUTHORITY_TABLE", POLICY_TABLE)
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", "10000001:acmesecurity")
         monkeypatch.setenv("PROTECTED_MESSAGES_TABLE", PROTECTED_TABLE)
         # TASK 19b: the authority's own gate 2 (dispatch-already-done) and
         # runtime grant_enabled read (I5/Q7). Granting is left ON here so an
@@ -419,8 +420,8 @@ class _System:
 
         # Gate 3: the installation document the authority resolves at signing.
         self.policy_store.put(
-            "github_installation",
-            {"organization_id": "org-1", "installation_id": "12345"},
+            "github_installation#10000001",
+            {"organization_id": "10000001", "installation_id": "12345"},
             expected_version=None,
             updated_by="operator",
             now=NOW,
@@ -820,7 +821,7 @@ def test_a_genuine_proof_RETARGETED_at_another_intent_is_refused(live):
             evidence_ref="saml-evidence-2",
         ),
         actor_id="U_VICTIM",
-        organization_id="org-1",
+        organization_id="10000001",
         repository_id="repo-secret",
         role="admin",
         requested_duration_hours=8,
@@ -1006,7 +1007,7 @@ def test_an_installation_for_ANOTHER_ORGANIZATION_cannot_be_aimed_at_this_one(li
     # operator/administrator action through the protected store -- an attacker
     # has no write here -- so the test is about the CHECK, not the write.
     live.policy_store.put(
-        "github_installation",
+        "github_installation#10000001",
         {"organization_id": "org-somebody-else", "installation_id": "99999"},
         expected_version=1,
         updated_by="operator",

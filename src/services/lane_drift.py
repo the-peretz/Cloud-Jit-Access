@@ -30,6 +30,9 @@ DRIFT_ACTION = "lane_drift_report"
 DRIFT_RUN_SECONDS = 25
 DRIFT_CONFIRM_RUNS = 2
 DRIFT_INCOMPLETE_ALERT_RUNS = 3
+# Logged on every run while true (not deduped like the Slack alert) so a CloudWatch alarm stays red until it clears.
+DRIFT_OPEN_EVENT = "cloud_access.lane_drift.open"
+DRIFT_NOT_RUNNING_EVENT = "cloud_access.lane_drift.not_running"
 #: Upper bound on pages per status; the run deadline is the real bound, this only stops a runaway loop.
 DRIFT_MAX_PAGES = 10_000
 MEMBER_WITHOUT_GRANT = "member_without_grant"
@@ -246,10 +249,34 @@ def run_drift_report(*, client, now: datetime, provider_id: str) -> dict:
         raise ValueError(f"{provider_id} is not a lane provider")
     runner = _RUNNERS.get(provider_id)
     if runner is not None:
-        return runner(client=client, now=now)
-    result = {"provider": provider_id, "complete": False, "found": [], "resolved": [], "incomplete_runs": 0}
+        result = runner(client=client, now=now)
+    else:
+        result = _run_adapter(client=client, now=now, provider_id=provider_id, adapter=adapter)
+    if result.get("open", 0) > 0:
+        logger.warning("%s provider=%s count=%d", DRIFT_OPEN_EVENT, provider_id, result["open"])
+    if result.get("not_running"):
+        log_not_running(provider_id)
+    return result
+
+
+def log_not_running(provider_id: str) -> None:
+    """Fixed text only: this token feeds an alarm that must stay red when a run fails before it can report."""
+    logger.warning("%s provider=%s", DRIFT_NOT_RUNNING_EVENT, provider_id)
+
+
+def run_with_adapter(*, client, now: datetime, provider_id: str, adapter: LaneAdapter | None) -> dict:
+    result = {
+        "provider": provider_id,
+        "complete": False,
+        "found": [],
+        "resolved": [],
+        "incomplete_runs": 0,
+        "open": 0,
+        "not_running": False,
+    }
     if adapter is None:
         logger.error("lane_drift.no_adapter provider=%s", provider_id)
+        result["not_running"] = True
         return result
 
     deadline_ms = int(now.timestamp() * 1000) + DRIFT_RUN_SECONDS * 1000
@@ -258,6 +285,7 @@ def run_drift_report(*, client, now: datetime, provider_id: str) -> dict:
         previous = _read_state(provider_id)
     except Exception as error:
         logger.error("lane_drift.state_read_failed provider=%s exception_class=%s", provider_id, type(error).__name__)
+        result["not_running"] = True
         return result
 
     state = {
@@ -285,13 +313,16 @@ def run_drift_report(*, client, now: datetime, provider_id: str) -> dict:
         written = put_config_value_if_newer(state_key(provider_id), state)
     except Exception as error:
         logger.error("lane_drift.state_write_failed provider=%s exception_class=%s", provider_id, type(error).__name__)
+        result["not_running"] = True
         return result
     if not written:
         logger.warning("lane_drift.state_write_refused provider=%s", provider_id)
+        result["not_running"] = True
         return result
 
     result.update(complete=current is not None, incomplete_runs=state["incomplete_runs"])
     if current is None:
+        result["not_running"] = state["incomplete_runs"] >= DRIFT_INCOMPLETE_ALERT_RUNS
         # Fires on every incomplete run from the threshold until a delivery is recorded, so one Slack outage cannot
         # swallow the only report that the drift check itself is down.
         if (
@@ -308,7 +339,7 @@ def run_drift_report(*, client, now: datetime, provider_id: str) -> dict:
             _record_delivery(provider_id, state, not_running_alerted=True)
         return result
 
-    result.update(found=found, resolved=resolved)
+    result.update(found=found, resolved=resolved, open=len(current & set(previous["discrepancies"])))
     if found and _alert(
         client,
         provider_id,
@@ -328,6 +359,9 @@ def run_drift_report(*, client, now: datetime, provider_id: str) -> dict:
     return result
 
 
+_run_adapter = run_with_adapter
+
+
 def run_all_lanes(*, client, now: datetime) -> list[dict]:
     """Every catalog lane in turn; one lane's failure never blocks another's report."""
     results = []
@@ -337,6 +371,15 @@ def run_all_lanes(*, client, now: datetime) -> list[dict]:
         except Exception as error:
             logger.error("lane_drift.run_failed provider=%s exception_class=%s", provider_id, type(error).__name__)
             results.append(
-                {"provider": provider_id, "complete": False, "found": [], "resolved": [], "incomplete_runs": 0}
+                {
+                    "provider": provider_id,
+                    "complete": False,
+                    "found": [],
+                    "resolved": [],
+                    "incomplete_runs": 0,
+                    "open": 0,
+                    "not_running": True,
+                }
             )
+            log_not_running(provider_id)
     return results

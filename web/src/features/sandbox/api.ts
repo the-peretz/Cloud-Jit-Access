@@ -88,7 +88,8 @@ export function useExtendSandbox() {
 }
 
 /**
- * Admin-only, so callers pass `enabled: false` for everyone else rather than
+ * For admins and console `sandboxes` viewers; callers pass `enabled: false` for
+ * everyone else rather than
  * provoking a 403. `next_token` is forwarded exactly as returned; `null` ends
  * the list (`undefined` is what TanStack wants for "no next page").
  */

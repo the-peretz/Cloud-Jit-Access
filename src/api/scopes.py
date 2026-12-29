@@ -28,11 +28,14 @@ tested to gate.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from fastapi import Depends
 
-from src.api.auth import Principal, require_principal
+from src.api.auth import Principal, ensure_admin, require_principal
 from src.api.errors import ApiError
 from src.api.principal import get_principal
+from src.security.console_permissions import role_allows
 
 # The audited route -> required-scope map. `tests/api/test_scope_matrix.py` fails the
 # build if a mutating /v1 route is absent here AND from
@@ -163,5 +166,29 @@ def require_scope(scope: str):
         ctx = get_principal()
         if ctx is None or ctx.actor_type != principal.actor_type or not ctx.has_scope(scope):
             raise ApiError("not_authorized", f"This credential is missing the '{scope}' scope", 403)
+
+    return dependency
+
+
+@dataclass(frozen=True)
+class Approver:
+    principal: Principal
+    #: True when a console role, not admin power, admitted the caller.
+    via_role: bool
+
+
+def require_approver(route_key: str):
+    """Dependency for approve, deny and revoke: a ``requests: edit`` console role, or today's two checks.
+
+    Everyone the role does not admit is judged as before, in the same order: the ``approvals:write``
+    scope, then the admin rule. ``role_allows`` is false for admins, API keys, MCP and agents.
+    """
+    check_scope = require_scope("approvals:write")
+
+    def dependency(principal: Principal = Depends(require_principal)) -> Approver:
+        if role_allows(principal, route_key):
+            return Approver(principal, via_role=True)
+        check_scope(principal)
+        return Approver(ensure_admin(principal), via_role=False)
 
     return dependency

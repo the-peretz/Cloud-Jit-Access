@@ -44,6 +44,7 @@ from typing import Any, Literal
 from botocore.exceptions import BotoCoreError, ClientError
 from slack_sdk.errors import SlackApiError, SlackRequestError
 
+from src.core.slack_lookup_errors import TERMINAL_LOOKUP_ERRORS
 from src.security.protected_messages import COORDINATE_KINDS, normalise_ts
 from src.security.slack_rendering import (
     ACTION_ID_PREFIX,
@@ -633,6 +634,30 @@ class SlackGateway:
         nothing here needs quarantining the way rendered messages do."""
         return self._invoke("chat.postMessage", {"channel": user_id, "text": text})
 
+    def lookup_user_by_email(self, *, email: str) -> str | None:
+        """The DM-able Slack user id for ``email``, else ``None``.
+
+        ``None`` only for the definite "no such usable user" answers:
+        ``users_not_found`` / ``user_not_found``, a deactivated user or a bot. Every other Slack or
+        transport error (rate limit, 5xx) raises, so a transient failure is
+        never read as "this person has no Slack account". The usability check
+        is a local copy of ``slack_identity._usable_user_id``: importing that
+        module would drag the ``slack_users`` table into the boundary.
+        """
+        try:
+            response = self._invoke("users.lookupByEmail", {"email": email})
+        except SlackApiError as error:
+            data = getattr(error, "response", None)
+            code = data.get("error") if hasattr(data, "get") else None
+            if code in TERMINAL_LOOKUP_ERRORS:
+                return None
+            raise
+        user = response.get("user")
+        if not isinstance(user, dict) or user.get("deleted") or user.get("is_bot"):
+            return None
+        user_id = user.get("id")
+        return user_id.strip() if isinstance(user_id, str) and user_id.strip() else None
+
     # -- history recovery ---------------------------------------------------
 
     def _own_identity(self) -> tuple[str, str | None]:
@@ -826,8 +851,35 @@ def _require_wellformed_method(method: object) -> None:
     raise GatewayDenied("malformed_method", "the Slack method name is not a plain dotted identifier")
 
 
+def _is_ratelimited(error: SlackApiError) -> bool:
+    response = error.response
+    try:
+        if getattr(response, "status_code", None) == 429:
+            return True
+        return response.get("error") == "ratelimited"
+    except Exception:
+        return False
+
+
+def _retry_after_seconds(error: SlackApiError) -> int:
+    """Retry-After header (case-insensitive) as whole seconds clamped to [1, 60]; 1 if absent or unparseable."""
+    headers = getattr(error.response, "headers", None) or {}
+    for key, value in headers.items():
+        if str(key).lower() == "retry-after":
+            try:
+                return max(1, min(60, int(value)))
+            except (TypeError, ValueError):
+                break
+    return 1
+
+
 def gateway_response(gateway: SlackGateway, method: str, args: Mapping[str, Any]) -> dict:
-    """Adapter-facing entry point: a denial becomes an ``ok: false`` body.
+    """Adapter-facing entry point: a denial or a Slack 429 becomes an ``ok: false`` body.
+
+    A 429 (or ``ratelimited`` code) is returned as ``{"ok": False, "error":
+    "ratelimited", "retry_after": n}`` (n clamped to 1..60) and logged as
+    ``slack_gateway.ratelimited``. It never sleeps: the caller may be on the
+    3 s ack budget. Any other ``SlackApiError`` propagates.
 
     The denial is reported through Slack's OWN error shape so the adapter can
     raise ``SlackApiError``, which every existing handler already handles --
@@ -842,6 +894,14 @@ def gateway_response(gateway: SlackGateway, method: str, args: Mapping[str, Any]
         if denial.reason != "malformed_method":
             logger.warning("Gateway denied %s: %s", method, denial.reason)
         return {"ok": False, "error": f"gateway_denied:{denial.reason}"}
+    except SlackApiError as error:
+        if not _is_ratelimited(error):
+            raise
+        # Report Slack's own code and never sleep: the caller may be on a 3 s ack
+        # budget. Not a token error, so it is deliberately not an auth failure.
+        retry_after = _retry_after_seconds(error)
+        logger.warning("slack_gateway.ratelimited method=%s retry_after=%s", method, retry_after)
+        return {"ok": False, "error": "ratelimited", "retry_after": retry_after}
 
 
 def build_invoker(gateway: SlackGateway) -> Callable[[str, Mapping[str, Any]], dict]:

@@ -20,17 +20,20 @@ def clients(monkeypatch):
     return lam
 
 
-def test_apply_promotes_reviewed_versions_using_live_aliases(clients, monkeypatch):
+@pytest.mark.parametrize("function", [adapter.release.MAIN, *adapter.release.LANE_FUNCTIONS])
+def test_apply_promotes_reviewed_versions_using_live_aliases(clients, monkeypatch, function):
+    monkeypatch.setenv("JIT_RELEASE_VERSIONS", json.dumps({function: "12"}))
+
     def deploy(args):
         assert args[:3] == ["deploy", "--sha", "a" * 40]
         for key, value in (("before", "11"), ("aliases", "live"), ("versions", "12")):
             path = Path(args[args.index(f"--{key}-json") + 1])
-            assert json.loads(path.read_text()) == {adapter.release.MAIN: value}
+            assert json.loads(path.read_text()) == {function: value}
         return 0
 
     monkeypatch.setattr(adapter.release, "main", deploy)
     assert adapter.promote() == 0
-    clients.get_alias.assert_called_once_with(FunctionName=adapter.release.MAIN, Name="live")
+    clients.get_alias.assert_called_once_with(FunctionName=function, Name="live")
 
 
 @pytest.mark.parametrize("key,value", [

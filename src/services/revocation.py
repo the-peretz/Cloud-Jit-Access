@@ -4,8 +4,10 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from src.models.request import AccessRequest
-from src.core.provider_catalog import all_providers, registered_ids
+from src.core.provider_catalog import all_providers, get as get_provider_entry, registered_ids
 from src.core.flags import is_enabled
+from src.core.azure import AZURE_PROVIDERS, RULE_TIMED_ROLES, clamp_azure_role
+from src.core.azure_config import azure_role_config
 from src.core.gcp import clamp_gcp_role
 from src.core.gcp_config import gcp_role_config
 from src.core.oci import clamp_oci_role
@@ -64,7 +66,23 @@ def validate_account_role_catalog(
     ``refuse_permanent_roles`` overrides the ``grants.refuse_permanent_roles``
     flag for the permanent-role refusal only: ``None`` reads the flag (only
     when a role is ``time_limited: False``), ``True``/``False`` force it.
+
+    Refusal is per role: a permanent role is left out of the returned catalog
+    and the rest stays usable. If that leaves nothing, the catalog fails with
+    ``missing_roles``. oci/gcp/azure keep failing the whole catalog on a permanent role.
     """
+    roles, skipped = _validate_catalog(account, cloud_provider, refuse_permanent_roles)
+    if skipped and not roles:
+        _catalog_error("missing_roles", "available_roles must be a non-empty list")
+    return roles
+
+
+def _validate_catalog(
+    account: dict,
+    cloud_provider: str,
+    refuse_permanent_roles: bool | None,
+) -> tuple[list[dict], set[str]]:
+    """The validated roles plus the names of permanent roles refused (skipped)."""
     if not isinstance(account, dict):
         _catalog_error("missing_account", "account configuration is missing")
     # CATALOG_EXECUTION_PROVIDERS, not SUPPORTED_CLOUD_PROVIDERS: ``github``
@@ -90,7 +108,11 @@ def validate_account_role_catalog(
 
     validated_roles = []
     gcp_ids, gcp_limits = gcp_role_config() if cloud_provider == "gcp" else ({}, {})
+    entry = get_provider_entry(cloud_provider)
+    if entry.family == "azure":
+        azure_ids, azure_limits = azure_role_config(entry)
     role_names = set()
+    skipped_permanent = set()
     for role in roles:
         if not isinstance(role, dict):
             _catalog_error(
@@ -125,10 +147,13 @@ def validate_account_role_catalog(
         if time_limited is False and refuse is None:
             refuse = is_enabled(REFUSE_PERMANENT_ROLES_FLAG)
         if time_limited is False and refuse:
-            _catalog_error(
-                "permanent_role_forbidden",
-                "time_limited: false roles are not allowed for cloud providers",
-            )
+            if cloud_provider == "oci" or cloud_provider == "gcp" or entry.family == "azure":
+                _catalog_error(
+                    "permanent_role_forbidden",
+                    "time_limited: false roles are not allowed for cloud providers",
+                )
+            skipped_permanent.add(name)
+            continue
 
         validated_role = dict(role)
         if time_limited:
@@ -153,13 +178,27 @@ def validate_account_role_catalog(
             validated_role = clamp_gcp_role(validated_role, gcp_ids, gcp_limits)
             if validated_role is None:
                 continue
+        if entry.family == "azure":
+            if not time_limited:
+                _catalog_error("invalid_time_limited", "azure roles must be time limited")
+            validated_role = clamp_azure_role(validated_role, azure_ids, azure_limits)
+            if validated_role is None:
+                continue
         validated_roles.append(validated_role)
 
-    return validated_roles
+    return validated_roles, skipped_permanent
 
 
 def validate_role_policy(account: dict, cloud_provider: str, permission: str) -> dict:
-    roles = validate_account_role_catalog(account, cloud_provider)
+    roles, skipped = _validate_catalog(account, cloud_provider, None)
+    if permission in skipped:
+        # Fail closed for that one role: the catalog stays usable, a request for the permanent role does not.
+        _catalog_error(
+            "permanent_role_forbidden",
+            "time_limited: false roles are not allowed for cloud providers",
+        )
+    if skipped and not roles:
+        _catalog_error("missing_roles", "available_roles must be a non-empty list")
     matches = [role for role in roles if role["name"] == permission]
 
     if len(matches) != 1:
@@ -281,6 +320,15 @@ def _schedule_arguments(
     # exists, so a hand-edited row or a future writer that forgets the clamp
     # still cannot extend a grant past what the catalog permits.
     catalog_hours = int(role_entry["duration_hours"])
+    if request.cloud_provider in AZURE_PROVIDERS and permission in RULE_TIMED_ROLES:
+        from src.core.policies import evaluate_request
+
+        decision = evaluate_request(request.user_email, request.cloud_provider, request.account_id, permission)
+        if decision.action == "deny" or not decision.azure_max_hours:
+            _catalog_error("azure_rule_required", "Azure access requires a matching rule with a duration")
+        catalog_hours = min(catalog_hours, decision.azure_max_hours)
+        if _positive_integer(request.requested_duration_hours):
+            catalog_hours = min(catalog_hours, int(request.requested_duration_hours))
     approved = request.approved_duration_hours
     if isinstance(approved, int) and not isinstance(approved, bool) and approved >= 1:
         duration_hours = min(approved, catalog_hours)

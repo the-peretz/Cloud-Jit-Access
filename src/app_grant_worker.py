@@ -36,6 +36,7 @@ an exception's CLASS name is ever logged -- same discipline as src/app_vend.py.
 """
 
 import logging
+import os
 import time
 from datetime import datetime, timezone
 
@@ -114,6 +115,9 @@ MANIFEST = EntrypointManifest(
         # GetItem grant on the accounts table.
         "ACCOUNTS_TABLE",
         "ACCESS_REQUESTS_TABLE",
+        "SCIM_USERS_TABLE",
+        "SCIM_GROUPS_TABLE",
+        "POLICY_AUTHORITY_TABLE",
         # Required by the readiness grant probe's config GetItem.
         "CONFIG_TABLE",
         "GRANT_TOMBSTONES_TABLE",
@@ -148,7 +152,14 @@ MANIFEST = EntrypointManifest(
         "SSM_TENCENT_ZONE_ID",
     ),
     required_protected_docs=(),
-    flags_read=("provider.aws_gov", "provider.oci", "provider.gcp"),
+    flags_read=(
+        "provider.aws_gov",
+        "provider.oci",
+        "provider.gcp",
+        "provider.azure_primary",
+        "provider.azure_dev",
+        "provider.azure_research",
+    ),
 )
 
 _ACTIONS = frozenset({GRANT_ACTION, CHECK_ACTION, VERIFY_ACTION})
@@ -270,11 +281,79 @@ def _ensure_lane_baseline(request, provider, epoch: int, deadline_ms: int | None
     return READY
 
 
+def _azure_worker_rule(request):
+    """Use the protected document, checking only this user's named groups."""
+    from src.core import policies, scim_store
+    from src.security.policy_authority import RULESET_KEY, PolicyAuthorityStore
+
+    store = PolicyAuthorityStore(
+        table_name=os.environ["POLICY_AUTHORITY_TABLE"], region_name=os.environ.get("AWS_REGION")
+    )
+    document = store.read(RULESET_KEY)
+    ruleset = document.value
+    user = policies.get_scim_user_by_email(request.user_email.strip().lower())
+    denied = policies.RuleDecision(action="deny", rule_id=None)
+    if not user or user.get("active") is not True or not user.get("scim_id"):
+        return denied, document.version
+    groups = set(user.get("group_ids") or [])
+    relevant = groups & policies.named_group_ids(ruleset["rules"])
+    for gid in relevant:
+        group = scim_store.get_group_record(gid)
+        if not group or user["scim_id"] not in (group.get("member_ids") or []):
+            return denied, document.version
+    decision = policies.evaluate_ruleset(
+        ruleset,
+        email=request.user_email,
+        group_ids=groups,
+        live_group_ids=relevant,
+        provider=request.cloud_provider,
+        account_id=request.account_id,
+        permission=request.permission,
+    )
+    return decision, document.version
+
+
+def _azure_add_allowed(request, epoch: int, snapshot: dict) -> bool:
+    """Recheck persisted snapshots and reused schedules before either lane add."""
+    from src.core import azure
+
+    if request.cloud_provider not in azure.AZURE_PROVIDERS:
+        return True
+    if not azure.role_definition_matches(request.permission, request.provider_permission_id):
+        return False
+    if request.permission not in azure.RULE_TIMED_ROLES:
+        return True
+    try:
+        if not request.provider_principal_id or azure.source_email(request.user_email) != request.provider_principal_id:
+            return False
+        rule, version = _azure_worker_rule(request)
+        if not rule.azure_max_hours or rule.action == "deny":
+            return False
+        if rule.action == "require_approval" and request.approval_mode != "manual":
+            return False
+        started = datetime.fromisoformat(request.grant_started_at.replace("Z", "+00:00"))
+        if started.tzinfo is None:
+            return False
+        caps = [rule.azure_max_hours]
+        for hours in (request.requested_duration_hours, request.approved_duration_hours):
+            if hours is not None:
+                if isinstance(hours, bool) or not isinstance(hours, int) or hours < 1:
+                    return False
+                caps.append(hours)
+        if not started.timestamp() < epoch <= started.timestamp() + min(caps) * 3600:
+            return False
+        snapshot["azure_ruleset_version"] = version
+        return True
+    except Exception as error:
+        logger.error("grant_worker.azure_recheck_failed exception_class=%s", type(error).__name__)
+        return False
+
+
 def _handle_lane_create(request, attempt_id: str, deadline_ms: int | None) -> dict:
     """Stamp the add window, then send the lane add. The stamp always precedes the invoke (spec 5.1a)."""
     snapshot = _snapshot_kwargs(request)
     epoch = _expires_epoch(request)
-    if not snapshot or epoch is None:
+    if not snapshot or epoch is None or not _azure_add_allowed(request, epoch, snapshot):
         logger.error("grant_worker.create.lane_snapshot_missing request_id=%s", request.request_id)
         return {"ok": False, "error_code": "lane_snapshot_missing"}
     try:
@@ -496,7 +575,7 @@ def _handle_lane_check(
         return _lane_check_pending(outcome)
     snapshot = _snapshot_kwargs(request)
     epoch = _expires_epoch(request)
-    if not snapshot or epoch is None:
+    if not snapshot or epoch is None or not _azure_add_allowed(request, epoch, snapshot):
         return _lane_check_pending()
     try:
         provider = get_provider(request.cloud_provider)

@@ -29,7 +29,7 @@ def _access_request(**overrides):
         request_id="r-1",
         status="pending",
         source="web",
-        user_email="alexm@acme.example",
+        user_email="alice@example.test",
         cloud_provider="aws",
         permission="ReadOnly",
     )
@@ -71,11 +71,17 @@ def slack_client():
 
 class TestCreateRequestHappyPath:
     def test_web_principal_creates_with_source_web(self, make_client, core_create, real_audit):
-        client = make_client(email="alexm@acme.example", is_admin=False, actor_type="oauth_user", first_party=True)
+        # A real console human is a first-party oauth_user (2026-08-14 JWT
+        # deletion: "user" no longer exists at runtime in the API layer --
+        # see src/api/principal.py's _PRE_AUTHENTICATED_ACTOR_TYPES docstring).
+        # source_for keys "web" specifically on first_party, not merely on
+        # "not an api_key" -- see tests/api/test_write_requests_source.py for
+        # the full credential-classification matrix this pins one case of.
+        client = make_client(email="alice@example.test", is_admin=False, actor_type="oauth_user", first_party=True)
         response = client.post("/v1/requests", json=BODY, headers={"Idempotency-Key": "tok-1"})
         assert response.status_code == 201
         kwargs = core_create.call_args.kwargs
-        assert kwargs["requester_email"] == "alexm@acme.example"
+        assert kwargs["requester_email"] == "alice@example.test"
         assert kwargs["source"] == "web"
         assert kwargs["idempotency_token"] == "tok-1"
         assert kwargs["provider"] == "aws"
@@ -114,11 +120,11 @@ class TestCreateRequestHappyPath:
     def test_human_caller_actor_is_still_the_email(self, make_client, core_create, real_audit):
         """No-regression proof: a human caller has no key_id at all, so its
         audit actor must remain its email exactly as before this fix."""
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         client.post("/v1/requests", json=BODY, headers={"Idempotency-Key": "tok-3c"})
 
         kwargs = core_create.call_args.kwargs
-        assert kwargs["actor"] == "alexm@acme.example"
+        assert kwargs["actor"] == "alice@example.test"
         assert kwargs["actor_type"] == "user"
 
     def test_route_itself_never_emits_request_created(self, make_client, core_create, real_audit):
@@ -134,12 +140,12 @@ class TestCreateRequestHappyPath:
         assert "request.created" not in actions
 
     def test_passes_a_slack_client_so_notifications_fire(self, make_client, core_create, real_audit, slack_client):
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         client.post("/v1/requests", json=BODY, headers={"Idempotency-Key": "tok-4"})
         assert core_create.call_args.kwargs["client"] is slack_client.return_value
 
     def test_response_is_201_with_request_id_status_source(self, make_client, core_create, real_audit):
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         response = client.post("/v1/requests", json=BODY, headers={"Idempotency-Key": "tok-1b"})
         assert response.status_code == 201
         payload = response.json()
@@ -150,7 +156,7 @@ class TestCreateRequestHappyPath:
 
 class TestIdempotency:
     def test_missing_header_is_400_and_never_calls_core(self, make_client, core_create):
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         response = client.post("/v1/requests", json=BODY)
         assert response.status_code == 400
         assert response.json()["code"] == "missing_idempotency_key"
@@ -158,7 +164,7 @@ class TestIdempotency:
 
     @pytest.mark.parametrize("bad", ["", "   "])
     def test_blank_header_is_400(self, make_client, core_create, bad):
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         response = client.post("/v1/requests", json=BODY, headers={"Idempotency-Key": bad})
         assert response.status_code == 400
         core_create.assert_not_called()
@@ -167,7 +173,7 @@ class TestIdempotency:
         # create_request is idempotent by CONTRACT (core dedupes on the token);
         # the route re-reads nothing, so both calls reach core and both are
         # answered 201 -- an identical-body replay is still correct behavior.
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         first = client.post("/v1/requests", json=BODY, headers={"Idempotency-Key": "same"})
         second = client.post("/v1/requests", json=BODY, headers={"Idempotency-Key": "same"})
         assert first.status_code == 201
@@ -178,7 +184,7 @@ class TestIdempotency:
 
     def test_same_key_different_payload_is_409(self, make_client, core_create, real_audit):
         core_create.side_effect = IdempotencyConflict("payload differs")
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         response = client.post("/v1/requests", json=BODY, headers={"Idempotency-Key": "same"})
         assert response.status_code == 409
         assert response.json()["code"] == "idempotency_conflict"
@@ -187,7 +193,7 @@ class TestIdempotency:
 class TestEmailSeamErrors:
     def test_unresolvable_requester_is_422(self, make_client, core_create, real_audit):
         core_create.side_effect = PolicyViolation("requester has no Slack account")
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         response = client.post("/v1/requests", json=BODY, headers={"Idempotency-Key": "tok-5"})
         assert response.status_code == 422
         payload = response.json()
@@ -205,14 +211,14 @@ class TestEmailSeamErrors:
         put_audit_event.
         """
         core_create.side_effect = PolicyViolation("requester has no Slack account")
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         client.post("/v1/requests", json=BODY, headers={"Idempotency-Key": "tok-6"})
 
         real_audit.assert_called_once()
         item = real_audit.call_args.args[0]
         assert item["action"] == "request.create_failed"
         assert item["actor_type"] == "user"
-        assert item["actor"] == "alexm@acme.example"
+        assert item["actor"] == "alice@example.test"
         assert item["details"]["code"] == "policy_violation"
 
     def test_failed_create_audits_an_api_key_caller_by_key_id(self, make_client, core_create, real_audit):
@@ -232,21 +238,21 @@ class TestEmailSeamErrors:
 
     def test_slack_outage_is_503(self, make_client, core_create, real_audit):
         core_create.side_effect = Transient("slack down", reason_code="slack_lookup_failed")
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         response = client.post("/v1/requests", json=BODY, headers={"Idempotency-Key": "tok-7"})
         assert response.status_code == 503
         assert response.json()["code"] == "transient"
 
     def test_invalid_role_is_422(self, make_client, core_create, real_audit):
         core_create.side_effect = PolicyViolation("role is not offered for this account")
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         response = client.post("/v1/requests", json=BODY, headers={"Idempotency-Key": "tok-8"})
         assert response.status_code == 422
 
 
 class TestRequesterEmailAuthz:
     def test_non_admin_cannot_request_for_someone_else(self, make_client, core_create):
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         response = client.post(
             "/v1/requests",
             json={**BODY, "requester_email": "someone@acme.example"},
@@ -261,10 +267,10 @@ class TestRequesterEmailAuthz:
         core_create.assert_not_called()
 
     def test_non_admin_may_name_itself(self, make_client, core_create, real_audit):
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         response = client.post(
             "/v1/requests",
-            json={**BODY, "requester_email": "alexm@acme.example"},
+            json={**BODY, "requester_email": "alice@example.test"},
             headers={"Idempotency-Key": "tok-10"},
         )
         assert response.status_code == 201
@@ -286,7 +292,7 @@ class TestRequesterEmailAuthz:
         was previously unpinned even though the code already handled it
         correctly.
         """
-        email = "admin@acme.example" if is_admin else "alexm@acme.example"
+        email = "admin@acme.example" if is_admin else "alice@example.test"
         client = make_client(email=email, is_admin=is_admin)
         response = client.post(
             "/v1/requests",
@@ -311,13 +317,13 @@ class TestValidation:
     @pytest.mark.parametrize("missing", ["provider", "account_id", "role", "justification"])
     def test_missing_required_field_is_422(self, make_client, core_create, missing):
         body = {k: v for k, v in BODY.items() if k != missing}
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         response = client.post("/v1/requests", json=body, headers={"Idempotency-Key": "tok-12"})
         assert response.status_code == 422
         core_create.assert_not_called()
 
     def test_blank_justification_is_422(self, make_client, core_create):
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         response = client.post(
             "/v1/requests",
             json={**BODY, "justification": "   "},
@@ -379,7 +385,7 @@ class TestExactlyOneAuditRow:
 
     def test_user_principal_row_carries_actor_type_user(self, make_client, core_create, real_audit):
         self._core_double(core_create, request_id="r-2")
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         client.post("/v1/requests", json=BODY, headers={"Idempotency-Key": "tok-user-row"})
 
         created_rows = [
@@ -387,7 +393,7 @@ class TestExactlyOneAuditRow:
         ]
         assert len(created_rows) == 1
         assert created_rows[0]["actor_type"] == "user"
-        assert created_rows[0]["actor"] == "alexm@acme.example"
+        assert created_rows[0]["actor"] == "alice@example.test"
 
     def test_admin_on_behalf_row_attributes_to_the_acting_admin(self, make_client, core_create, real_audit):
         """Decided semantics: the audit row's actor is the ADMIN who performed
@@ -420,6 +426,6 @@ class TestExactlyOneAuditRow:
 
 class TestNoBusinessLogic:
     def test_route_makes_exactly_one_core_call(self, make_client, core_create, real_audit):
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
         client.post("/v1/requests", json=BODY, headers={"Idempotency-Key": "tok-14"})
         assert core_create.call_count == 1

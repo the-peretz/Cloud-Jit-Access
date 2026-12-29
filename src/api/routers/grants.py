@@ -4,8 +4,8 @@ Route bodies are: authorize -> call core -> serialize -> return.
 
 **Authorization is applied in this module, on every page.** A caller's scope is
 handed to ``core.grants.list_active_grants`` as its ``requester_scope``
-keyword -- the EXACT-match parameter, never the admin-only substring
-``requester_filter`` -- and is recomputed from ``principal`` every time.
+keyword -- the EXACT-match parameter, never the substring
+``requester_filter`` (admins and ``requests`` viewers only) -- and is recomputed from ``principal`` every time.
 ``next_token`` is UNSIGNED and attacker-controlled (see
 ``src/api/pagination.py``), so a forged or replayed cursor can at most name a
 page -- it can never name a scope.
@@ -45,6 +45,7 @@ from typing import Optional
 from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, Query
 
+from src.api.auth import is_admin_or_role
 from src.api.deps import CurrentPrincipal
 from src.api.errors import ApiError
 from src.api.pagination import (
@@ -107,8 +108,8 @@ def _filter_fingerprint(requester: Optional[str], provider: Optional[str], accou
     so a changed filter is a clean 400 rather than a silently short listing.
 
     One wrinkle: the RAW client-supplied ``requester`` is fingerprinted even
-    for a non-admin, whose filter value is otherwise discarded entirely. So a
-    non-admin who changes ``?requester=`` mid-pagination gets a
+    for a caller who is neither an admin nor a ``requests`` viewer, whose
+    filter value is otherwise discarded entirely. So such a caller who changes ``?requester=`` mid-pagination gets a
     ``400 invalid_next_token`` for a parameter that changed nothing about
     their results. That is deliberately left as-is -- it fails CLOSED (a
     spurious restart, never a widened view), and special-casing it here would
@@ -141,7 +142,8 @@ def _filter_fingerprint(requester: Optional[str], provider: Optional[str], accou
 _LIST_DESCRIPTION = """\
 List grants that may still confer live cloud access, newest first WITHIN each
 status partition.
-Non-admin callers see only their own.
+Admins and holders of the console `requests` console role see everyone's; all
+other callers see only their own.
 
 Ordering caveat: the listing walks the active statuses in a fixed order
 (`approved`, `granted`, `finalizing`, `grant_pending`) and is newest-first only
@@ -169,9 +171,10 @@ partial id narrows the listing instead of returning nothing. A complete
 account id still resolves to exactly that account.
 
 `requester` matches as a case-insensitive **substring** of the requester's
-email, same as `account` -- but ONLY for an admin caller. For a non-admin,
+email, same as `account` -- but ONLY for an admin or a `requests` console role
+caller. For anyone else,
 `requester` is silently discarded and the listing is always scoped to that
-caller's own address by exact match; a non-admin can never widen or narrow
+caller's own address by exact match; such a caller can never widen or narrow
 their own scope through this parameter.
 
 `limit` is a per-status query budget rather than an exact page size: the
@@ -237,8 +240,10 @@ def list_grants(
     # "malice@corp.com") see a colleague's live grants. A non-admin's scope is
     # therefore ALWAYS their own address, computed below, and the
     # client-supplied `requester` is usable ONLY as `requester_filter`, and
-    # ONLY for an admin.
-    if principal.is_admin:
+    # ONLY for an admin or a console `requests` viewer (`sees_all`), who reads
+    # exactly what an admin reads.
+    sees_all = is_admin_or_role(principal, "GET /v1/grants?scope=all")
+    if sees_all:
         requester_scope = None
         requester_filter = requester or None
     else:

@@ -13,11 +13,13 @@
 // hooks makes those transitions (and the conflict-handling `onError` path)
 // genuinely exercised rather than simulated.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ApprovalActions } from "../ApprovalActions";
+import { ApiError } from "../../api/ApiError";
+import { meWithPermissions } from "../../mocks/data";
 import { ApiTestProvider } from "../../api/ApiProvider";
 import type { ApiClient } from "../../api/client";
 import type { Me, RequestRecord } from "../../api/types";
@@ -277,5 +279,57 @@ describe("ApprovalActions after an uncertain approve (F6)", () => {
     expect(api.approveRequest).toHaveBeenCalledTimes(1);
     const keys = invalidate.mock.calls.map((c) => (c[0] as { queryKey: string[] }).queryKey[0]);
     expect(keys).toContain("requests");
+  });
+});
+
+describe("ApprovalActions for a console role holder", () => {
+  const as = (me: Me, overrides: Partial<ApiClient> = {}) =>
+    makeClient({ getMe: vi.fn().mockResolvedValue(me), ...overrides });
+  const editor = meWithPermissions({ requests: "edit" });
+
+  /** Waits until `/v1/me` has answered, so an absence assertion means something. */
+  async function settled(api: ApiClient) {
+    await waitFor(() => expect(api.getMe).toHaveBeenCalled());
+    await act(async () => {});
+  }
+
+  it("renders no action button at Read", async () => {
+    const api = as(meWithPermissions({ requests: "read" }));
+    renderActions(PENDING_REQUEST, { api });
+    await settled(api);
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("offers Approve and Deny on someone else's request at Edit", async () => {
+    renderActions(PENDING_REQUEST, { api: as(editor) });
+    expect(await screen.findByRole("button", { name: /approve request/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /deny request/i })).toBeInTheDocument();
+  });
+
+  it("offers only Deny on the holder's own request, whatever the case of the address", async () => {
+    const own = { ...PENDING_REQUEST, requester: ` ${editor.email.toUpperCase()} ` };
+    renderActions(own, { api: as(editor) });
+    expect(await screen.findByRole("button", { name: /deny request/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /approve request/i })).not.toBeInTheDocument();
+  });
+
+  it("still offers a full admin Approve on their own request", async () => {
+    const own = { ...PENDING_REQUEST, requester: "admin@example.com" };
+    renderActions(own);
+    expect(await screen.findByRole("button", { name: /approve request/i })).toBeInTheDocument();
+  });
+
+  it("shows the server's self_approval message plainly", async () => {
+    const error = new ApiError({
+      status: 403,
+      code: "self_approval",
+      message: "You cannot approve your own request.",
+      requestId: "req-9",
+    });
+    const api = as(editor, { approveRequest: vi.fn().mockRejectedValue(error) });
+    renderActions(PENDING_REQUEST, { api });
+    await userEvent.click(await screen.findByRole("button", { name: /approve request/i }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("You cannot approve your own request.");
   });
 });

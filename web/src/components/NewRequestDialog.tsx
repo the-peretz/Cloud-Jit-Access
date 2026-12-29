@@ -26,12 +26,21 @@ import { useCreateRequest } from "../hooks/useCreateRequest";
 import { useRoles } from "../hooks/useRoles";
 import { newIdempotencyKey } from "../lib/idempotency";
 import { errorStatus, isUncertainOutcome, reconcileOnActionError } from "../lib/adminActionError";
-import type { Provider } from "../api/types";
-import { GITHUB_PROVIDER_OPTION, PROVIDER_OPTIONS, providerOptions } from "../lib/searchParams";
+import {
+  GITHUB_IDENTITY_QUERY_KEY,
+  GITHUB_REQUESTS_QUERY_KEY,
+  GITHUB_TEAMS_QUERY_KEY,
+  useCreateGitHubRequest,
+  useGitHubIdentity,
+  useGitHubRepositories,
+  useGitHubTeams,
+} from "../api/github";
+import type { GitHubRequestCreated, GitHubRole, Provider } from "../api/types";
+import { GITHUB_PROVIDER_OPTION, PROVIDER_OPTIONS, groupedProviderOptions, type GroupedProviderOption } from "../lib/searchParams";
 import { useProviders } from "../hooks/useProviders";
 import { matchesAccountSearch } from "../lib/accountSearch";
-import { formatDate } from "../lib/time";
-import { ADMIN_SCOPE_NOTE } from "../lib/githubDisplay";
+import { formatDate, formatDateTime } from "../lib/time";
+import { ADMIN_SCOPE_NOTE, GITHUB_IDENTITY_UNRESOLVED_HINT } from "../lib/githubDisplay";
 
 /**
  * Task 12: the fixed duration ladder, mirroring Slack's own picker
@@ -40,6 +49,27 @@ import { ADMIN_SCOPE_NOTE } from "../lib/githubDisplay";
  * omitting `duration_hours` entirely, and the initial/reset selection.
  */
 const DURATION_CHOICES = [1, 2, 4, 8, 12, 24] as const;
+
+/** `web_github.parse_submit_body` accepts exactly these, least to most privileged. */
+const GITHUB_ROLES: readonly GitHubRole[] = ["read", "triage", "write", "maintain", "admin"];
+const GITHUB_JUSTIFICATION_MAX = 1000;
+
+const PERMANENT = "permanent";
+/** Mirrors Slack's team picker (`handlers/github_team.py::_DURATIONS`), default first. */
+const TEAM_DURATIONS = [
+  ["9", "9 hours (default)"],
+  ["1", "1 hour"],
+  ["2", "2 hours"],
+  ["4", "4 hours"],
+  ["8", "8 hours"],
+  ["12", "12 hours"],
+  ["24", "1 day"],
+  ["48", "2 days"],
+  ["72", "3 days"],
+  ["168", "7 days"],
+  [PERMANENT, "Permanent (always needs approval)"],
+] as const;
+const TEAM_HINT_ID = "new-request-github-team-until";
 
 /**
  * Error-code -> friendly prefix, per the brief's Step 3 table. The raw
@@ -52,6 +82,12 @@ function friendlyPrefix(code: string | undefined, status: number | undefined): s
     return "The server did not confirm this in time, so it may have been created. The list has been refreshed. Retry is safe: it reuses this submission's idempotency key.";
   }
   switch (code) {
+    case "github_subject_mismatch":
+      // The form showed one GitHub account and the server now resolves another;
+      // only a fresh form (a fresh identity read) can show the right one.
+      return "The GitHub account for your login changed since this form loaded. Close this dialog and reopen it, then submit again.";
+    case "idempotency_key_reused":
+      return "This submission key was already used for a different request. Close this dialog and reopen it, then submit again.";
     case "idempotency_conflict":
       return "This request was already submitted.";
     case "invalid_state":
@@ -137,10 +173,13 @@ function sandboxAccountLabel(
 export function NewRequestDialog({
   open,
   onOpenChange,
+  onGitHubCreated,
   defaults,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Called with the server's answer after a GitHub request is created, so the page can show its status. */
+  onGitHubCreated?: (created: GitHubRequestCreated) => void;
   defaults?: {
     provider?: Provider;
     accountId?: string;
@@ -151,10 +190,17 @@ export function NewRequestDialog({
   const me = useMe();
   const isAdmin = me.data?.is_admin ?? false;
 
-  const [provider, setProvider] = useState<Provider | "">(defaults?.provider ?? "");
-  const [accountId, setAccountId] = useState(defaults?.accountId ?? "");
+  // A group is only a picker choice. Its defaults cannot identify a tenant's account or role.
+  const defaultGroup = defaults?.provider?.startsWith("group:") ? defaults.provider : "";
+  const defaultProvider = defaultGroup ? "" : defaults?.provider ?? "";
+  const defaultAccountId = defaultGroup ? "" : defaults?.accountId ?? "";
+  const defaultRole = defaultGroup ? "" : defaults?.role ?? "";
+
+  const [pendingGroup, setPendingGroup] = useState(defaultGroup);
+  const [provider, setProvider] = useState<Provider | "">(defaultProvider);
+  const [accountId, setAccountId] = useState(defaultAccountId);
   const [accountSearch, setAccountSearch] = useState("");
-  const [role, setRole] = useState(defaults?.role ?? "");
+  const [role, setRole] = useState(defaultRole);
   const [justification, setJustification] = useState(defaults?.justification ?? "");
   const [requesterEmail, setRequesterEmail] = useState("");
   // "" = "Role default" (omit duration_hours entirely); a numeric string
@@ -169,8 +215,63 @@ export function NewRequestDialog({
   // `handleSubmit`, not here, so simply rendering the dialog never burns a key.
   const keyRef = useRef<string | null>(null);
 
-  const { mutate, isPending, isError, error } = useCreateRequest();
+  const accountMutation = useCreateRequest();
+  const githubMutation = useCreateGitHubRequest();
   const queryClient = useQueryClient();
+
+  // GitHub live-panel state. The identity read is the gate: while the server
+  // says anything other than "web requests are on" (a 409/503, a network
+  // error, `web_requests_enabled: false`, still loading) the dialog shows
+  // today's presentation-only panel, never a blank or broken one.
+  const isGitHubSelected = provider === "github";
+  const githubIdentity = useGitHubIdentity(isGitHubSelected);
+  const identityOrgs = githubIdentity.data?.organizations ?? [];
+  const githubLive =
+    isGitHubSelected &&
+    !githubIdentity.isError &&
+    githubIdentity.data?.web_requests_enabled === true &&
+    identityOrgs.length > 0;
+  const githubRepositories = useGitHubRepositories(githubLive);
+  // A refreshed identity can change the body a held key was minted for.
+  useEffect(() => {
+    keyRef.current = null;
+  }, [githubIdentity.data]);
+  const [githubOrgChoice, setGithubOrgChoice] = useState("");
+  const [githubRepoId, setGithubRepoId] = useState("");
+  const [githubRepoSearch, setGithubRepoSearch] = useState("");
+  const [githubRole, setGithubRole] = useState<GitHubRole | "">("");
+  const githubOrg = identityOrgs.find((o) => o.organization_id === githubOrgChoice) ?? identityOrgs[0];
+  const offeredRepositories = (githubRepositories.data?.items ?? []).filter(
+    (r) =>
+      githubOrg !== undefined &&
+      r.organization_id === githubOrg.organization_id &&
+      r.writable &&
+      !r.archived &&
+      r.name.toLowerCase().includes(githubRepoSearch.trim().toLowerCase()),
+  );
+  const githubRepo = offeredRepositories.find((r) => r.repository_id === githubRepoId);
+
+  const teamsEnabled = githubLive && githubIdentity.data?.teams_enabled === true;
+  const githubTeams = useGitHubTeams(teamsEnabled);
+  const [githubKind, setGithubKind] = useState<"repository" | "team">("repository");
+  const [githubTeamId, setGithubTeamId] = useState("");
+  const [teamDuration, setTeamDuration] = useState<string>(TEAM_DURATIONS[0][0]);
+  // Only the list names the organization that takes team requests. A list that could not be loaded
+  // names none, so the choice stays to show the error and the retry.
+  const teamsFailed = githubTeams.data === undefined && githubTeams.errorUpdateCount > 0;
+  const teamChoiceShown =
+    teamsEnabled &&
+    (githubTeams.data ? githubTeams.data.organization_id === githubOrg?.organization_id : teamsFailed);
+  const teamMode = teamChoiceShown && githubKind === "team";
+  const teamRadioRef = useRef<HTMLInputElement>(null);
+  const githubTeam = githubTeams.data?.teams.find((t) => t.team_id === githubTeamId);
+  const temporaryUntil =
+    githubTeam?.temporary_until && Date.parse(githubTeam.temporary_until) > Date.now()
+      ? githubTeam.temporary_until
+      : null;
+
+  // The submit control follows whichever mutation the current provider uses.
+  const { isPending, isError, error } = githubLive ? githubMutation : accountMutation;
   // Fetched WHOLESALE, never `{ provider }` — Task 2's provider `<select>`
   // derives its options from which providers are actually present in this
   // set (see `offerableProviders` below), so filtering the fetch itself
@@ -271,13 +372,17 @@ export function NewRequestDialog({
    * or narrow result.
    */
   const catalogUnavailable = providers.isLoading || providers.isError;
-  const baseProviderOptions = providers.data ? providerOptions(providers.data.items) : PROVIDER_OPTIONS;
-  const derivedProviders =
+  const accountProviders = new Set(accounts.data?.map((account) => account.provider));
+  const derivedProviders: GroupedProviderOption[] =
     catalogUnavailable || accounts.isLoading || accounts.isError
       ? PROVIDER_OPTIONS
-      : baseProviderOptions.filter((o) =>
-          new Set((accounts.data ?? []).map((a) => a.provider)).has(o.value as Provider),
-        );
+      : providers.data
+        ? groupedProviderOptions(providers.data.items.filter((item) => accountProviders.has(item.id)))
+        : PROVIDER_OPTIONS.filter((option) => accountProviders.has(option.value));
+
+  const selectedGroup = derivedProviders.find((option) =>
+    option.members?.some((member) => member.value === provider) || option.value === pendingGroup,
+  );
 
   /**
    * Task 23 / Ruling 3 — github is UNIONED IN, never derived.
@@ -334,12 +439,20 @@ export function NewRequestDialog({
   // chosen, so nothing can be valid. Placed here rather than in
   // `handleSubmit` so the button is visibly disabled instead of silently
   // doing nothing when clicked.
-  const isValid =
-    !isGitHub &&
-    provider !== "" &&
-    accountId !== "" &&
-    role !== "" &&
-    justification.trim() !== "";
+  const githubValid =
+    githubLive &&
+    githubOrg?.github_login != null &&
+    githubOrg.github_user_id != null &&
+    (teamMode ? githubTeam !== undefined : githubRepo !== undefined && githubRole !== "") &&
+    justification.trim() !== "" &&
+    justification.trim().length <= GITHUB_JUSTIFICATION_MAX;
+  const isValid = githubLive
+    ? githubValid
+    : !isGitHub &&
+      provider !== "" &&
+      accountId !== "" &&
+      role !== "" &&
+      justification.trim() !== "";
 
   /** Any field edit invalidates the held key — the payload changed, so reusing it would earn a legitimate 409. */
   function onFieldChange<T>(setter: (v: T) => void) {
@@ -358,17 +471,112 @@ export function NewRequestDialog({
    * user just asked for.
    */
   function resetForm() {
-    setProvider(defaults?.provider ?? "");
-    setAccountId(defaults?.accountId ?? "");
+    setPendingGroup(defaultGroup);
+    setProvider(defaultProvider);
+    setAccountId(defaultAccountId);
     setAccountSearch("");
-    setRole(defaults?.role ?? "");
+    setRole(defaultRole);
     setJustification(defaults?.justification ?? "");
     setRequesterEmail("");
     setDurationChoice("");
+    resetGitHubFields();
     keyRef.current = null;
   }
 
+  function resetGitHubFields() {
+    setGithubOrgChoice("");
+    setGithubRepoId("");
+    setGithubRepoSearch("");
+    setGithubRole("");
+    setGithubKind("repository");
+    setGithubTeamId("");
+    setTeamDuration(TEAM_DURATIONS[0][0]);
+  }
+
+  function changeProvider(next: string) {
+    resetGitHubFields();
+    keyRef.current = null;
+    const isGroup = next.startsWith("group:");
+    setPendingGroup(isGroup ? next : "");
+    setProvider(isGroup ? "" : next);
+    setAccountId("");
+    setAccountSearch("");
+    setRole("");
+    setDurationChoice("");
+  }
+
+  /** The retry button goes away with the error, so focus moves to a control that stays. */
+  function retryTeams() {
+    teamRadioRef.current?.focus();
+    void githubTeams.refetch().then(({ data }) => {
+      // Another organization's list takes the choice away, so the organization takes the focus.
+      if (data && data.organization_id !== githubOrg?.organization_id) {
+        dialogRef.current?.querySelector<HTMLElement>("#new-request-github-org")?.focus();
+      }
+    });
+  }
+
+  function handleGitHubSubmit() {
+    if (!githubValid || !githubOrg) return;
+    // Same one-key-per-attempt rule as the account path; every GitHub field
+    // edit clears the ref, so a retry of an untouched form replays.
+    keyRef.current ??= newIdempotencyKey();
+    const hours = durationChoice === "" ? undefined : Number(durationChoice);
+    const justified = justification.trim();
+    const shown = {
+      shown_github_user_id: githubOrg.github_user_id!,
+      shown_github_login: githubOrg.github_login!,
+    };
+    // The repository body keeps its key order: the server's replay check hashes the raw bytes.
+    const body = teamMode
+      ? {
+          organization_id: githubOrg.organization_id,
+          target_kind: "team" as const,
+          team_id: githubTeam!.team_id,
+          ...(teamDuration === PERMANENT
+            ? { grant_mode: "permanent" as const }
+            : { grant_mode: "temporary" as const, duration_hours: Number(teamDuration) }),
+          justification: justified,
+          ...shown,
+        }
+      : {
+          organization_id: githubOrg.organization_id,
+          repository_id: githubRepo!.repository_id,
+          role: githubRole as GitHubRole,
+          justification: justified,
+          ...shown,
+          ...(hours !== undefined ? { requested_duration_hours: hours } : {}),
+        };
+    githubMutation.mutate(
+      {
+        body,
+        idempotencyKey: keyRef.current,
+      },
+      {
+        onSuccess: (created) => {
+          resetForm();
+          onOpenChange(false);
+          onGitHubCreated?.(created);
+        },
+        // A timed-out create may still have landed.
+        onError: (err: unknown) => {
+          reconcileOnActionError(queryClient, err);
+          void queryClient.invalidateQueries({ queryKey: GITHUB_REQUESTS_QUERY_KEY });
+          // The account we showed is no longer the one the server resolves.
+          if (errorCode(err) === "github_subject_mismatch") {
+            void queryClient.invalidateQueries({ queryKey: GITHUB_IDENTITY_QUERY_KEY });
+            void queryClient.invalidateQueries({ queryKey: GITHUB_TEAMS_QUERY_KEY });
+          }
+        },
+      },
+    );
+  }
+
   function handleSubmit() {
+    if (githubLive) {
+      handleGitHubSubmit();
+      return;
+    }
     if (!isValid) return;
     // Lazily mint on first submit of this attempt; reuse verbatim on retry.
     keyRef.current ??= newIdempotencyKey();
@@ -378,7 +586,7 @@ export function NewRequestDialog({
     // so `Number(...)` here can only ever produce a whole number from that
     // closed ladder -- never user-typed text, and never sent at all when "".
     const durationHours = durationChoice === "" ? undefined : Number(durationChoice);
-    mutate(
+    accountMutation.mutate(
       {
         provider: provider as Provider,
         accountId,
@@ -411,7 +619,7 @@ export function NewRequestDialog({
       onKeyDown={handleKeyDown}
       className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4"
     >
-      <div className="w-full max-w-[520px] rounded-2xl border border-border-subtle bg-surface p-6 shadow-panel">
+      <div className="max-h-[calc(100dvh-2rem)] w-full max-w-[520px] overflow-y-auto rounded-2xl border border-border-subtle bg-surface p-6 shadow-panel">
         <div className="mb-4 flex items-start justify-between">
           <h2 id="new-request-title" className="font-display text-[19px] font-medium text-ink">
             New request
@@ -425,12 +633,11 @@ export function NewRequestDialog({
           <Field label="Provider" htmlFor="new-request-provider">
             <Select
               id="new-request-provider"
-              value={provider}
+              value={selectedGroup?.value ?? provider}
               onChange={(e) => {
-                const next = e.target.value as Provider | "";
-                onFieldChange<Provider | "">((v) => setProvider(v))(next);
-                setAccountId("");
-                setRole("");
+                const next = e.target.value;
+                const members = derivedProviders.find((option) => option.value === next)?.members;
+                changeProvider(members?.length === 1 ? members[0].value : next);
               }}
             >
               <option value="">Select a provider…</option>
@@ -442,12 +649,234 @@ export function NewRequestDialog({
             </Select>
           </Field>
 
+          {selectedGroup?.members && (
+            <Field label="Tenant" htmlFor="new-request-tenant">
+              <Select
+                id="new-request-tenant"
+                value={provider}
+                onChange={(e) => changeProvider(e.target.value || selectedGroup.value)}
+              >
+                <option value="">Select a tenant…</option>
+                {selectedGroup.members.map((member) => (
+                  <option key={member.value} value={member.value}>
+                    {member.label}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          )}
+
           {/* Task 23 — the GitHub panel. Rendered INSTEAD of the account/role
               controls, which speak the accounts-table vocabulary github has
               no rows in. Everything here is presentation: the principal is
               server-reported, the repository control is disabled pending Task
               23b's catalog route, and nothing submits. */}
-          {isGitHub && (
+          {githubLive && githubOrg && (
+            <div className="space-y-4 rounded-lg border border-border-subtle bg-surface-raised p-4">
+              <div>
+                <span className="mb-1 block text-xs font-medium text-ink-muted">
+                  GitHub access is granted to
+                </span>
+                {/* The login the server resolved for the signed-in person. Text, not an input:
+                    the submit carries it back only as "what was shown". */}
+                {githubOrg.github_login ? (
+                  <p data-testid="github-login" className="text-sm text-ink">
+                    {githubOrg.github_login}
+                  </p>
+                ) : (
+                  <p data-testid="github-identity-unresolved" className="text-sm text-status-fail">
+                    Your GitHub account could not be resolved for {githubOrg.organization_login} (
+                    {githubOrg.unresolved_reason ?? "unknown"}). {GITHUB_IDENTITY_UNRESOLVED_HINT} Or
+                    request access in Slack with <code className="font-mono">/request-access</code>.
+                  </p>
+                )}
+                <p className="mt-1 text-xs text-ink-muted">
+                  {teamMode ? "Team membership" : "Repository access"} can be requested only for yourself.
+                </p>
+              </div>
+
+              {identityOrgs.length > 1 && (
+                <Field label="Organization" htmlFor="new-request-github-org">
+                  <Select
+                    id="new-request-github-org"
+                    value={githubOrg.organization_id}
+                    onChange={(e) => {
+                      keyRef.current = null;
+                      setGithubOrgChoice(e.target.value);
+                      setGithubRepoId("");
+                      setGithubRepoSearch("");
+                      setGithubKind("repository");
+                      setGithubTeamId("");
+                      setTeamDuration(TEAM_DURATIONS[0][0]);
+                    }}
+                  >
+                    {identityOrgs.map((o) => (
+                      <option key={o.organization_id} value={o.organization_id}>
+                        {o.organization_login}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+              )}
+
+              {teamChoiceShown && (
+                <fieldset>
+                  <legend className="mb-1 block text-xs font-medium text-ink-muted">Request access to</legend>
+                  <div className="flex gap-4">
+                    {(["repository", "team"] as const).map((kind) => (
+                      <label key={kind} className="flex items-center gap-2 text-sm text-ink">
+                        <input
+                          ref={kind === "team" ? teamRadioRef : undefined}
+                          type="radio"
+                          name="new-request-github-kind"
+                          checked={githubKind === kind}
+                          onChange={() => onFieldChange<"repository" | "team">(setGithubKind)(kind)}
+                        />
+                        <span>{kind === "team" ? "Team" : "Repository"}</span>
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+              )}
+
+              {!teamMode && (
+                <>
+                  <Field label="Search repositories" htmlFor="new-request-github-repo-search">
+                    <Input
+                      id="new-request-github-repo-search"
+                      placeholder="owner/name"
+                      value={githubRepoSearch}
+                      onChange={(e) => {
+                        keyRef.current = null;
+                        setGithubRepoSearch(e.target.value);
+                      }}
+                    />
+                  </Field>
+                  <Field label="Repository" htmlFor="new-request-github-repo">
+                    <Select
+                      id="new-request-github-repo"
+                      value={githubRepo ? githubRepo.repository_id : ""}
+                      disabled={githubRepositories.isLoading || githubRepositories.isError}
+                      onChange={(e) => onFieldChange<string>(setGithubRepoId)(e.target.value)}
+                    >
+                      <option value="">
+                        {githubRepositories.isLoading
+                          ? "Loading repositories…"
+                          : githubRepositories.isError
+                            ? "Repository list unavailable"
+                            : "Select a repository…"}
+                      </option>
+                      {offeredRepositories.map((r) => (
+                        <option key={r.repository_id} value={r.repository_id}>
+                          {r.name}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+
+                  <Field label="Role" htmlFor="new-request-github-role">
+                    <Select
+                      id="new-request-github-role"
+                      value={githubRole}
+                      onChange={(e) => onFieldChange<GitHubRole | "">(setGithubRole)(e.target.value as GitHubRole | "")}
+                    >
+                      <option value="">Select a role…</option>
+                      {GITHUB_ROLES.map((r) => (
+                        <option key={r} value={r}>
+                          {r}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+
+                  <Field label="Duration" htmlFor="new-request-github-duration">
+                    <Select
+                      id="new-request-github-duration"
+                      value={durationChoice}
+                      onChange={(e) => onFieldChange<string>(setDurationChoice)(e.target.value)}
+                    >
+                      <option value="">Role default</option>
+                      {DURATION_CHOICES.map((hours) => (
+                        <option key={hours} value={hours}>
+                          {hours} {hours === 1 ? "hour" : "hours"}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                </>
+              )}
+
+              {teamMode && (
+                <>
+                  {!githubTeams.data ? (
+                    githubTeams.isError ? (
+                      <div role="alert" className="flex items-center justify-between gap-3">
+                        <p className="text-sm text-status-fail">The team list could not be loaded.</p>
+                        <Button variant="outline" size="sm" onClick={retryTeams}>
+                          Try again
+                        </Button>
+                      </div>
+                    ) : (
+                      <p role="status" className="text-sm text-ink-muted">
+                        Loading teams…
+                      </p>
+                    )
+                  ) : githubTeams.data.teams.length === 0 ? (
+                    <p className="text-sm text-ink-muted">There are no teams you can request right now.</p>
+                  ) : (
+                    <div>
+                      <Field label="Team" htmlFor="new-request-github-team">
+                        <Select
+                          id="new-request-github-team"
+                          value={githubTeam ? githubTeam.team_id : ""}
+                          aria-describedby={temporaryUntil ? TEAM_HINT_ID : undefined}
+                          onChange={(e) => onFieldChange<string>(setGithubTeamId)(e.target.value)}
+                        >
+                          <option value="">Select a team…</option>
+                          {githubTeams.data.teams.map((t) => (
+                            <option key={t.team_id} value={t.team_id}>
+                              {t.name}
+                            </option>
+                          ))}
+                        </Select>
+                      </Field>
+                      {temporaryUntil && (
+                        <p id={TEAM_HINT_ID} className="mt-1 text-xs text-ink-muted">
+                          Temporary access until {formatDateTime(temporaryUntil)}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  <Field label="Duration" htmlFor="new-request-github-team-duration">
+                    <Select
+                      id="new-request-github-team-duration"
+                      value={teamDuration}
+                      onChange={(e) => onFieldChange<string>(setTeamDuration)(e.target.value)}
+                    >
+                      {TEAM_DURATIONS.map(([value, label]) => (
+                        <option key={value} value={value}>
+                          {label}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                </>
+              )}
+
+              {/* The Admin caveat is about repository roles. */}
+              {!teamMode && (
+                <p
+                  data-testid="github-admin-scope-note"
+                  className="border-t border-border-subtle pt-3 text-xs text-ink-muted"
+                >
+                  {ADMIN_SCOPE_NOTE}
+                </p>
+              )}
+            </div>
+          )}
+
+          {isGitHub && !githubLive && (
             <div className="space-y-4 rounded-lg border border-border-subtle bg-surface-raised p-4">
               {/* THE PRINCIPAL IS RENDERED AS TEXT, NOT AS AN INPUT.
                   Not reading a principal from the form is strictly stronger
@@ -464,7 +893,8 @@ export function NewRequestDialog({
                   {me.data?.email ?? "your signed-in account"}
                 </p>
                 <p className="mt-1 text-xs text-ink-muted">
-                  Repository access can be requested only for yourself.
+                  {githubKind === "team" ? "Team membership" : "Repository access"} can be requested only for
+                  yourself.
                 </p>
               </div>
 

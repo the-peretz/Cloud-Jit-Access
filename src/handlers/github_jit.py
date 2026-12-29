@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import json
 import logging
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -50,8 +51,11 @@ from typing import Literal
 
 from src.core.github_requests import is_github_provider
 from src.github_jit.models import ROLE_ORDER, OperationLifecycleState
+from src.github_jit.org_config import OrganizationConfig, parse_organizations
 from src.github_jit.policy import PolicyBlocked
 from src.github_jit.policy_messages import policy_blocked_message
+from src.github_jit.requester_ids import mcp_actor_id, web_actor_id
+from src.handlers import boundary_runtime
 from src.security.slack_rendering import RenderContext
 
 logger = logging.getLogger(__name__)
@@ -109,6 +113,12 @@ SUBMIT_SEAM_BOUND = True
 #: every pre-submission refusal, because Slack renders a field error under the
 #: block it names and the repository is the field all three states are about.
 ERROR_BLOCK_ID = "repository_block"
+
+#: The organization step, shown only when the multi-org flag is on and two or
+#: more organizations are configured. The boundary routes on the callback id.
+GITHUB_ORG_SELECT_CALLBACK_ID = "github_org_select_modal"
+GITHUB_ORG_BLOCK_ID = "github_org_block"
+GITHUB_ORG_ACTION_ID = "github_org_select"
 
 
 #: Moved to ``src.github_jit.policy_messages`` (Task 13, imported at module
@@ -424,8 +434,83 @@ def _repository_option(repo) -> dict | None:
     return {"text": {"type": "plain_text", "text": label}, "value": repo.repository_id}
 
 
+def build_org_select_view(organizations: OrganizationConfig) -> dict:
+    """The organization step. Option values are organization ids, in list order, with
+    no ``initial_option``: the requester chooses, the form never guesses."""
+    return {
+        "type": "modal",
+        "callback_id": GITHUB_ORG_SELECT_CALLBACK_ID,
+        "title": {"type": "plain_text", "text": "GitHub Access Request"},
+        "submit": {"type": "plain_text", "text": "Next"},
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "blocks": [
+            {
+                "type": "input",
+                "block_id": GITHUB_ORG_BLOCK_ID,
+                "label": {"type": "plain_text", "text": "Organization"},
+                "element": {
+                    "type": "static_select",
+                    "action_id": GITHUB_ORG_ACTION_ID,
+                    "placeholder": {"type": "plain_text", "text": "Choose an organization"},
+                    "options": [
+                        {"text": {"type": "plain_text", "text": org.login}, "value": org.organization_id}
+                        for org in organizations.organizations
+                    ],
+                },
+            }
+        ],
+    }
+
+
+def _picker_organization(body, deps, *, allow_non_primary: bool) -> str | None:
+    """The organization whose catalog this picker request may read, or ``None``.
+
+    EVERY failure is ``None`` and the caller answers an empty list: an unbound
+    verifier, unparseable metadata, a MAC that does not verify for this actor and
+    this view, an organization outside the configured list, or a non-primary
+    organization while ``allow_non_primary`` is false. The organization is taken
+    from the VERIFIED blob only, never from the request. Nothing here logs the
+    metadata or the MAC.
+    """
+    from src.security.modal_metadata import MetadataRejected
+
+    verify = getattr(deps, "verify_modal_metadata", None)
+    if verify is None:
+        logger.warning("github_jit.picker.verifier_unbound")
+        return None
+    view = body.get("view") if isinstance(body.get("view"), dict) else {}
+    user = body.get("user") if isinstance(body.get("user"), dict) else {}
+    view_id, actor_id = view.get("id"), user.get("id")
+    if not isinstance(view_id, str) or not view_id or not isinstance(actor_id, str) or not actor_id:
+        logger.warning("github_jit.picker.unbound_request")
+        return None
+    try:
+        metadata = json.loads(view.get("private_metadata", ""))
+    except (TypeError, ValueError, RecursionError):
+        logger.warning("github_jit.picker.metadata_unreadable")
+        return None
+    try:
+        verified = verify(metadata, actor_id=actor_id, view_id=view_id)
+    except MetadataRejected as rejected:
+        logger.warning("github_jit.picker.metadata_rejected reason=%s", rejected.reason)
+        return None
+    organization_id = verified.organization_id
+    if organization_id not in deps.organizations:
+        logger.warning("github_jit.picker.organization_not_configured")
+        return None
+    if organization_id != deps.organizations.primary.organization_id and not allow_non_primary:
+        logger.warning("github_jit.picker.non_primary_paused")
+        return None
+    return organization_id
+
+
 def handle_repository_options(ack, body, **kwargs):
     """The repository external_select. PICKER DATA, and only picker data.
+
+    Serves the catalog of the organization the form's MAC names -- verified for this
+    actor and this view -- and nothing else. ``allow_non_primary`` is the boundary's
+    answer to "may a non-primary organization be served right now" (it owns the
+    flag read); absent means no.
 
     Reads the published catalog snapshot -- never a live provider call: this
     runs inside Slack's option-load budget on every keystroke. The snapshot is
@@ -440,11 +525,17 @@ def handle_repository_options(ack, body, **kwargs):
     results. A raise here would leave the picker spinning forever.
     """
     deps = kwargs.get("_deps") or default_deps()
+    allow_non_primary = kwargs.get("allow_non_primary", False) is True
     raw_query = body.get("value", "")
     query = raw_query.strip().casefold() if isinstance(raw_query, str) else ""
 
+    organization_id = _picker_organization(body, deps, allow_non_primary=allow_non_primary)
+    if organization_id is None:
+        ack(options=[])
+        return
+
     try:
-        snapshot = deps.read_catalog()
+        snapshot = deps.read_catalog(organization_id=organization_id)
     except LookupError:
         logger.warning("github_jit.picker.no_catalog -- the repository catalog has not been published")
         ack(options=[])
@@ -487,12 +578,14 @@ def parse_submission(body: dict) -> dict:
     verify its boundary-issued MAC and refuse a mismatch with the re-resolved
     identity. Nothing here reads a principal out of it.
     """
-    import json
-
     if not isinstance(body.get("view"), dict):
         raise ValueError("Slack modal view is missing")  # noqa: TRY004 -- see the field loop below
     view = body["view"]
-    metadata = json.loads(view.get("private_metadata", ""))
+    try:
+        metadata = json.loads(view.get("private_metadata", ""))
+    except RecursionError as error:
+        # Deep nesting is not a ValueError; the boundary caller refuses ValueError cleanly.
+        raise ValueError("Slack modal metadata is nested too deeply") from error
     if not isinstance(metadata, dict):
         raise ValueError("Slack modal metadata is invalid")  # noqa: TRY004 -- see the field loop below
     values = view.get("state", {}).get("values")
@@ -577,7 +670,7 @@ def submit(ack, body: dict, client=None, _deps=None) -> None:
         return
 
     try:
-        resolution = deps.resolve_identity(slack_user_id=fields["slack_user_id"])
+        resolution = deps.resolve_identity(slack_user_id=fields["slack_user_id"], organization_id=deps.organization_id)
     except IdentityUnresolved as unresolved:
         logger.warning("github_jit.submit.identity_unresolved reason=%s", unresolved.reason)
         ack(
@@ -628,7 +721,7 @@ def submit_lazy(body: dict, client=None, _deps=None) -> None:
         return
 
     try:
-        resolution = deps.resolve_identity(slack_user_id=fields["slack_user_id"])
+        resolution = deps.resolve_identity(slack_user_id=fields["slack_user_id"], organization_id=deps.organization_id)
     except IdentityUnresolved:
         return
     identity = resolution.identity
@@ -686,6 +779,7 @@ def _create_record(fields: dict, *, identity, requester_email: str, deps, now: d
         inputs=inputs,
         now=now,
         requester_email=requester_email,
+        requester_slack_user_id=fields["slack_user_id"],
     )
 
 
@@ -815,6 +909,13 @@ def post_receipt(
     return ReceiptResult(outcome="posted", channel=posted_channel, ts=ts)
 
 
+class RepositoryNotInOrganization(Exception):
+    """The submitted repository is not in the published catalog of the organization the
+    form's MAC names. Raised before identity resolution and before any authority
+    write: the repository id comes from a field the requester can edit, so the
+    organization it belongs to is checked here, never assumed from the picker."""
+
+
 class SubjectMismatch(Exception):
     """The GitHub identity the requester was shown differs, by id, from the one
     their corporate account resolves to now. Carries the four values the
@@ -867,23 +968,19 @@ def create_from_boundary(
     """
     fields = {**fields, "slack_user_id": verified_actor_id}
 
-    resolution = deps.resolve_identity(slack_user_id=verified_actor_id)
+    # THE CROSS-TENANT CHECK. ``fields["organization_id"]`` is the MAC'd one (the
+    # boundary overwrites it before this call). An unbound seam REFUSES: a skipped
+    # check would let a hand-built bundle serve any repository id.
+    if deps.repository_in_catalog is None or not deps.repository_in_catalog(
+        organization_id=fields["organization_id"], repository_id=fields["repository_id"]
+    ):
+        logger.warning("github_jit.submission.repository_not_in_organization")
+        raise RepositoryNotInOrganization
+
+    resolution = deps.resolve_identity(slack_user_id=verified_actor_id, organization_id=fields["organization_id"])
     identity = resolution.identity
 
-    if str(shown_subject["github_user_id"]) != str(identity.github_user_id):
-        logger.warning(
-            "github_jit.submission.subject_mismatch shown_id=%s bound_id=%s",
-            shown_subject["github_user_id"],
-            identity.github_user_id,
-        )
-        raise SubjectMismatch(
-            shown_id=str(shown_subject["github_user_id"]),
-            shown_login=str(shown_subject["github_login"]),
-            bound_id=str(identity.github_user_id),
-            bound_login=str(identity.github_login),
-        )
-    if str(shown_subject["github_login"]) != str(identity.github_login):
-        logger.info("github_jit.submission.subject_login_changed github_user_id=%s", identity.github_user_id)
+    check_shown_subject(shown_subject, identity)
 
     entitlement = deps.read_entitlement(
         organization_id=fields["organization_id"],
@@ -903,106 +1000,145 @@ def create_from_boundary(
     return _create_record(fields, identity=identity, requester_email=resolution.corporate_email, deps=deps, now=now)
 
 
-#: The actor id prefix a WEB-originated intent carries.
-#:
-#: An intent's ``actor_id`` must equal ``identity.actor_id`` (``GrantIntent``
-#: enforces it -- self-only access), and the Slack path uses the Slack user id
-#: for both. A web requester has no Slack user id, so the actor is derived from
-#: the ASSERTED email, and the prefix records WHICH SURFACE proved it. That
-#: matters for an auditor reading a stored intent: ``U01ABCDEFGH`` was proven by
-#: a Slack HMAC, ``web:alice@acme.example`` by a KMS-signed web assertion, and
-#: an actor id that did not say which would make the two indistinguishable
-#: after the fact.
-WEB_ACTOR_PREFIX = "web:"
+def check_shown_subject(shown_subject: Mapping[str, str], identity) -> None:
+    """Refuse when the form showed another GitHub user id than the one bound now."""
+    if str(shown_subject["github_user_id"]) != str(identity.github_user_id):
+        logger.warning(
+            "github_jit.submission.subject_mismatch shown_id=%s bound_id=%s",
+            shown_subject["github_user_id"],
+            identity.github_user_id,
+        )
+        raise SubjectMismatch(
+            shown_id=str(shown_subject["github_user_id"]),
+            shown_login=str(shown_subject["github_login"]),
+            bound_id=str(identity.github_user_id),
+            bound_login=str(identity.github_login),
+        )
+    if str(shown_subject["github_login"]) != str(identity.github_login):
+        logger.info("github_jit.submission.subject_login_changed github_user_id=%s", identity.github_user_id)
 
 
-def web_actor_id(verified_email: str) -> str:
-    """The actor id for a web-originated request, from the ASSERTED email."""
-    return f"{WEB_ACTOR_PREFIX}{verified_email}"
+class RepositoryNotRequestable(Exception):
+    """The repository is in the organization's published catalog but is archived
+    or not writable, so a collaborator permission cannot be applied to it. Raised
+    before identity resolution and before any authority write."""
 
 
-def create_from_web_boundary(*, fields: dict, verified_email: str, deps) -> dict:
-    """Create the authority snapshot from a WEB assertion. TASK 23B.
+def create_from_email_boundary(
+    *,
+    fields: dict,
+    verified_email: str,
+    surface: Literal["web", "mcp"],
+    shown_subject: Mapping[str, str] | None,
+    requester_slack_user_id: str | None,
+    deps,
+    now: datetime,
+    deadline: "Deadline | None" = None,  # noqa: F821 -- imported lazily where used
+) -> "RequestRecord":  # noqa: F821 -- src.github_jit.authority is not imported at module level
+    """Create the authority snapshot from an EMAIL-KEYED surface (web or MCP).
 
-    THE EMAIL-KEYED SIBLING OF :func:`create_from_boundary`, and a SEAM rather
-    than a rewrite. The resolver underneath is already email-keyed: the Slack
-    variant uses its Slack user id only to look an email up
-    (``_resolve_requester_email``) before calling
-    ``resolve_identity_from_snapshot(corporate_identity=email)``. A web
-    assertion carries the verified email DIRECTLY, so this variant skips that
-    lookup entirely -- there is no Slack profile to read and no Slack client to
-    read it with.
+    The email sibling of :func:`create_from_boundary`, same order: discard the
+    body's principal claims, check the catalog and requestability, resolve the
+    identity in the REQUESTED organization, compare the shown subject, run the
+    preflight, check the deadline floor, then create. Everything before the
+    create can refuse, and refusals RAISE.
 
-    ``verified_email`` IS THE ONLY PRINCIPAL. It comes from
-    ``web_ingress.WebIdentity.email``, authenticated by the boundary against the
-    protected token store and carried in a KMS-signed assertion whose
-    ``kms:Sign`` grant no general handler role holds. ``fields`` may carry a
-    ``slack_user_id`` or a ``requester_email`` -- a hand-crafted POST can carry
-    anything -- and neither is read. The one thing this function does with
-    ``fields``' principal-shaped keys is DISCARD them, so a later edit that
-    started trusting one has to delete a line rather than add one.
+    ``verified_email`` is the ONLY principal. It comes from an authenticated
+    assertion (web) or a verified OAuth identity (MCP); ``fields`` may carry
+    principal-shaped keys and they are discarded, never compared. A blank email
+    is a request with no requester and raises ``IdentityUnresolved``.
 
-    A BLANK EMAIL IS NOT A DEGRADED MODE. It is a request with no requester, so
-    it raises ``IdentityUnresolved`` rather than proceeding to build an intent
-    whose actor id is the bare prefix.
+    ``shown_subject`` is a CHECK, never a source, and only the web console has
+    one to give (it showed the requester their GitHub account); MCP passes
+    ``None`` and no comparison happens. Only a differing GitHub user id refuses.
 
-    RETURNS THE SNAPSHOT, and that is the WEB CONFIRMATION DECISION made
-    concrete. The Slack path's receipt is a gateway-posted DM
-    keyed by Slack user id; a browser has no channel to post back to,
-    and ``post_confirmation`` called with an email would either be refused by
-    the gateway or DM a channel named after an address. So the web deps leave
-    ``post_confirmation`` unbound and the created snapshot travels back in the
-    response the console is already awaiting. Returning a dict rather than
-    ``None``: a caller that has to render a confirmation cannot do it from
-    ``None``, and this is the one surface where the requester is still on the
-    line when the write completes.
+    ``requester_slack_user_id`` is the requester's Slack id when the caller could
+    resolve one (the approver exemption from the MCP manual floor); it is handed
+    to ``create_request`` untouched.
 
-    Refusals RAISE, matching the Slack variant, because there is no modal to
-    write a field error into and a ``None`` a caller forgot to check would
-    present a refused request as a created one.
+    Returns the record and posts nothing: the caller commits the submission and
+    answers on its own surface.
     """
+    if surface not in ("web", "mcp"):
+        raise ValueError("surface must be 'web' or 'mcp'")
     if not isinstance(verified_email, str) or not verified_email.strip():
         raise IdentityUnresolved("corporate_identity_unavailable")
     email = verified_email.strip()
 
-    # The claim, DISCARDED rather than compared. See the docstring: there is no
-    # case in which a body-supplied principal should be preferred, so there is
-    # no comparison to get wrong.
+    # DISCARDED rather than compared: there is no case in which a body-supplied
+    # principal should be preferred, so there is no comparison to get wrong.
     fields = {key: value for key, value in fields.items() if key not in _PRINCIPAL_CLAIM_KEYS}
+    organization_id = fields["organization_id"]
+    repository_id = fields["repository_id"]
 
-    identity = deps.resolve_identity(corporate_identity=email)
+    # THE CROSS-TENANT CHECK. An unbound seam REFUSES.
+    repository = (
+        None
+        if deps.repository_record is None
+        else deps.repository_record(organization_id=organization_id, repository_id=repository_id)
+    )
+    if repository is None:
+        logger.warning("github_jit.email_submission.repository_not_in_organization surface=%s", surface)
+        raise RepositoryNotInOrganization
+    if repository.archived or not repository.writable:
+        logger.info("github_jit.email_submission.repository_not_requestable surface=%s", surface)
+        raise RepositoryNotRequestable
+
+    identity = deps.resolve_identity(corporate_identity=email, organization_id=organization_id, surface=surface)
+
+    if shown_subject is not None:
+        if str(shown_subject["github_user_id"]) != str(identity.github_user_id):
+            logger.warning(
+                "github_jit.email_submission.subject_mismatch shown_id=%s bound_id=%s",
+                shown_subject["github_user_id"],
+                identity.github_user_id,
+            )
+            raise SubjectMismatch(
+                shown_id=str(shown_subject["github_user_id"]),
+                shown_login=str(shown_subject["github_login"]),
+                bound_id=str(identity.github_user_id),
+                bound_login=str(identity.github_login),
+            )
+        if str(shown_subject["github_login"]) != str(identity.github_login):
+            logger.info("github_jit.email_submission.subject_login_changed github_user_id=%s", identity.github_user_id)
 
     entitlement = deps.read_entitlement(
-        organization_id=fields["organization_id"],
-        repository_id=fields["repository_id"],
-        github_user_id=identity.github_user_id,
+        organization_id=organization_id, repository_id=repository_id, github_user_id=identity.github_user_id
     )
-    refusal = preflight(entitlement, requested_role=fields["role"], now=deps.now)
+    refusal = preflight(entitlement, requested_role=fields["role"], now=now)
     if refusal is not None:
         raise PreflightRefused(refusal)
 
+    deadline = deadline if deadline is not None else deps.deadline
+    if deadline is not None:
+        from src.security.deadline import POLICY_FLOOR_SECONDS
+
+        if not deadline.allows(POLICY_FLOOR_SECONDS):
+            raise SubmitBusy("policy_floor")
+
+    # The VERIFIED email itself, never ``identity.evidence_ref`` (see
+    # ``_create_record``: passing the saml: string to policy was the live
+    # 2026-09-27 bug). Every argument is named; ``fields`` is never splatted.
     inputs = deps.load_inputs(role=fields["role"], requester_email=email)
     record = deps.create_request(
-        verified_actor_id=web_actor_id(email),
+        verified_actor_id=identity.actor_id,
         identity=identity,
-        organization_id=fields["organization_id"],
-        repository_id=fields["repository_id"],
+        organization_id=organization_id,
+        repository_id=repository_id,
         role=fields["role"],
         requested_duration_hours=fields.get("requested_duration_hours"),
         justification=fields["justification"],
         inputs=inputs,
-        now=deps.now,
+        now=now,
         requester_email=email,
+        requester_slack_user_id=requester_slack_user_id,
     )
-    intent = record.intent
-    logger.info("github_jit.web_submission.created intent=%s", getattr(intent, "intent_id", "unknown"))
-    return {
-        "intent_id": intent.intent_id,
-        "organization_id": intent.organization_id,
-        "repository_id": intent.repository_id,
-        "role": intent.role,
-        "requested_duration_hours": intent.requested_duration_hours,
-    }
+    logger.info(
+        "github_jit.email_submission.created surface=%s intent=%s",
+        surface,
+        getattr(getattr(record, "intent", None), "intent_id", "unknown"),
+    )
+    return record
 
 
 #: The principal-shaped keys a web submission body might carry, all discarded.
@@ -1011,7 +1147,7 @@ def create_from_web_boundary(*, fields: dict, verified_email: str, deps) -> dict
 #:
 #: HONEST NOTE ON WHAT THIS FILTER BUYS: it is one of TWO REDUNDANT GUARDS, and
 #: deleting it alone kills no test. That is a property of the code rather than a
-#: hole in the suite -- the other guard is that ``create_from_web_boundary``
+#: hole in the suite -- the other guard is that ``create_from_email_boundary``
 #: names every argument to ``deps.create_request`` EXPLICITLY and never splats
 #: ``fields``, so with that intact an unfiltered key has no path to the write
 #: anyway. Removing BOTH does fail
@@ -1032,7 +1168,7 @@ def _validated_approval_channel(read_raw) -> str | None:
 
     Kept as its own module-level function, separate from ``boundary_deps``'s
     lambda, for two reasons: it is unit-testable without an environment
-    (``boundary_deps`` needs ``GITHUB_ORGANIZATION_ID`` etc. just to
+    (``boundary_deps`` needs ``GITHUB_ORGANIZATIONS`` etc. just to
     construct), and ``display_context`` cannot itself tell "unconfigured"
     apart from "misconfigured" -- by the time it sees ``None`` back from
     ``deps.read_approval_channel``, both look identical. This is the one
@@ -1089,7 +1225,8 @@ def boundary_deps(*, deadline=None) -> Deps:
     from src.services.dynamo import get_config_value
 
     region = os.environ.get("AWS_REGION", "us-east-1")
-    organization_id = os.environ["GITHUB_ORGANIZATION_ID"]
+    organizations = parse_organizations(os.environ["GITHUB_ORGANIZATIONS"])
+    organization_id = organizations.primary.organization_id
     if deadline is None:
         catalog_store, authority_store, replay_store = _boundary_stores(
             region,
@@ -1101,17 +1238,15 @@ def boundary_deps(*, deadline=None) -> Deps:
         load_inputs = load_policy_inputs
         read_config = get_config_value
         read_entitlement = _production_entitlement_reader(region)
-        resolve_identity = _production_identity_resolver(
-            catalog_store, organization_id, slack_client_factory=_get_boundary_slack_client
-        )
+        resolve_identity = _production_identity_resolver(catalog_store, slack_client_factory=_get_boundary_slack_client)
     else:
-        from src.app_identity_boundary import _bounded_dynamodb, _get_decision_stores
         from src.security.policy_authority import PolicyAuthorityStore
 
-        bounded_resource, _bounded_client = _bounded_dynamodb()
+        runtime = boundary_runtime.current()
+        bounded_resource, _bounded_client = runtime.bounded_dynamodb()
         # The SAME objects the handler later reads back from: the claim,
         # the intent and the replay row must live in one store each.
-        decision_stores = _get_decision_stores(bounded=True)
+        decision_stores = runtime.decision_stores(bounded=True)
         authority_store = decision_stores["authority_store"]
         replay_store = decision_stores["replay_store"]
         catalog_store = _bounded_catalog_store(os.environ["GITHUB_CATALOG_TABLE"], region)
@@ -1123,7 +1258,7 @@ def boundary_deps(*, deadline=None) -> Deps:
         )
         read_config = functools.partial(get_config_value, dynamodb_resource=bounded_resource)
         read_entitlement = _production_entitlement_reader(region, bounded=True)
-        resolve_identity = _production_identity_resolver(catalog_store, organization_id, deadline=deadline)
+        resolve_identity = _production_identity_resolver(catalog_store, deadline=deadline)
     # ONE `now` for the whole bundle: `Deps.now` and the confirm-evidence
     # timestamp below must agree, or a test (and an auditor) would see two
     # different "when" values for the same submission.
@@ -1212,54 +1347,140 @@ def boundary_deps(*, deadline=None) -> Deps:
         return response
 
     def _mint_modal_metadata(**kwargs):
-        # Imported and called at MINT time: the key reads the signing secret
+        # Resolved and called at MINT time: the key reads the signing secret
         # from SSM, which must not happen when the bundle is merely built.
-        from src.app_identity_boundary import _github_modal_metadata_key
         from src.security.modal_metadata import mint_metadata
 
-        return mint_metadata(key=_github_modal_metadata_key(), **kwargs)
+        return mint_metadata(key=boundary_runtime.current().modal_metadata_key(), **kwargs)
+
+    def _verify_modal_metadata(metadata, *, actor_id, view_id):
+        # The same key and the same bundle clock the submit path verifies with.
+        from src.security.modal_metadata import verify_metadata
+
+        return verify_metadata(
+            metadata,
+            key=boundary_runtime.current().modal_metadata_key(),
+            actor_id=actor_id,
+            view_id=view_id,
+            now_epoch=int(now.timestamp()),
+        )
 
     return Deps(
         resolve_identity=resolve_identity,
-        read_catalog=lambda: read_catalog_snapshot(catalog_store),
+        read_catalog=lambda *, organization_id: read_catalog_snapshot(catalog_store, organization_id=organization_id),
         load_inputs=load_inputs,
         create_request=_create,
         post_confirmation=_post_confirmation,
         read_entitlement=read_entitlement,
         read_prior=lambda *, intent_id: authority_store.read_intent_for_action(intent_id),
         organization_id=organization_id,
+        organizations=organizations,
         now=now,
         read_approval_channel=functools.partial(_validated_approval_channel, lambda: read_config("approval_channel")),
-        read_repository_name=lambda repository_id: read_repository_name(catalog_store, repository_id=repository_id),
+        read_repository_name=lambda repository_id, *, organization_id: read_repository_name(
+            catalog_store, organization_id=organization_id, repository_id=repository_id
+        ),
         mint_modal_metadata=_mint_modal_metadata,
+        verify_modal_metadata=_verify_modal_metadata,
+        repository_in_catalog=_catalog_membership_reader(catalog_store),
     )
 
 
-def web_boundary_deps() -> Deps:
-    """The bundle for a WEB request in the TRUSTED BOUNDARY process. TASK 23B.
+def _catalog_membership_reader(catalog_store):
+    """``Deps.repository_in_catalog``: is this repository a row of THIS organization's
+    published catalog?
 
-    The same process and the same grants as :func:`boundary_deps` -- this is
-    still the one process holding ``dynamodb:PutItem`` on the authority table --
-    and it differs in exactly two seams, both because the surface differs:
+    Membership only, not writability: this answers "which organization does this id belong
+    to", and the authority re-checks the repository with fresh evidence at grant time.
+    A pointer GetItem plus one row GetItem, never the whole generation. "Not published",
+    a pointer naming another organization and an absent row are ``False``. A pointer that is
+    malformed (e.g. no ``generation``) RAISES, as does a transport error, so the caller answers
+    busy, not "wrong organization" (fails closed; nothing is written)."""
 
-    ``resolve_identity`` IS EMAIL-KEYED. The Slack resolver reads a Slack
-    profile to discover the requester's email; a web assertion carries the
-    verified email already, so this one takes it directly and skips a lookup
-    that has no input on this surface. Everything below the lookup -- the
-    identity snapshot, the staleness self-block, the duplicate/inactive/
-    conflicting-mapping refusals -- is the SAME code, called with the same
-    argument the Slack path eventually computes.
+    def in_catalog(*, organization_id: str, repository_id: str) -> bool:
+        return bool(_read_catalog_repository_item(catalog_store, organization_id, repository_id))
 
-    ``post_confirmation`` IS UNBOUND, deliberately, and left as ``None`` rather
-    than stubbed. There is no DM channel for a browser; the confirmation is the
-    snapshot ``create_from_web_boundary`` returns. A stub that silently no-oped
-    would let a future edit call it and believe a confirmation had been
-    delivered, so the seam fails loudly instead.
+    return in_catalog
+
+
+def _read_catalog_repository_item(
+    catalog_store, organization_id: str, repository_id: str, *, raise_if_not_published: bool = False
+) -> dict | None:
+    """One repository row of the organization's published catalog, or ``None``
+    ("not published", a pointer naming another organization, an absent row).
+
+    ``raise_if_not_published`` lets ``SnapshotNotPublished`` propagate instead, for the
+    caller that must tell "the catalog is not published yet" (a rollout gate, 503) from
+    "this repository is not in it" (400)."""
+    from src.github_jit.catalog import (
+        CATALOG_POINTER_SK,
+        SnapshotNotPublished,
+        SnapshotOrganizationMismatch,
+        read_current_pointer,
+    )
+
+    try:
+        pointer, layout = read_current_pointer(catalog_store, CATALOG_POINTER_SK, organization_id=organization_id)
+    except SnapshotNotPublished:
+        if raise_if_not_published:
+            raise
+        return None
+    except SnapshotOrganizationMismatch:
+        return None
+    return catalog_store.read_repository_item(
+        layout=layout, generation=int(pointer["generation"]), repository_id=repository_id
+    )
+
+
+def _catalog_record_reader(catalog_store):
+    """``Deps.repository_record``: the published row for one repository, as a
+    ``RepositoryRecord``, or ``None`` when this organization's catalog has no such row.
+    Same point read as :func:`_catalog_membership_reader`, except that a catalog that is not
+    published yet RAISES ``SnapshotNotPublished`` (see ``is_catalog_not_published``): the
+    email surfaces answer that 503 ``github_catalog_unavailable``, not 400."""
+
+    def record(*, organization_id: str, repository_id: str):
+        from src.github_jit.catalog import RepositoryRecord
+
+        item = _read_catalog_repository_item(catalog_store, organization_id, repository_id, raise_if_not_published=True)
+        return RepositoryRecord.from_item(item) if item else None
+
+    return record
+
+
+def is_catalog_not_published(error: BaseException) -> bool:
+    """Is this the "organization not published yet" state, as opposed to a damaged catalog?
+
+    Lives here so the boundary asks without importing ``catalog`` itself."""
+    from src.github_jit.catalog import SnapshotNotPublished
+
+    return isinstance(error, SnapshotNotPublished)
+
+
+def web_boundary_deps(*, deadline: "Deadline | None" = None) -> Deps:  # noqa: F821 -- lazy import
+    """The bundle for an EMAIL-KEYED request (web console, MCP) in the TRUSTED BOUNDARY.
+
+    The same process and the same grants as :func:`boundary_deps`, differing in
+    the seams the surface changes:
+
+    ``resolve_identity`` IS EMAIL-KEYED and ORG-AWARE: a verified email arrives
+    directly, so there is no Slack profile to read, and the organization is the
+    one the request names rather than the primary.
+
+    ``post_confirmation`` IS UNBOUND, deliberately: a browser (or an MCP client)
+    has no DM channel, and a stub that silently no-oped would let a later edit
+    believe a confirmation had been delivered.
+
+    EVERY STORE IS BUILT ON ``email_surface_client_config()``, never the Slack
+    ack-path clients: these paths run on a 12 s budget and want botocore's retries
+    (the ack path's one attempt / 1 s read would fail a slow-but-working call).
+
+    ``deadline`` is carried on the bundle so :func:`create_from_email_boundary`
+    enforces the policy floor against the request's own budget.
 
     A SEPARATE FUNCTION rather than a parameter on ``boundary_deps``: "which
-    surface am I serving?" answered by a conditional inside one bundle is
-    exactly the shape ``boundary_deps``' own docstring rejects for "which
-    process am I?", and for the same reason.
+    surface am I serving?" answered by a conditional inside one bundle is the
+    shape ``boundary_deps``' own docstring rejects.
     """
     import os
 
@@ -1268,8 +1489,9 @@ def web_boundary_deps() -> Deps:
     from src.github_jit.inputs import load_policy_inputs
 
     region = os.environ.get("AWS_REGION", "us-east-1")
-    organization_id = os.environ["GITHUB_ORGANIZATION_ID"]
-    catalog_store, authority_store, replay_store = _boundary_stores(
+    organizations = parse_organizations(os.environ["GITHUB_ORGANIZATIONS"])
+    organization_id = organizations.primary.organization_id
+    catalog_store, authority_store, replay_store = _email_surface_stores(
         region,
         os.environ["GITHUB_CATALOG_TABLE"],
         os.environ["GITHUB_AUTHORITY_TABLE"],
@@ -1282,16 +1504,18 @@ def web_boundary_deps() -> Deps:
 
     return Deps(
         resolve_identity=_web_identity_resolver(catalog_store),
-        read_catalog=lambda: read_catalog_snapshot(catalog_store),
+        read_catalog=lambda *, organization_id: read_catalog_snapshot(catalog_store, organization_id=organization_id),
         load_inputs=load_policy_inputs,
         create_request=_create,
-        # See the docstring: no DM channel exists for a browser, and the
-        # confirmation is the returned snapshot.
         post_confirmation=None,
-        read_entitlement=_production_entitlement_reader(region),
+        read_entitlement=_production_entitlement_reader(region, email_surface=True),
         read_prior=lambda *, intent_id: authority_store.read_intent_for_action(intent_id),
         organization_id=organization_id,
+        organizations=organizations,
         now=datetime.now(UTC),
+        repository_in_catalog=_catalog_membership_reader(catalog_store),
+        repository_record=_catalog_record_reader(catalog_store),
+        deadline=deadline,
     )
 
 
@@ -1323,7 +1547,7 @@ def _web_identity_resolver(catalog_store):
     at the authority rather than a grant to the wrong subject.
     """
 
-    def resolve(*, corporate_identity: str):
+    def resolve(*, corporate_identity: str, organization_id: str, surface: str):
         from datetime import UTC as _UTC
         from datetime import datetime as _datetime
 
@@ -1334,9 +1558,11 @@ def _web_identity_resolver(catalog_store):
         email = (corporate_identity or "").strip()
         if not email:
             raise IdentityUnresolved("corporate_identity_unavailable")
+        if surface not in ("web", "mcp"):
+            raise ValueError("surface must be 'web' or 'mcp'")
 
         try:
-            snapshot = read_identity_snapshot(catalog_store)
+            snapshot = read_identity_snapshot(catalog_store, organization_id=organization_id)
         except LookupError:
             raise IdentityUnresolved("identity_snapshot_unavailable") from None
 
@@ -1355,9 +1581,9 @@ def _web_identity_resolver(catalog_store):
             raise IdentityUnresolved("identity_incomplete")
         return VerifiedGitHubIdentity(
             # The actor id records the SURFACE that proved this email; see
-            # WEB_ACTOR_PREFIX. GrantIntent requires actor_id == identity.actor_id
+            # requester_ids. GrantIntent requires actor_id == identity.actor_id
             # (self-only), so the two are derived from one expression.
-            actor_id=web_actor_id(email),
+            actor_id=(web_actor_id if surface == "web" else mcp_actor_id)(email),
             github_user_id=resolution.github_user_id,
             github_login=resolution.github_login,
             evidence_ref=f"saml:{email}",
@@ -1369,25 +1595,21 @@ def _web_identity_resolver(catalog_store):
 def _get_boundary_slack_client():
     """The boundary's OWN ``WebClient``, resolved lazily.
 
-    Deferred to call time, exactly like :func:`_get_gateway` below: importing
-    ``app_identity_boundary`` at module scope would put the boundary's module
-    on the GENERAL Slack Lambda's import path, and this module is imported
-    there.
+    Read through :mod:`src.handlers.boundary_runtime` at call time, exactly
+    like :func:`_get_gateway` below: this module never imports
+    ``app_identity_boundary``, because the GENERAL Slack Lambda imports this
+    module and must not carry the boundary on its import path.
 
     A read (``users.info``), not a protected-message mutation, so it does not
     go through the gateway: the gateway's job is to keep ordinary code from
     editing protected messages without a token, and this process is the one
     that legitimately holds the token.
     """
-    from src.app_identity_boundary import _get_slack_client
-
-    return _get_slack_client()
+    return boundary_runtime.current().slack_client()
 
 
 def _get_gateway():
-    from src.app_identity_boundary import _get_gateway as gateway
-
-    return gateway()
+    return boundary_runtime.current().gateway()
 
 
 def _dm(client, user_id: str, text: str) -> None:
@@ -1413,7 +1635,9 @@ def display_context(record, deps) -> RenderContext:
     repository_name = None
     if deps.read_repository_name is not None:
         try:
-            repository_name = deps.read_repository_name(record.intent.repository_id)
+            repository_name = deps.read_repository_name(
+                record.intent.repository_id, organization_id=record.intent.organization_id
+            )
         except Exception:  # noqa: BLE001 -- a catalog read must never block a confirm DM
             logger.warning("github_jit.display_context.catalog_read_failed", exc_info=True)
             repository_name = None
@@ -1424,11 +1648,17 @@ def display_context(record, deps) -> RenderContext:
         except Exception:  # noqa: BLE001 -- a config read must never block a confirm DM
             logger.warning("github_jit.display_context.approval_channel_read_failed", exc_info=True)
             approval_channel = None
+    # The login is added only once more than one organization is configured: with one,
+    # the approver's line stays exactly what it was before the second organization.
+    organization_login = None
+    if len(deps.organizations) > 1:
+        organization_login = deps.organizations.login_for(record.intent.organization_id)
     return RenderContext(
         repository_name=repository_name,
         approved_duration_hours=evaluation.get("approved_duration_hours"),
         approval_channel=approval_channel,
         requires_human=evaluation.get("requires_human"),
+        organization_login=organization_login,
     )
 
 
@@ -1458,6 +1688,9 @@ class Deps:
     read_entitlement: object
     read_prior: object
     organization_id: str
+    #: The configured organizations, first = primary. ``organization_id`` stays and
+    #: equals ``organizations.primary.organization_id``.
+    organizations: OrganizationConfig
     now: datetime
     #: Optional: returns the configured approval channel id (validated,
     #: e.g. via ``slack_channels.valid_approval_channel``) or ``None``.
@@ -1476,6 +1709,20 @@ class Deps:
     #: ``private_metadata``. Bound ONLY by :func:`boundary_deps`: the signing
     #: secret lives in the boundary, so a bundle without it renders no form.
     mint_modal_metadata: object = None
+    #: Optional: ``callable(metadata, *, actor_id, view_id) -> VerifiedMetadata`` that
+    #: raises ``MetadataRejected``. Bound ONLY by :func:`boundary_deps`, like the minter;
+    #: unbound, the picker answers an empty list.
+    verify_modal_metadata: object = None
+    #: Optional: ``callable(*, organization_id, repository_id) -> bool``, a pointer plus
+    #: a point read on the bundle's catalog store. Unbound REFUSES at create time.
+    repository_in_catalog: object = None
+    #: Optional: ``callable(*, organization_id, repository_id) -> RepositoryRecord | None``,
+    #: the published snapshot's row for one repository (same point read as
+    #: ``repository_in_catalog``, but returning the row so requestability can be
+    #: checked). Unbound REFUSES in :func:`create_from_email_boundary`.
+    repository_record: object = None
+    #: Optional: the request's ``Deadline``, bound by :func:`web_boundary_deps`.
+    deadline: object = None
 
 
 def default_deps() -> Deps:
@@ -1501,12 +1748,13 @@ def default_deps() -> Deps:
     # requester has filled in the whole form. Reading it strictly here also
     # puts it in the set the terraform pin derives, so a deployment missing it
     # fails a test rather than a submission.
-    organization_id = os.environ["GITHUB_ORGANIZATION_ID"]
+    organizations = parse_organizations(os.environ["GITHUB_ORGANIZATIONS"])
+    organization_id = organizations.primary.organization_id
     catalog_store = CatalogStore(table_name=os.environ["GITHUB_CATALOG_TABLE"], region_name=region)
 
     return Deps(
-        resolve_identity=_production_identity_resolver(catalog_store, organization_id),
-        read_catalog=lambda: read_catalog_snapshot(catalog_store),
+        resolve_identity=_production_identity_resolver(catalog_store),
+        read_catalog=lambda *, organization_id: read_catalog_snapshot(catalog_store, organization_id=organization_id),
         load_inputs=load_policy_inputs,
         # THE THREE AUTHORITY SEAMS ARE UNBOUND, AND THAT IS THE FINDING.
         #
@@ -1548,6 +1796,7 @@ def default_deps() -> Deps:
         read_entitlement=_production_entitlement_reader(region),
         read_prior=None,
         organization_id=organization_id,
+        organizations=organizations,
         now=datetime.now(UTC),
     )
 
@@ -1571,7 +1820,7 @@ class SlackRequesterResolution:
     ``evidence_ref``.
 
     ONLY THE SLACK RESOLVER RETURNS THIS. The web resolver
-    (:func:`_web_identity_resolver`) does not: ``create_from_web_boundary``
+    (:func:`_web_identity_resolver`) does not: ``create_from_email_boundary``
     already holds the verified email as a local variable from the caller's
     own KMS-signed assertion, so there is nothing for it to look up or hand
     back -- see that function's own docstring on why the two resolvers are
@@ -1585,8 +1834,7 @@ class SlackRequesterResolution:
     corporate_email: str
 
 
-def _production_identity_resolver(catalog_store, organization_id: str, *, slack_client_factory=None, deadline=None):
-    del organization_id  # the snapshot is already scoped to the configured organization
+def _production_identity_resolver(catalog_store, *, slack_client_factory=None, deadline=None):
     """Resolve the Slack user's verified GitHub identity, or refuse.
 
     Uses the FRESH resolver, not the picker snapshot: design section 5
@@ -1597,6 +1845,9 @@ def _production_identity_resolver(catalog_store, organization_id: str, *, slack_
     Returns a :class:`SlackRequesterResolution`, not a bare
     ``VerifiedGitHubIdentity`` -- see that class's docstring for why.
 
+    ``organization_id`` is a per-call argument: it selects which organization's
+    identity snapshot is read, and snapshots are never unioned across organizations.
+
     With ``deadline`` (the modal-submit path) the lookup is ONE ``users.info``
     attempt on a client timed from the deadline, and a transport failure or an
     exhausted budget raises :class:`SubmitBusy`. It must NOT fold into
@@ -1605,7 +1856,7 @@ def _production_identity_resolver(catalog_store, organization_id: str, *, slack_
     but carries no email is still ``IdentityUnresolved``.
     """
 
-    def resolve(*, slack_user_id: str):
+    def resolve(*, slack_user_id: str, organization_id: str):
         from datetime import UTC as _UTC
         from datetime import datetime as _datetime
 
@@ -1613,7 +1864,7 @@ def _production_identity_resolver(catalog_store, organization_id: str, *, slack_
         from src.github_jit.identity import read_identity_snapshot, resolve_identity_from_snapshot
         from src.github_jit.models import VerifiedGitHubIdentity
         from src.services.slack_client import get_slack_client
-        from src.services.submission_delivery import _resolve_requester_email
+        from src.services.slack_profile_email import _resolve_requester_email
 
         # WHICH CLIENT, AND WHY THE CALLER CHOOSES IT.
         #
@@ -1636,14 +1887,14 @@ def _production_identity_resolver(catalog_store, organization_id: str, *, slack_
         if deadline is not None:
             import slack_sdk
 
-            from src.app_identity_boundary import _config
-
             timeout = deadline.slack_timeout()
             if timeout is None:
                 raise SubmitBusy("no_budget")
             # retry_handlers=[]: the SDK's default connection-error retry sleeps
             # past this budget (same construction as _approver_email_resolver).
-            bounded_client = slack_sdk.WebClient(token=_config()["SLACK_BOT_TOKEN"], timeout=timeout, retry_handlers=[])
+            bounded_client = slack_sdk.WebClient(
+                token=boundary_runtime.current().config()["SLACK_BOT_TOKEN"], timeout=timeout, retry_handlers=[]
+            )
             try:
                 email = _resolve_requester_email(bounded_client, slack_user_id, attempts=1, reraise=True)
             except Exception as error:
@@ -1678,7 +1929,7 @@ def _production_identity_resolver(catalog_store, organization_id: str, *, slack_
         # Slack user id's own profile, never from the payload.
         store = catalog_store
         try:
-            snapshot = read_identity_snapshot(store)
+            snapshot = read_identity_snapshot(store, organization_id=organization_id)
         except LookupError:
             raise IdentityUnresolved("identity_snapshot_unavailable") from None
 
@@ -1706,19 +1957,6 @@ def _production_identity_resolver(catalog_store, organization_id: str, *, slack_
         )
 
     return resolve
-
-
-def _production_confirmation_poster():
-    """Dead code: no caller anywhere in ``src/`` or ``tests/`` (verified
-    2026-09-24, Task 4). Signature kept in step with the ``post_confirmation``
-    seam rather than wired up; deleting it is out of scope for this task."""
-
-    def post(*, channel: str, intent, context):
-        from src.app_identity_boundary import _get_gateway
-
-        return _get_gateway().post_github_confirmation(channel=channel, intent=intent, context=context)
-
-    return post
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1763,10 +2001,83 @@ def _boundary_stores(region, catalog_table, authority_table, audit_table, replay
 
 
 @functools.lru_cache(maxsize=8)
+def _email_surface_dynamodb(region):
+    """The ``(resource, client)`` pair for the web/MCP email surfaces, on
+    ``email_surface_client_config()``. Never the ack-path pair."""
+    import boto3
+
+    from src.security.deadline import email_surface_client_config
+
+    config = email_surface_client_config()
+    return (
+        boto3.resource("dynamodb", region_name=region, config=config),
+        boto3.client("dynamodb", region_name=region, config=config),
+    )
+
+
+@functools.lru_cache(maxsize=8)
+def _email_surface_stores(region, catalog_table, authority_table, audit_table, replay_table):
+    """:func:`_boundary_stores`' counterpart on the email-surface clients."""
+    from src.github_jit.authority_store import AuthorityStore
+    from src.github_jit.catalog import CatalogStore
+    from src.security.store import EvidenceReplayStore
+
+    resource, client = _email_surface_dynamodb(region)
+    return (
+        CatalogStore(table_name=catalog_table, region_name=region, dynamodb_resource=resource),
+        AuthorityStore(
+            table_name=authority_table,
+            audit_table_name=audit_table,
+            region_name=region,
+            dynamodb_resource=resource,
+            dynamodb_client=client,
+            # Web and MCP take team requests; a reader that needs a repository checks the kind.
+            accept_teams=True,
+        ),
+        EvidenceReplayStore(
+            table_name=replay_table, region_name=region, dynamodb_resource=resource, dynamodb_client=client
+        ),
+    )
+
+
+@functools.lru_cache(maxsize=8)
+def _email_surface_entitlement_store(table_name, region):
+    from src.github_jit.entitlement_store import EntitlementStore
+
+    resource, client = _email_surface_dynamodb(region)
+    return EntitlementStore(
+        table_name=table_name, region_name=region, dynamodb_resource=resource, dynamodb_client=client
+    )
+
+
+@functools.lru_cache(maxsize=8)
+def _email_surface_team_entitlement_store(table_name, region):
+    from src.github_jit.team_entitlement_store import TeamEntitlementStore
+
+    _resource, client = _email_surface_dynamodb(region)
+    return TeamEntitlementStore(table_name=table_name, region_name=region, dynamodb_client=client)
+
+
+@functools.lru_cache(maxsize=8)
 def _entitlement_store(table_name, region):
     from src.github_jit.entitlement_store import EntitlementStore
 
     return EntitlementStore(table_name=table_name, region_name=region)
+
+
+@functools.lru_cache(maxsize=8)
+def _team_entitlement_store(table_name, region):
+    from src.github_jit.team_entitlement_store import TeamEntitlementStore
+
+    return TeamEntitlementStore(table_name=table_name, region_name=region)
+
+
+@functools.lru_cache(maxsize=8)
+def _bounded_team_entitlement_store(table_name, region):
+    from src.github_jit.team_entitlement_store import TeamEntitlementStore
+
+    _resource, client = boundary_runtime.current().bounded_dynamodb()
+    return TeamEntitlementStore(table_name=table_name, region_name=region, dynamodb_client=client)
 
 
 @functools.lru_cache(maxsize=8)
@@ -1777,29 +2088,33 @@ def _bounded_catalog_store(table_name, region):
     comes from the boundary's own process-wide bounded pair (boto3 resources
     of one service compare equal, so they cannot be part of the key).
     """
-    from src.app_identity_boundary import _bounded_dynamodb
     from src.github_jit.catalog import CatalogStore
 
-    resource, _client = _bounded_dynamodb()
+    resource, _client = boundary_runtime.current().bounded_dynamodb()
     return CatalogStore(table_name=table_name, region_name=region, dynamodb_resource=resource)
 
 
 @functools.lru_cache(maxsize=8)
 def _bounded_entitlement_store(table_name, region):
-    from src.app_identity_boundary import _bounded_dynamodb
     from src.github_jit.entitlement_store import EntitlementStore
 
-    resource, client = _bounded_dynamodb()
+    resource, client = boundary_runtime.current().bounded_dynamodb()
     return EntitlementStore(
         table_name=table_name, region_name=region, dynamodb_resource=resource, dynamodb_client=client
     )
 
 
-def _production_entitlement_reader(region: str, *, bounded: bool = False):
+def _production_entitlement_reader(region: str, *, bounded: bool = False, email_surface: bool = False):
     def read(*, organization_id: str, repository_id: str, github_user_id: str):
         import os
 
-        make_store = _bounded_entitlement_store if bounded else _entitlement_store
+        make_store = (
+            _email_surface_entitlement_store
+            if email_surface
+            else _bounded_entitlement_store
+            if bounded
+            else _entitlement_store
+        )
         store = make_store(os.environ["GITHUB_ENTITLEMENTS_TABLE"], region)
         key = f"{organization_id}/{repository_id}/{github_user_id}"
         baseline = store.read_baseline_for_action(key)

@@ -9,13 +9,14 @@ import {
 } from "../test/readOnly";
 import { server } from "../mocks/server";
 import { API_BASE, setMockIdentity } from "../mocks/handlers";
-import { ME_ADMIN, ME_USER } from "../mocks/data";
+import { ME_ADMIN, ME_USER, meWithPermissions } from "../mocks/data";
 import { ExplorerPage } from "./ExplorerPage";
 
 // MSW is not started globally (src/test/setup.ts is jest-dom + cleanup only),
 // so every page test stands up its own server — see task-6-report concern 1.
 beforeAll(() => server.listen({ onUnhandledFrame: "error" }));
 afterEach(() => {
+  server.events.removeAllListeners();
   server.resetHandlers();
   // `identity` is MODULE state in handlers.ts, not a handler override, so
   // resetHandlers() does NOT restore it. Leaving it admin would silently give
@@ -296,9 +297,9 @@ describe("ExplorerPage", () => {
    * assertion could not discriminate a working filter from a no-op.
    */
   it("debounces the User filter into a single requester= request", async () => {
-    // The Requester/User filter is ADMIN-ONLY: `requester=` is honored by the
-    // API for admins and discarded for everyone else, so the field is not
-    // rendered for a non-admin (pages/__tests__/requesterFilter.test.tsx).
+    // The Requester/User filter is for admins and `requests` viewers:
+    // `requester=` is discarded for everyone else, so the field is not
+    // rendered for them (pages/__tests__/requesterFilter.test.tsx).
     // This test is about the filter's BEHAVIOUR, so it runs as an admin.
     setMockIdentity(ME_ADMIN);
     const urls = captureUrls();
@@ -324,9 +325,9 @@ describe("ExplorerPage", () => {
 
   // Brief assertion 5, re-spec'd onto the two real text params.
   it("seeds both text filters from the URL on mount", async () => {
-    // The Requester/User filter is ADMIN-ONLY: `requester=` is honored by the
-    // API for admins and discarded for everyone else, so the field is not
-    // rendered for a non-admin (pages/__tests__/requesterFilter.test.tsx).
+    // The Requester/User filter is for admins and `requests` viewers:
+    // `requester=` is discarded for everyone else, so the field is not
+    // rendered for them (pages/__tests__/requesterFilter.test.tsx).
     // This test is about the filter's BEHAVIOUR, so it runs as an admin.
     setMockIdentity(ME_ADMIN);
     renderApp(<ExplorerPage />, { route: "/explorer?requester=alex&account=demo" });
@@ -337,7 +338,7 @@ describe("ExplorerPage", () => {
   /**
    * An admin page load costs EXACTLY TWO queries, and this pins both shapes.
    *
-   * `requester=` is admin-only and is parsed out of the URL until `useMe()`
+   * `requester=` is parsed out of the URL until `useMe()`
    * resolves, which fails CLOSED by design (lib/searchParams.ts `Viewer`) so
    * that an unresolved identity never flashes an admin control. The
    * consequence is a deliberate double fetch: query 1 goes out under the
@@ -363,7 +364,7 @@ describe("ExplorerPage", () => {
 
     await waitFor(() => expect(urls.length).toBe(2));
 
-    // Query 1: pre-identity, so admin-only `requester=` is absent -- but every
+    // Query 1: pre-identity, so the gated `requester=` is absent -- but every
     // NON-admin filter is already applied, so the fail-closed default narrows
     // what it can rather than dropping the filter set wholesale.
     expect(urls[0]).not.toContain("requester=");
@@ -402,9 +403,9 @@ describe("ExplorerPage", () => {
 
   // Brief assertion 7, re-spec'd: three controls, not two.
   it("clears all filters back to an unfiltered query", async () => {
-    // The Requester/User filter is ADMIN-ONLY: `requester=` is honored by the
-    // API for admins and discarded for everyone else, so the field is not
-    // rendered for a non-admin (pages/__tests__/requesterFilter.test.tsx).
+    // The Requester/User filter is for admins and `requests` viewers:
+    // `requester=` is discarded for everyone else, so the field is not
+    // rendered for them (pages/__tests__/requesterFilter.test.tsx).
     // This test is about the filter's BEHAVIOUR, so it runs as an admin.
     setMockIdentity(ME_ADMIN);
     renderApp(<ExplorerPage />, {
@@ -664,5 +665,56 @@ describe("ExplorerPage", () => {
       expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
       expect(screen.queryByRole("link", { name })).not.toBeInTheDocument();
     }
+  });
+});
+
+describe("ExplorerPage as a view-only role holder", () => {
+  it("offers and applies the User filter, with no action buttons", async () => {
+    setMockIdentity(meWithPermissions({ requests: "read" }));
+    const queries: string[] = [];
+    server.events.on("request:start", ({ request }) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/grants") queries.push(url.searchParams.get("requester") ?? "");
+    });
+    renderApp(<ExplorerPage />, { route: "/?requester=alex" });
+
+    expect(await screen.findByLabelText("User")).toHaveValue("alex");
+    await screen.findByRole("table");
+    expect(queries).toContain("alex");
+    expect(screen.queryByRole("button", { name: /approve|deny|revoke/i })).not.toBeInTheDocument();
+  });
+
+  it("drops the User filter for a viewer of some other area", async () => {
+    setMockIdentity(meWithPermissions({ audit: "read" }));
+    const queries: string[] = [];
+    server.events.on("request:start", ({ request }) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/grants") queries.push(url.searchParams.get("requester") ?? "");
+    });
+    renderApp(<ExplorerPage />, { route: "/?requester=alex" });
+
+    await screen.findByRole("table");
+    expect(screen.queryByLabelText("User")).not.toBeInTheDocument();
+    expect(queries.every((q) => q === "")).toBe(true);
+  });
+
+  it("asks for the full provider list", async () => {
+    setMockIdentity(meWithPermissions({ requests: "read" }));
+    const urls: string[] = [];
+    server.events.on("request:start", ({ request }) => {
+      const url = new URL(request.url);
+      urls.push(url.pathname + url.search);
+    });
+    renderApp(<ExplorerPage />);
+    await waitFor(() => expect(urls).toContain("/v1/providers?scope=all"));
+  });
+});
+
+describe("ExplorerPage as a requests editor", () => {
+  it("offers Revoke on every row, the holder's own grant included", async () => {
+    setMockIdentity(meWithPermissions({ requests: "edit" }));
+    renderApp(<ExplorerPage />, { route: "/explorer" });
+    await screen.findByRole("table", { name: /active grants/i });
+    expect(await screen.findAllByRole("button", { name: /revoke access/i })).toHaveLength(2);
   });
 });

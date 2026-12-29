@@ -555,7 +555,7 @@ def test_scim_gateway_hides_mangum_access_and_exception_logs(directory, status, 
     token = directory["token"] if status != 401 else ""
     event = _scim_event("GET", f"/scim/v2/Users/{identifier}", token=token)
     caplog.clear()
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.INFO), caplog.at_level(logging.INFO, logger="mangum.http"):
         response = boundary.lambda_handler(event, None)
         logging.getLogger("mangum.http").info("unrelated request")
 
@@ -567,3 +567,296 @@ def test_scim_gateway_hides_mangum_access_and_exception_logs(directory, status, 
     assert "/scim/" not in caplog.text
     if status != 500:
         assert f"scim GET Users {status // 100}xx" in caplog.messages
+
+
+# ---------------------------------------------------------------------------
+# SCIM token last_used: recorded hourly from the boundary, never blocking
+# ---------------------------------------------------------------------------
+
+
+def _token_row(directory):
+    from src.services import dynamo
+
+    rows = dynamo.scan_scim_token_items()
+    assert len(rows) == 1
+    return rows[0]
+
+
+def _get_user(directory, boundary):
+    return boundary.lambda_handler(
+        _scim_event("GET", f"/scim/v2/Users/{directory['user']['scim_id']}", token=directory["token"]), None
+    )
+
+
+def test_a_scim_request_records_last_used_on_the_token_row(directory):
+    import src.app_identity_boundary as boundary
+    from datetime import datetime
+
+    assert "last_used" not in _token_row(directory)
+    assert _get_user(directory, boundary)["statusCode"] == 200
+    stamp = _token_row(directory)["last_used"]
+    assert datetime.fromisoformat(stamp).tzinfo is not None
+
+
+def test_a_second_request_within_the_hour_does_not_rewrite_last_used(directory):
+    import src.app_identity_boundary as boundary
+
+    _get_user(directory, boundary)
+    first = _token_row(directory)["last_used"]
+    assert _get_user(directory, boundary)["statusCode"] == 200
+    assert _token_row(directory)["last_used"] == first
+
+
+def test_a_failing_last_used_write_never_blocks_scim(directory, monkeypatch):
+    import src.app_identity_boundary as boundary
+    from botocore.exceptions import ClientError
+    from src.core import scim_tokens
+
+    def deny(*args, **kwargs):
+        raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "UpdateItem")
+
+    monkeypatch.setattr(scim_tokens, "touch_scim_token_record_last_used", deny)
+    assert _get_user(directory, boundary)["statusCode"] == 200
+
+
+# ---------------------------------------------------------------------------
+# SCIM liveness token: one INFO line per AUTHENTICATED request, for the alarm
+# ---------------------------------------------------------------------------
+
+
+def test_an_authenticated_scim_request_logs_the_liveness_token(directory, caplog):
+    import logging
+
+    import src.app_identity_boundary as boundary
+
+    caplog.set_level(logging.INFO)
+    assert _get_user(directory, boundary)["statusCode"] == 200
+
+    token_id = directory["token"].split("_")[1]
+    lines = [r for r in caplog.records if r.getMessage().startswith("cloud_access.scim.request_authenticated")]
+    assert len(lines) == 1
+    assert lines[0].levelno == logging.INFO
+    assert lines[0].getMessage() == "cloud_access.scim.request_authenticated token_id=[redacted]"
+    assert token_id not in caplog.text
+    secret = directory["token"].split("_", 2)[2]
+    assert secret not in caplog.text
+    assert EMAIL not in "\n".join(r.getMessage() for r in lines)
+
+
+def test_a_forged_scim_token_logs_no_liveness_token(directory, caplog):
+    import logging
+
+    import src.app_identity_boundary as boundary
+
+    caplog.set_level(logging.INFO)
+    token_id = directory["token"].split("_")[1]
+    forged = f"scim_{token_id}_{'z' * 43}"
+    assert boundary.lambda_handler(_scim_event("GET", "/scim/v2/Users", token=forged), None)["statusCode"] == 401
+    assert "cloud_access.scim.request_authenticated" not in caplog.text
+
+
+def test_a_revoked_scim_token_logs_no_liveness_token(directory, caplog):
+    import logging
+
+    import src.app_identity_boundary as boundary
+    from src.api.scim.tokens import revoke_scim_token
+
+    revoke_scim_token(directory["token"].split("_")[1], "alex")
+    caplog.set_level(logging.INFO)
+    assert (
+        boundary.lambda_handler(_scim_event("GET", "/scim/v2/Users", token=directory["token"]), None)["statusCode"]
+        == 401
+    )
+    assert "cloud_access.scim.request_authenticated" not in caplog.text
+
+
+def _filter_terms(resource: str) -> str:
+    """The quoted term of a metric filter in alarms.tf (a quoted term is a substring match)."""
+    import re
+
+    from tests.terraform._hcl import block, no_comments, tf_text
+
+    body = no_comments(block(tf_text("alarms.tf"), "aws_cloudwatch_log_metric_filter", resource))
+    return re.search(r'pattern\s*=\s*"\\"(.*?)\\""', body).group(1)
+
+
+@pytest.mark.parametrize(
+    "resource,token",
+    [
+        ("scim_request_authenticated", "cloud_access.scim.request_authenticated"),
+        ("scim_deprovision_lost_boundary", "cloud_access.scim.deprovision_lost"),
+    ],
+)
+def test_an_unauthenticated_request_spelling_a_filter_token_moves_no_metric(directory, caplog, resource, token):
+    """Request-controlled text (path, query, header) must not produce a line a filter counts.
+
+    mangum's access log used to echo the path at INFO; with it silenced, and the
+    pattern requiring the emitter's field suffix, neither spelling matches.
+    """
+    import logging
+
+    import src.app_identity_boundary as boundary
+
+    term = _filter_terms(resource)
+    assert term.startswith(token + " ")
+    caplog.set_level(logging.INFO)
+    for spelled in (token, term, term.replace(" ", "%20")):
+        event = _scim_event("GET", f"/scim/v2/Users/{spelled}", token="")
+        event["headers"].pop("authorization")
+        event["rawQueryString"] = f"q={spelled}"
+        event["headers"]["x-probe"] = spelled
+        assert boundary.lambda_handler(event, None)["statusCode"] == 401
+    counted = [r.getMessage() for r in caplog.records if term in r.getMessage()]
+    assert counted == []
+
+
+def test_the_mangum_access_logger_is_silenced_by_the_boundary():
+    import logging
+
+    import src.app_identity_boundary  # noqa: F401
+
+    assert not logging.getLogger("mangum.http").isEnabledFor(logging.INFO)
+
+
+def test_the_filter_term_matches_what_the_helper_emits(directory, caplog):
+    import logging
+
+    import src.app_identity_boundary as boundary
+
+    caplog.set_level(logging.INFO)
+    _get_user(directory, boundary)
+    term = _filter_terms("scim_request_authenticated")
+    assert [r for r in caplog.records if term in r.getMessage()]
+
+
+# ---------------------------------------------------------------------------
+# Every anonymous route family: request text can never write an alarm phrase
+# ---------------------------------------------------------------------------
+
+_ALARM_PHRASES = (
+    "cloud_access.scim.request_authenticated token_id=x",
+    "cloud_access.scim.deprovision_lost stage=x",
+)
+
+
+def _crafted_values() -> list[str]:
+    out = []
+    for phrase in _ALARM_PHRASES:
+        out += [phrase, urllib.parse.quote(phrase), urllib.parse.quote(phrase, safe=""), phrase.replace(" ", "+")]
+    return out
+
+
+def _crafted_event(method: str, path: str, value: str, *, rest: bool = False) -> dict:
+    """Carry ``value`` in the path tail, the query, a header and a form body."""
+    quoted = urllib.parse.quote(value, safe="")
+    form = "&".join(f"{k}={quoted}" for k in ("client_id", "error", "flow_id", "grant_type", "code", "state"))
+    headers = {
+        "content-type": "application/x-www-form-urlencoded",
+        "x-probe": value.encode("ascii", "ignore").decode(),
+        "user-agent": value.encode("ascii", "ignore").decode(),
+    }
+    if rest:
+        return {
+            "httpMethod": method,
+            "path": path,
+            "headers": {**headers, "x-slack-signature": "v0=" + "0" * 64, "x-slack-request-timestamp": "1"},
+            "queryStringParameters": {"q": value},
+            "body": form,
+            "isBase64Encoded": False,
+            "requestContext": {"requestId": "rq-crafted"},
+        }
+    return {
+        "version": "2.0",
+        "rawPath": path,
+        "rawQueryString": "&".join(f"{k}={quoted}" for k in ("client_id", "error", "flow_id", "q", "state"))
+        + "&response_type=code",
+        "headers": headers,
+        "requestContext": {
+            "http": {
+                "method": method,
+                "path": path,
+                "protocol": "HTTP/1.1",
+                "sourceIp": "203.0.113.10",
+                "userAgent": "probe",
+            },
+            "requestId": "rq-crafted",
+            "stage": "$default",
+        },
+        "body": form,
+        "isBase64Encoded": False,
+    }
+
+
+@pytest.fixture
+def guarded_capture():
+    """A root handler carrying the guard (installed the way the Lambdas install it)."""
+    import logging
+
+    from src.security.log_token_guard import install_token_namespace_guard
+
+    lines: list[str] = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            lines.append(self.format(record))
+
+    handler = Capture()
+    handler.setFormatter(logging.Formatter("%(name)s %(message)s"))
+    root = logging.getLogger()
+    root.addHandler(handler)
+    previous = root.level
+    root.setLevel(logging.DEBUG)
+    install_token_namespace_guard()
+    try:
+        yield lines
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(previous)
+
+
+_ANONYMOUS_ROUTES = [
+    ("GET", "/scim/v2/Users/{v}", False),
+    ("POST", "/scim/v2/Users", False),
+    ("POST", "/oauth/register", False),
+    ("GET", "/oauth/authorize", False),
+    ("GET", "/oauth/callback", False),
+    ("POST", "/oauth/token", False),
+    ("POST", "/oauth/revoke", False),
+    ("GET", "/oauth/{v}", False),
+    ("GET", "/v1/requests/{v}", False),
+    ("POST", "/v1/requests", False),
+    ("POST", "/slack/events", True),
+]
+
+
+@pytest.mark.parametrize("method,path,rest", _ANONYMOUS_ROUTES)
+def test_no_anonymous_route_family_lets_request_text_write_an_alarm_phrase(
+    directory, guarded_capture, monkeypatch, method, path, rest
+):
+    import src.app_identity_boundary as boundary
+    from src.api.routers import oauth as oauth_router
+
+    # moto has no OAuth tables: let anonymous requests reach the routers' own log lines.
+    monkeypatch.setattr(oauth_router, "consume_oauth_token", lambda *a, **k: True)
+    monkeypatch.setattr(oauth_router, "get_client", lambda client_id: None)
+
+    for value in _crafted_values():
+        tail = urllib.parse.quote(value, safe="")
+        event = _crafted_event(method, path.replace("{v}", tail), value, rest=rest)
+        try:
+            boundary.lambda_handler(event, None)
+        except Exception:  # noqa: BLE001 -- an unhandled error path must not leak either
+            pass
+    text = "\n".join(guarded_capture)
+    for phrase in _ALARM_PHRASES:
+        assert phrase not in text, (method, path, phrase)
+    # Stronger than the phrases: no request-derived line carries the bare namespace.
+    assert "cloud_access.scim." not in text, (method, path)
+
+
+def test_the_guard_leaves_the_emitters_own_lines_matching_their_filters(directory, guarded_capture):
+    import src.app_identity_boundary as boundary
+
+    _get_user(directory, boundary)
+    term = _filter_terms("scim_request_authenticated")
+    assert any(term in line for line in guarded_capture)

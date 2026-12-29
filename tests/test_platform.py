@@ -49,3 +49,23 @@ def test_operations_use_provider_and_sync_paths(monkeypatch):
             assert not platform.execute("sync", TARGET.replace("000000000000", "111111111111"))
             assert platform.execute("sync", TARGET)
             queue.assert_called_once_with(actor="operator", actor_type="system")
+
+
+@pytest.mark.parametrize("lane", ["primary", "dev", "research"])
+def test_azure_check_requires_registered_provider(lane):
+    with patch.object(subprocess, "run") as run:
+        run.return_value.returncode = 0
+        assert platform.main(["check", "--target", f"azure-{lane}:000000000000"]) == 0
+        with pytest.raises(SystemExit):
+            platform.main(["check", "--target", "azure-other:000000000000"])
+        run.assert_called_once()
+
+
+def test_github_check_selects_organization_credential():
+    with (
+        patch("scripts.github_jit_probe._get_credential", return_value="token") as credential,
+        patch("scripts.github_jit_probe.resolve_organization_login", return_value="example") as resolve,
+    ):
+        assert platform.execute("check", "github:100002")
+        credential.assert_called_once_with(organization_id="100002")
+        resolve.assert_called_once_with(token="token", organization_id="100002")

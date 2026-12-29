@@ -288,3 +288,20 @@ def test_lambda_handler_anchors_the_deadline_at_receipt_and_hands_it_down(monkey
 
     assert isinstance(seen["deadline"], Deadline)
     assert seen["deadline"]._deadline_at == 500.0 + 2.5
+
+
+@pytest.mark.parametrize("azure_flag_state", [{"azure-dev": "on", "azure-primary": "on"}], indirect=True)
+@pytest.mark.parametrize("first_configured", [True, False])
+def test_group_stops_at_first_configured_tenant(stage, monkeypatch, azure_flag_state, first_configured):
+    monkeypatch.setattr(commands, "system_options", lambda: [{"value": "group:azure"}])
+    roles = {"Reader": "id"}
+    config = {"azure_dev_role_ids": roles}
+    if first_configured:
+        config["azure_primary_role_ids"] = roles
+    _, gateway, dynamo = stage(config=config)
+    assert gateway.rendered()["callback_id"] == "system_select_modal"
+    assert dynamo.reads == (
+        ["azure_primary_role_ids"]
+        if first_configured
+        else ["azure_primary_role_ids", "available_permissions", "azure_dev_role_ids"]
+    )

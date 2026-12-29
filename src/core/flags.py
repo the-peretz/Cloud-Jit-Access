@@ -142,6 +142,56 @@ FLAGS: dict[str, Flag] = {
         added=date(2026, 11, 20),
         remove_by=None,
     ),
+    "provider.azure_primary": Flag(
+        name="provider.azure_primary",
+        tier="rollout",
+        default=False,
+        owner="platform",
+        description=(
+            "Offer Azure · Primary (azure-primary) on every request surface; OFF refuses new adds; "
+            "removes, lists, expiry and reconciliation never read it."
+        ),
+        added=date(2026, 12, 20),
+        remove_by=None,
+    ),
+    "provider.azure_dev": Flag(
+        name="provider.azure_dev",
+        tier="rollout",
+        default=False,
+        owner="platform",
+        description=(
+            "Offer Azure · Dev (azure-dev) on every request surface; OFF refuses new adds; "
+            "removes, lists, expiry and reconciliation never read it."
+        ),
+        added=date(2026, 12, 20),
+        remove_by=None,
+    ),
+    "provider.azure_research": Flag(
+        name="provider.azure_research",
+        tier="rollout",
+        default=False,
+        owner="platform",
+        description=(
+            "Offer Azure · Research (azure-research) on every request surface; OFF refuses new adds; "
+            "removes, lists, expiry and reconciliation never read it."
+        ),
+        added=date(2026, 12, 20),
+        remove_by=None,
+    ),
+    "lanes.gcp_prune_expired_bindings": Flag(
+        name="lanes.gcp_prune_expired_bindings",
+        tier="rollout",
+        default=False,
+        owner="platform",
+        description=(
+            "When a Google add is refused at the 20-bindings-per-role-and-member limit, the GCP lane first "
+            "deletes up to five of the bot's own bindings for that role and member that expired more than 24 h "
+            "ago (one etag-guarded write each), then retries the add once. Off or killed, the add is refused "
+            "as today. Removes never read it."
+        ),
+        added=date(2026, 12, 8),
+        remove_by=None,
+    ),
     "requests.replace_automated_pending": Flag(
         name="requests.replace_automated_pending",
         tier="rollout",
@@ -194,6 +244,63 @@ FLAGS: dict[str, Flag] = {
         description="Bounded fenced retries for failed scheduled expiry deletes.",
         added=date(2026, 10, 7),
     ),
+    "revoke.expiry_sweep": Flag(
+        name="revoke.expiry_sweep",
+        tier="rollout",
+        default=False,
+        owner="platform",
+        description=(
+            "Turns on the revoke Lambda's sweep_grant_invariants action, which detects request rows "
+            "whose expiry state is inconsistent and alerts operators. It ships alert-only: on its own, "
+            "it never deletes access or changes a row's status; any automatic action is a separate flag. "
+            "Off or killed, the action returns disabled after reading "
+            "only the kill cache."
+        ),
+        added=date(2026, 10, 7),
+        remove_by=None,
+    ),
+    "revoke.expiry_sweep_auto_revoke": Flag(
+        name="revoke.expiry_sweep_auto_revoke",
+        tier="rollout",
+        default=False,
+        owner="platform",
+        description=(
+            "With revoke.expiry_sweep also on, the sweep re-drives the normal scheduled-expiry revoke "
+            "for approved Tencent, Alicloud, AWS and AWS GovCloud grants still live past their expiry: "
+            "at most five rows per tick, each at most once every 30 minutes, never on an unknown "
+            "coverage result or a truncated read. Off or killed, the sweep is alert-only."
+        ),
+        added=date(2026, 12, 8),
+        remove_by=None,
+    ),
+    "revoke.coverage_truncation_holds": Flag(
+        name="revoke.coverage_truncation_holds",
+        tier="rollout",
+        default=False,
+        owner="platform",
+        description=(
+            "When the scheduled expiry's coverage walk is truncated (so a later covering grant cannot be "
+            "ruled out), hold the delete instead of deleting: first fire schedules one retry, "
+            "and a retry or an unavailable retry pages and deletes nothing. Off or killed, the "
+            "scheduled expiry deletes as before. Reconciliation expiry, the sweep and sandbox retire "
+            "never read it."
+        ),
+        added=date(2026, 12, 8),
+        remove_by=None,
+    ),
+    "agent_sessions.close_expired": Flag(
+        name="agent_sessions.close_expired",
+        tier="rollout",
+        default=False,
+        owner="platform",
+        description=(
+            "Every 6-hourly sync_accounts run moves expired agent_session rows from approved to expired "
+            "(bounded walk, conditional write, one grant.expired audit row each). Off or killed, expired "
+            "rows stay approved as today. Vending refuses an expired row either way."
+        ),
+        added=date(2026, 12, 8),
+        remove_by=None,
+    ),
     "revoke.tencent_absent_codes": Flag(
         name="revoke.tencent_absent_codes",
         tier="rollout",
@@ -220,6 +327,22 @@ FLAGS: dict[str, Flag] = {
         added=date(2026, 10, 7),
         remove_by=None,
     ),
+    "revoke.aws_confirm_deletion": Flag(
+        name="revoke.aws_confirm_deletion",
+        tier="rollout",
+        default=False,
+        owner="platform",
+        description=(
+            "When enabled, an AWS or AWS GovCloud revoke succeeds only after "
+            "DescribeAccountAssignmentDeletionStatus reports SUCCEEDED (or FAILED with "
+            "ListAccountAssignments verifying the assignment absent); FAILED, still IN_PROGRESS "
+            "after 12 s, or an unreadable status is a revoke failure. Scheduled-expiry retries "
+            "re-check a pending deletion by request id. Off preserves today's "
+            "accept-and-succeed behavior."
+        ),
+        added=date(2026, 12, 8),
+        remove_by=None,
+    ),
     "grants.keep_schedule_on_decline": Flag(
         name="grants.keep_schedule_on_decline",
         tier="rollout",
@@ -239,10 +362,23 @@ FLAGS: dict[str, Flag] = {
         owner="platform",
         description=(
             "The slack boundary reads it for named console roles. Off removes delegated "
-            "Settings permissions and disables role management; it never removes admin "
-            "and does not revoke keys already minted."
+            "console permissions (Settings and the admin pages) and disables role management; "
+            "it never removes admin and does not revoke keys already minted."
         ),
         added=date(2026, 12, 1),
+        remove_by=None,
+    ),
+    "api_keys.revoke_on_offboarding": Flag(
+        name="api_keys.revoke_on_offboarding",
+        tier="rollout",
+        default=False,
+        owner="platform",
+        description=(
+            "The slack boundary reads it. On revokes every unrevoked API key owned by a SCIM user on a "
+            "deactivate or delete edge, plus every key that user created. A JumpCloud group unbind/rebind therefore revokes members' keys, and keys "
+            "are never un-revoked."
+        ),
+        added=date(2026, 12, 8),
         remove_by=None,
     ),
     "grants.create_conflict_retry": Flag(
@@ -263,7 +399,7 @@ FLAGS: dict[str, Flag] = {
         tier="rollout",
         default=False,
         owner="platform",
-        description=("A single permanent role closes the whole account's cloud-provider catalog validation."),
+        description=("Cloud-provider catalog validation leaves out a permanent role and refuses requests for it."),
         added=date(2026, 10, 7),
         remove_by=None,
     ),
@@ -349,6 +485,68 @@ FLAGS: dict[str, Flag] = {
             "its way out. Was github_jit_grant_enabled."
         ),
         added=date(2026, 9, 8),
+        remove_by=None,
+    ),
+    "github_jit.multi_org_picker": Flag(
+        name="github_jit.multi_org_picker",
+        tier="rollout",
+        default=False,
+        owner="platform",
+        description=(
+            "Slack org step for GitHub JIT: with several organizations configured, the requester "
+            "picks the organization first. Off, the authority and the grant worker refuse every "
+            "non-primary organization (the first entry of GITHUB_ORGANIZATIONS): the authority "
+            "cancels the intent as granting_paused, and the grant worker ACKs the delivery before "
+            "any claim as organization_paused. Revoke, expiry, reconcile and sync never read it, "
+            "so outstanding leases and the catalog sync are unaffected. A kill is a playground-only "
+            "stop within 30 s; it cannot enable anything and never touches the primary organization."
+        ),
+        added=date(2026, 12, 14),
+        remove_by=None,
+    ),
+    "github_jit.web_requests": Flag(
+        name="github_jit.web_requests",
+        tier="rollout",
+        default=False,
+        owner="platform",
+        description=(
+            "Gates creating GitHub repository access requests from the web console (/v1/github routes) and listing them. The intake flag github_jit.accept_requests is still checked first, so "
+            "turning this on cannot open intake by itself. Read only by the slack boundary "
+            "(src.app_identity_boundary) at request time. No worker, revoke, expiry, sync or "
+            "approval path reads it, so turning it off stops new requests from this surface and "
+            "leaves every outstanding lease and pending decision untouched. A kill is a "
+            "subtract-only stop within 30 s; it cannot enable anything."
+        ),
+        added=date(2026, 12, 20),
+        remove_by=None,
+    ),
+    "github_jit.mcp_requests": Flag(
+        name="github_jit.mcp_requests",
+        tier="rollout",
+        default=False,
+        owner="platform",
+        description=(
+            "Gates the four GitHub tools served to MCP clients (request, list, status and repository lookup). The intake flag github_jit.accept_requests is still checked first, so "
+            "turning this on cannot open intake by itself. Read only by the slack boundary "
+            "(src.app_identity_boundary) at request time. No worker, revoke, expiry, sync or "
+            "approval path reads it, so turning it off stops new requests from this surface and "
+            "leaves every outstanding lease and pending decision untouched. A kill is a "
+            "subtract-only stop within 30 s; it cannot enable anything."
+        ),
+        added=date(2026, 12, 20),
+        remove_by=None,
+    ),
+    "github_jit.team_requests": Flag(
+        name="github_jit.team_requests",
+        tier="rollout",
+        default=False,
+        owner="platform",
+        description=(
+            "Whether the bot adds people to GitHub teams. Read only by the team grant worker before an add, "
+            "together with github_jit.grant_enabled; off or killed, the queued add is dropped and nothing is "
+            "written. Verifying an unconfirmed add, removal, expiry, reconcile and the brokers never read it."
+        ),
+        added=date(2026, 12, 22),
         remove_by=None,
     ),
     "sandbox.leases": Flag(

@@ -44,6 +44,7 @@ that could not fail, via eight named mechanisms):
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import logging
@@ -361,11 +362,47 @@ def _live_authorization(*, nonce=NONCE, generation=2, deadline=None):
     }
 
 
+def _orgs(*extra_ids):
+    from src.github_jit.org_config import GitHubOrganization, OrganizationConfig
+
+    return OrganizationConfig(
+        (GitHubOrganization(ORG_ID, "acme"), *(GitHubOrganization(i, f"org-{i}") for i in extra_ids))
+    )
+
+
+def _apps(secret_arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12", *, app_id="654321", extra=None):
+    from src.github_jit.org_config import GitHubApp
+
+    apps = {ORG_ID: GitHubApp(ORG_ID, app_id, secret_arn)}
+    apps.update(extra or {})
+    return apps
+
+
+def _apps_for(*org_ids):
+    """The default App registered for each of ``org_ids`` as well (tests that
+    only care about installation routing, not which App signs)."""
+    from src.github_jit.org_config import GitHubApp
+
+    arn = "arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12"
+    return _apps(arn, extra={i: GitHubApp(i, "654321", arn) for i in org_ids})
+
+
 def _config() -> GitHubJitConfig:
     return GitHubJitConfig(clock_allowance_seconds=5, ambiguous_call_quarantine_seconds=180)
 
 
-def _broker(rsa_key, *, opener, secrets=None, authority=None, entitlements=None, policy=None, now=NOW):
+def _broker(
+    rsa_key,
+    *,
+    opener,
+    secrets=None,
+    authority=None,
+    entitlements=None,
+    policy=None,
+    now=NOW,
+    organizations=None,
+    apps=None,
+):
     """One broker, wired to fakes. Fresh per test: like the client, the
     broker anchors a worker budget, so reuse across invocations would inherit
     an exhausted one (Task 12's ONE CLIENT PER WORKER INVOCATION rule)."""
@@ -375,8 +412,8 @@ def _broker(rsa_key, *, opener, secrets=None, authority=None, entitlements=None,
     secrets = secrets if secrets is not None else FakeSecretsClient(_secret_payload(pem))
     return CredentialBroker(
         config=_config(),
-        app_id="654321",
-        secret_arn=secrets.arn,
+        organizations=organizations if organizations is not None else _orgs(),
+        apps=apps if apps is not None else _apps(secrets.arn),
         secrets_client=secrets,
         authority_store=authority if authority is not None else FakeAuthorityStore(intent=_stored_intent()),
         entitlement_store=entitlements if entitlements is not None else FakeEntitlementStore(_operation()),
@@ -403,7 +440,7 @@ def _clear_broker_cache(monkeypatch):
     from src.github_jit import broker as broker_module
 
     broker_module.clear_token_cache()
-    monkeypatch.setattr(broker_module, "_LAST_RATE_LIMIT_REMAINING", None)
+    monkeypatch.setattr(broker_module, "_LAST_RATE_LIMIT_REMAINING", {})
     yield
     broker_module.clear_token_cache()
 
@@ -471,7 +508,11 @@ def test_the_only_things_read_from_the_event_are_two_identifiers():
 
     root = Path(__file__).parents[2] / "src"
 
-    assert _event_keys((root / "app_github_broker.py").read_text()) == {"intent_id", "entitlement_key"}, (
+    assert _event_keys((root / "app_github_broker.py").read_text()) == {
+        "intent_id",
+        "entitlement_key",
+        "organization_id",
+    }, (
         "the handler reads something other than the two lane identifiers off the event; "
         "no scope-bearing value and no lane may come from a caller"
     )
@@ -510,7 +551,8 @@ def test_the_sync_endpoint_ignores_an_event_claiming_the_grant_lane(rsa_key, mon
     result = sync_lambda_handler(
         {
             "lane": "grant",
-            "caller_role": "arn:aws:iam::900000001001:role/cloud-access-bot-github-grant-worker",
+            "organization_id": ORG_ID,
+            "caller_role": "arn:aws:iam::900000000007:role/cloud-access-bot-github-grant-worker",
             "intent_id": INTENT_ID,
             "permissions": {"administration": "write"},
         },
@@ -592,7 +634,7 @@ def test_a_token_is_never_placed_in_a_refusal_response(rsa_key, monkeypatch):
             FakeEntitlementStore(_operation()),
         ),
         (revoke_lambda_handler, {"entitlement_key": "other/key/1"}, None, FakeEntitlementStore(None)),
-        (sync_lambda_handler, {}, None, None),
+        (sync_lambda_handler, {"organization_id": ORG_ID}, None, None),
     ]
     for handler, event, authority, entitlements in cases:
         broker = _broker(
@@ -725,6 +767,115 @@ def test_a_policy_document_for_a_different_organization_is_refused(rsa_key, monk
 
     assert result["outcome"] == "refused"
     assert result["reason"] == "installation_organization_mismatch"
+
+
+class FakeKeyedPolicyStore:
+    """A document per exact key, so a per-org read and a legacy read are
+    distinguishable (FakePolicyStore answers every key with one value)."""
+
+    def __init__(self, documents):
+        self._documents = documents
+        self.reads: list[str] = []
+
+    def read(self, key):
+        from src.security.policy_authority import BaselineMissing, ProtectedDocument
+
+        self.reads.append(key)
+        if key not in self._documents:
+            raise BaselineMissing(f"no document {key}")
+        return ProtectedDocument(key=key, value=self._documents[key], version=3, updated_at=NOW, updated_by="admin")
+
+
+def test_a_document_for_org_a_naming_org_bs_installation_is_refused(rsa_key, monkeypatch):
+    """Cross-tenant: github_installation#10000001 whose own organization_id is
+    100000002 must never mint -- and no token POST may be made."""
+    import dataclasses
+
+    stored = _stored_intent()
+    intent = dataclasses.replace(stored, intent=dataclasses.replace(stored.intent, organization_id="10000001"))
+    opener = FakeOpener(_repo_scoped_ok(_GRANT_PERMISSIONS))
+    new_key = "10000001/556677/gh-user-4242"
+    broker = _broker(
+        rsa_key,
+        opener=opener,
+        authority=_grant_authority(intent=intent),
+        entitlements=FakeEntitlementStore(_operation(entitlement_key=new_key), key=new_key),
+        policy=FakeKeyedPolicyStore(
+            {"github_installation#10000001": {"organization_id": "100000002", "installation_id": "5555"}}
+        ),
+        organizations=_orgs("10000001", "100000002"),
+        apps=_apps_for("10000001", "100000002"),
+    )
+    _install(monkeypatch, broker)
+
+    from src.app_github_broker import grant_lambda_handler
+
+    result = grant_lambda_handler({"intent_id": INTENT_ID}, _Context())
+
+    assert result == {"outcome": "refused", "reason": "installation_organization_mismatch"}
+    assert opener.requests == []
+
+
+def test_an_org_missing_from_the_configured_list_refuses_without_a_mint(rsa_key, monkeypatch):
+    broker = _broker(
+        rsa_key,
+        opener=FakeOpener(_repo_scoped_ok(_GRANT_PERMISSIONS)),
+        authority=_grant_authority(),
+        policy=FakePolicyStore(),
+        organizations=_orgs(),
+    )
+    # Drop ORG_ID from the allow-list entirely.
+    from src.github_jit.org_config import GitHubOrganization, OrganizationConfig
+
+    broker._organizations = OrganizationConfig((GitHubOrganization("999", "elsewhere"),))  # noqa: SLF001
+    _install(monkeypatch, broker)
+
+    from src.app_github_broker import grant_lambda_handler
+
+    result = grant_lambda_handler({"intent_id": INTENT_ID}, _Context())
+
+    assert result == {"outcome": "refused", "reason": "organization_not_configured"}
+
+
+def test_a_missing_playground_document_does_not_affect_an_acmesecurity_revoke_mint(rsa_key, monkeypatch):
+    primary_key = "10000001/556677/gh-user-4242"
+    opener = FakeOpener(_repo_scoped_ok(_REVOKE_PERMISSIONS))
+    broker = _broker(
+        rsa_key,
+        opener=opener,
+        entitlements=FakeEntitlementStore(
+            _operation(OperationLifecycleState.REVOCATION_PENDING, entitlement_key=primary_key), key=primary_key
+        ),
+        policy=FakeKeyedPolicyStore(
+            {"github_installation#10000001": {"organization_id": "10000001", "installation_id": INSTALLATION_ID}}
+        ),
+        organizations=_orgs("10000001", "100000002"),
+        apps=_apps_for("10000001", "100000002"),
+    )
+    _install(monkeypatch, broker)
+
+    from src.app_github_broker import revoke_lambda_handler
+
+    result = revoke_lambda_handler({"entitlement_key": primary_key}, _Context())
+
+    assert result["outcome"] == "issued", result
+
+
+def test_the_sync_lane_resolves_the_primary_org_not_the_documents_own(rsa_key, monkeypatch):
+    """A document naming another org no longer trivially passes: the sync lane
+    asks for the PRIMARY org's document and checks it."""
+    policy = FakeKeyedPolicyStore(
+        {"github_installation#org-77": {"organization_id": "100000002", "installation_id": "5555"}}
+    )
+    broker = _broker(rsa_key, opener=FakeOpener(_token_response()), policy=policy)
+    _install(monkeypatch, broker)
+
+    from src.app_github_broker import sync_lambda_handler
+
+    result = sync_lambda_handler({"organization_id": ORG_ID}, _Context())
+
+    assert result == {"outcome": "refused", "reason": "installation_organization_mismatch"}
+    assert policy.reads[0] == "github_installation#org-77"
 
 
 # ===========================================================================
@@ -1040,7 +1191,7 @@ def test_the_sync_lane_requests_only_read_permissions(rsa_key, monkeypatch):
 
     from src.app_github_broker import sync_lambda_handler
 
-    result = sync_lambda_handler({}, _Context())
+    result = sync_lambda_handler({"organization_id": ORG_ID}, _Context())
 
     assert result["outcome"] == "issued"
     permissions = opener.bodies[-1]["permissions"]
@@ -1059,7 +1210,7 @@ def test_the_sync_lane_is_not_narrowed_to_one_repository(rsa_key, monkeypatch):
 
     from src.app_github_broker import sync_lambda_handler
 
-    sync_lambda_handler({"repository_id": REPO_ID}, _Context())
+    sync_lambda_handler({"organization_id": ORG_ID, "repository_id": REPO_ID}, _Context())
 
     assert "repository_ids" not in opener.bodies[-1]
 
@@ -1199,7 +1350,7 @@ def test_only_the_grant_and_sync_lanes_carry_organization_administration_read(rs
     sync_broker = _broker(rsa_key, opener=sync_opener)
     _install(monkeypatch, sync_broker)
 
-    sync_result = sync_lambda_handler({}, _Context())
+    sync_result = sync_lambda_handler({"organization_id": ORG_ID}, _Context())
     assert sync_result["outcome"] == "issued", sync_result
 
     broker_module.clear_token_cache()
@@ -1602,7 +1753,7 @@ def test_the_cache_key_separates_permission_sets(rsa_key):
 
     opener = FakeOpener(_token_response(permissions=_SYNC_PERMISSIONS))
     sync_broker = _broker(rsa_key, opener=opener)
-    sync_broker.mint(lane=Lane.SYNC)
+    sync_broker.mint(lane=Lane.SYNC, organization_id=ORG_ID)
 
     opener2 = FakeOpener(_repo_scoped_ok(_GRANT_PERMISSIONS))
     grant_broker = _broker(rsa_key, opener=opener2, authority=_grant_authority())
@@ -1785,6 +1936,207 @@ def test_the_revoke_lane_mints_even_when_the_reserve_is_exhausted(rsa_key, monke
 
 
 # ===========================================================================
+# 11b. ONE APP PER ORGANIZATION
+# ===========================================================================
+
+PG_ORG_ID = "100000002"
+PG_APP_ID = "777001"
+PG_ARN = "arn:aws:secretsmanager:us-east-1:1:secret:gh-pg-key-Zz9"
+PG_INSTALLATION_ID = "4444"
+PG_ENTITLEMENT_KEY = f"{PG_ORG_ID}/{REPO_ID}/{USER_ID}"
+
+
+class _MultiSecretsClient:
+    """Several secrets by ARN, recording every SecretId asked for."""
+
+    def __init__(self, payloads):
+        self.payloads = payloads
+        self.requests: list[str] = []
+
+    def get_secret_value(self, *, SecretId):
+        from botocore.exceptions import ClientError
+
+        self.requests.append(SecretId)
+        if SecretId not in self.payloads:
+            raise ClientError({"Error": {"Code": "ResourceNotFoundException"}}, "GetSecretValue")
+        return {"SecretString": json.dumps(self.payloads[SecretId])}
+
+
+def _two_org_policy():
+    return FakeKeyedPolicyStore(
+        {
+            f"github_installation#{ORG_ID}": {"organization_id": ORG_ID, "installation_id": INSTALLATION_ID},
+            f"github_installation#{PG_ORG_ID}": {"organization_id": PG_ORG_ID, "installation_id": PG_INSTALLATION_ID},
+        }
+    )
+
+
+def _pg_grant_authority():
+    import dataclasses
+
+    stored = _stored_intent()
+    intent = dataclasses.replace(stored, intent=dataclasses.replace(stored.intent, organization_id=PG_ORG_ID))
+    return _grant_authority(intent=intent)
+
+
+def test_each_org_mints_with_its_own_app_and_secret(rsa_key):
+    from src.github_jit.broker import Lane
+    from src.github_jit.org_config import GitHubApp
+
+    key_a, pem_a = rsa_key
+    key_b, pem_b = _keypair()
+    secret_a = "arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12"
+    secrets = _MultiSecretsClient({secret_a: _secret_payload(pem_a), PG_ARN: _secret_payload(pem_b)})
+    apps = _apps(secret_a, extra={PG_ORG_ID: GitHubApp(PG_ORG_ID, PG_APP_ID, PG_ARN)})
+    entitlements = FakeEntitlementStore(_operation(entitlement_key=PG_ENTITLEMENT_KEY), key=PG_ENTITLEMENT_KEY)
+
+    def broker_for(authority, entitlements):
+        opener = FakeOpener(_repo_scoped_ok(_GRANT_PERMISSIONS))
+        return (
+            _broker(
+                rsa_key,
+                opener=opener,
+                secrets=secrets,
+                apps=apps,
+                authority=authority,
+                entitlements=entitlements,
+                policy=_two_org_policy(),
+                organizations=_orgs(PG_ORG_ID),
+            ),
+            opener,
+        )
+
+    broker_b, opener_b = broker_for(_pg_grant_authority(), entitlements)
+    broker_b.mint(lane=Lane.GRANT, intent_id=INTENT_ID)
+    token_b = opener_b.requests[-1].get_header("Authorization").removeprefix("Bearer ")
+    assert _decode_with(token_b, key_b)["iss"] == PG_APP_ID
+    assert opener_b.requests[-1].full_url.endswith(f"/app/installations/{PG_INSTALLATION_ID}/access_tokens")
+    assert secrets.requests == [PG_ARN]
+
+    secrets.requests.clear()
+    broker_a, opener_a = broker_for(_grant_authority(), FakeEntitlementStore(_operation()))
+    broker_a.mint(lane=Lane.GRANT, intent_id=INTENT_ID)
+    token_a = opener_a.requests[-1].get_header("Authorization").removeprefix("Bearer ")
+    assert _decode_with(token_a, key_a)["iss"] == "654321"
+    assert opener_a.requests[-1].full_url.endswith(f"/app/installations/{INSTALLATION_ID}/access_tokens")
+    assert secrets.requests == [secret_a]
+
+
+@pytest.mark.parametrize("lane", ["grant", "revoke", "sync"])
+def test_an_org_without_an_app_refuses_organization_not_configured(rsa_key, lane):
+    """PG is in the organization list and has an installation document, but no
+    App: the broker must refuse, never fall back to another org's App."""
+    from src.github_jit.broker import BrokerRefused, Lane
+
+    opener = FakeOpener(_repo_scoped_ok(_GRANT_PERMISSIONS))
+    secrets = _MultiSecretsClient({})
+    kwargs: dict = {}
+    state = OperationLifecycleState.GRANT_PENDING if lane == "grant" else OperationLifecycleState.REVOCATION_PENDING
+    entitlements = FakeEntitlementStore(_operation(state, entitlement_key=PG_ENTITLEMENT_KEY), key=PG_ENTITLEMENT_KEY)
+    if lane == "grant":
+        kwargs = {"intent_id": INTENT_ID}
+    elif lane == "revoke":
+        kwargs = {"entitlement_key": PG_ENTITLEMENT_KEY}
+    else:
+        kwargs = {"organization_id": PG_ORG_ID}
+    broker = _broker(
+        rsa_key,
+        opener=opener,
+        secrets=secrets,
+        apps=_apps(),
+        authority=_pg_grant_authority(),
+        entitlements=entitlements,
+        policy=_two_org_policy(),
+        organizations=_orgs(PG_ORG_ID),
+    )
+
+    with pytest.raises(BrokerRefused) as refused:
+        broker.mint(lane=Lane(lane), **kwargs)
+
+    assert refused.value.reason == "organization_not_configured"
+    assert opener.requests == []
+    assert secrets.requests == []
+
+
+def test_one_installations_exhausted_reserve_does_not_refuse_another_orgs_grant(rsa_key, monkeypatch):
+    from src.github_jit import broker as broker_module
+    from src.github_jit.broker import BrokerRefused, Lane
+    from src.github_jit.org_config import GitHubApp
+
+    _, pem = rsa_key
+    secret_a = "arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12"
+    secrets = _MultiSecretsClient({secret_a: _secret_payload(pem), PG_ARN: _secret_payload(pem)})
+    apps = _apps(secret_a, extra={PG_ORG_ID: GitHubApp(PG_ORG_ID, PG_APP_ID, PG_ARN)})
+    monkeypatch.setattr(broker_module, "_LAST_RATE_LIMIT_REMAINING", {INSTALLATION_ID: 5})
+
+    def broker_for(authority, entitlements):
+        return _broker(
+            rsa_key,
+            opener=FakeOpener(_repo_scoped_ok(_GRANT_PERMISSIONS)),
+            secrets=secrets,
+            apps=apps,
+            authority=authority,
+            entitlements=entitlements,
+            policy=_two_org_policy(),
+            organizations=_orgs(PG_ORG_ID),
+        )
+
+    entitlements_b = FakeEntitlementStore(_operation(entitlement_key=PG_ENTITLEMENT_KEY), key=PG_ENTITLEMENT_KEY)
+    issued = broker_for(_pg_grant_authority(), entitlements_b).mint(lane=Lane.GRANT, intent_id=INTENT_ID)
+    assert issued.installation_id == PG_INSTALLATION_ID
+
+    with pytest.raises(BrokerRefused) as refused:
+        broker_for(_grant_authority(), FakeEntitlementStore(_operation())).mint(lane=Lane.GRANT, intent_id=INTENT_ID)
+    assert refused.value.reason == "api_reserve_exhausted"
+
+
+@pytest.mark.parametrize(
+    "event",
+    [{}, {"organization_id": 10000001}, {"organization_id": None}, {"organization_id": "999"}, "not-a-dict"],
+)
+def test_the_sync_lane_mints_only_for_an_allow_listed_org_in_its_payload(rsa_key, monkeypatch, event):
+    opener = FakeOpener(_token_response(permissions=_SYNC_PERMISSIONS))
+    broker = _broker(rsa_key, opener=opener, policy=_two_org_policy())
+    _install(monkeypatch, broker)
+
+    from src.app_github_broker import sync_lambda_handler
+
+    result = sync_lambda_handler(event, _Context())
+
+    assert result == {"outcome": "refused", "reason": "organization_not_configured"}
+    assert opener.requests == []
+
+
+def test_the_sync_lane_ignores_an_installation_id_in_its_payload(rsa_key, monkeypatch):
+    opener = FakeOpener(_token_response(permissions=_SYNC_PERMISSIONS))
+    broker = _broker(rsa_key, opener=opener, policy=_two_org_policy())
+    _install(monkeypatch, broker)
+
+    from src.app_github_broker import sync_lambda_handler
+
+    result = sync_lambda_handler({"organization_id": ORG_ID, "installation_id": "31337"}, _Context())
+
+    assert result["outcome"] == "issued"
+    assert result["installation_id"] == INSTALLATION_ID
+    assert opener.requests[0].full_url.endswith(f"/app/installations/{INSTALLATION_ID}/access_tokens")
+
+
+def test_the_reserve_observation_is_kept_per_installation(rsa_key, monkeypatch):
+    from src.github_jit import broker as broker_module
+    from src.github_jit.broker import Lane
+
+    response = _repo_scoped_ok(_GRANT_PERMISSIONS)
+    response.headers = _Headers({"X-RateLimit-Remaining": "4321"})
+    broker = _broker(rsa_key, opener=FakeOpener(response), authority=_grant_authority())
+
+    broker.mint(lane=Lane.GRANT, intent_id=INTENT_ID)
+
+    assert broker_module._LAST_RATE_LIMIT_REMAINING == {INSTALLATION_ID: 4321}  # noqa: SLF001
+    broker_module.clear_token_cache()
+    assert broker_module._LAST_RATE_LIMIT_REMAINING == {INSTALLATION_ID: 4321}  # noqa: SLF001
+
+
+# ===========================================================================
 # 12. REDACTION -- the sentinel tests, written so they can FAIL
 # ===========================================================================
 
@@ -1849,7 +2201,9 @@ def test_the_broker_repr_omits_the_secret_arn_and_the_key(rsa_key):
     broker = _broker(rsa_key, opener=FakeOpener(_repo_scoped_ok(_GRANT_PERMISSIONS)), authority=_grant_authority())
 
     assert KEY_SENTINEL not in repr(broker)
-    assert "654321" in repr(broker) or "app_id" in repr(broker)
+    assert ORG_ID in repr(broker)
+    assert "654321" not in repr(broker)
+    assert "secretsmanager" not in repr(broker)
 
 
 # ===========================================================================
@@ -2567,8 +2921,8 @@ def _mint_sync(
     )
     broker = CredentialBroker(
         config=_config(),
-        app_id="654321",
-        secret_arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12",
+        organizations=_orgs(),
+        apps=_apps(),
         secrets_client=FakeSecretsClient(
             _secret_payload(pem), arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12"
         ),
@@ -2579,7 +2933,9 @@ def _mint_sync(
         now=lambda: NOW,
         monotonic=monotonic,
     )
-    issued = broker.mint(lane=Lane.SYNC, remaining_invocation_seconds=remaining_invocation_seconds)
+    issued = broker.mint(
+        lane=Lane.SYNC, organization_id=ORG_ID, remaining_invocation_seconds=remaining_invocation_seconds
+    )
     return issued, built_opener
 
 
@@ -2764,8 +3120,8 @@ def test_a_mutation_lane_mint_never_performs_the_lookup(rsa_key, lane):
 
     broker = CredentialBroker(
         config=_config(),
-        app_id="654321",
-        secret_arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12",
+        organizations=_orgs(),
+        apps=_apps(),
         secrets_client=FakeSecretsClient(
             _secret_payload(pem), arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12"
         ),
@@ -2987,8 +3343,8 @@ def test_the_handler_returns_the_token_after_the_lookup_exhausts_its_bound(rsa_k
     )
     broker = CredentialBroker(
         config=_config(),
-        app_id="654321",
-        secret_arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12",
+        organizations=_orgs(),
+        apps=_apps(),
         secrets_client=FakeSecretsClient(
             _secret_payload(pem), arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12"
         ),
@@ -3008,7 +3364,7 @@ def test_the_handler_returns_the_token_after_the_lookup_exhausts_its_bound(rsa_k
 
     from src.app_github_broker import sync_lambda_handler
 
-    envelope = sync_lambda_handler({}, _GenerousContext())
+    envelope = sync_lambda_handler({"organization_id": ORG_ID}, _GenerousContext())
 
     assert envelope["outcome"] == "issued"
     assert envelope["token"], "the credential still reached the caller"
@@ -3034,8 +3390,8 @@ def test_the_lookup_is_SKIPPED_when_minting_already_consumed_the_invocation(rsa_
     )
     broker = CredentialBroker(
         config=_config(),
-        app_id="654321",
-        secret_arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12",
+        organizations=_orgs(),
+        apps=_apps(),
         secrets_client=FakeSecretsClient(
             _secret_payload(pem), arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12"
         ),
@@ -3045,7 +3401,7 @@ def test_the_lookup_is_SKIPPED_when_minting_already_consumed_the_invocation(rsa_
         opener=opener,
         now=lambda: NOW,
     )
-    issued = broker.mint(lane=Lane.SYNC, remaining_invocation_seconds=2)
+    issued = broker.mint(lane=Lane.SYNC, organization_id=ORG_ID, remaining_invocation_seconds=2)
 
     assert issued.token
     assert issued.installation_permissions is None
@@ -3065,8 +3421,8 @@ def test_the_lookup_is_skipped_at_the_handler_seam_too(rsa_key, monkeypatch):
     )
     broker = CredentialBroker(
         config=_config(),
-        app_id="654321",
-        secret_arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12",
+        organizations=_orgs(),
+        apps=_apps(),
         secrets_client=FakeSecretsClient(
             _secret_payload(pem), arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12"
         ),
@@ -3085,7 +3441,7 @@ def test_the_lookup_is_skipped_at_the_handler_seam_too(rsa_key, monkeypatch):
 
     from src.app_github_broker import sync_lambda_handler
 
-    envelope = sync_lambda_handler({}, _ShortContext())
+    envelope = sync_lambda_handler({"organization_id": ORG_ID}, _ShortContext())
 
     assert envelope["outcome"] == "issued" and envelope["token"]
     assert envelope["installation_permissions"] is None
@@ -3115,8 +3471,8 @@ def test_the_remaining_time_getter_is_read_after_build_broker_not_before(rsa_key
     )
     broker = CredentialBroker(
         config=_config(),
-        app_id="654321",
-        secret_arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12",
+        organizations=_orgs(),
+        apps=_apps(),
         secrets_client=FakeSecretsClient(
             _secret_payload(pem), arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12"
         ),
@@ -3145,7 +3501,7 @@ def test_the_remaining_time_getter_is_read_after_build_broker_not_before(rsa_key
 
     from src.app_github_broker import sync_lambda_handler
 
-    envelope = sync_lambda_handler({}, _RecordingContext())
+    envelope = sync_lambda_handler({"organization_id": ORG_ID}, _RecordingContext())
 
     assert envelope["outcome"] == "issued"
     assert events == ["build", "getter"], (
@@ -3197,8 +3553,8 @@ def test_an_untrustworthy_remaining_time_getter_falls_back_like_absence(
     )
     broker = CredentialBroker(
         config=_config(),
-        app_id="654321",
-        secret_arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12",
+        organizations=_orgs(),
+        apps=_apps(),
         secrets_client=FakeSecretsClient(
             _secret_payload(pem), arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12"
         ),
@@ -3217,7 +3573,7 @@ def test_an_untrustworthy_remaining_time_getter_falls_back_like_absence(
 
     from src.app_github_broker import sync_lambda_handler
 
-    envelope = sync_lambda_handler({}, _UntrustworthyContext())
+    envelope = sync_lambda_handler({"organization_id": ORG_ID}, _UntrustworthyContext())
 
     assert envelope["outcome"] == "issued", envelope
     assert envelope["token"], "a raising/garbage getter must never crash the handler or refuse the mint"
@@ -3245,8 +3601,8 @@ def test_mint_itself_rejects_an_untrustworthy_remaining_invocation_seconds(rsa_k
         )
         broker = CredentialBroker(
             config=_config(),
-            app_id="654321",
-            secret_arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12",
+            organizations=_orgs(),
+            apps=_apps(),
             secrets_client=FakeSecretsClient(
                 _secret_payload(pem), arn="arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12"
             ),
@@ -3256,7 +3612,7 @@ def test_mint_itself_rejects_an_untrustworthy_remaining_invocation_seconds(rsa_k
             opener=opener,
             now=lambda: NOW,
         )
-        issued = broker.mint(lane=Lane.SYNC, remaining_invocation_seconds=garbage)
+        issued = broker.mint(lane=Lane.SYNC, organization_id=ORG_ID, remaining_invocation_seconds=garbage)
         assert issued.token, garbage
         assert issued.installation_permissions == {"administration": "write"}, (
             f"garbage value {garbage!r} was not treated exactly like absence (expected the "
@@ -3290,7 +3646,7 @@ def test_the_REAL_broker_handler_serialises_capability_and_still_delivers_the_to
 
     from src.app_github_broker import sync_lambda_handler
 
-    envelope = sync_lambda_handler({}, _Context())
+    envelope = sync_lambda_handler({"organization_id": ORG_ID}, _Context())
 
     assert envelope["outcome"] == "issued"
     assert envelope["installation_permissions"] == {"administration": "write", "metadata": "read"}
@@ -3313,7 +3669,7 @@ def test_the_real_broker_response_never_contains_the_app_jwt(rsa_key, monkeypatc
 
     from src.app_github_broker import sync_lambda_handler
 
-    envelope = sync_lambda_handler({}, _Context())
+    envelope = sync_lambda_handler({"organization_id": ORG_ID}, _Context())
 
     assert envelope["outcome"] == "issued"
     assert envelope["token"], "the minted token IS present"
@@ -3330,3 +3686,74 @@ def test_the_real_broker_response_never_contains_the_app_jwt(rsa_key, monkeypatc
     serialised = json.dumps(envelope)
     assert app_jwt not in serialised
     assert "-----BEGIN" not in serialised, "no PEM material anywhere in the response"
+
+
+# ===========================================================================
+# A LANE THE BROKER DOES NOT HANDLE
+# ===========================================================================
+
+
+@dataclasses.dataclass(frozen=True)
+class _StrayLane:
+    value: str = "stray"
+
+
+class _Untouchable:
+    """A collaborator that records, and fails on, any use. Recording as well as
+    raising means code that swallows the error still cannot hide the read.
+    ``arn`` is plain wiring: ``_broker`` reads it to build the App registry."""
+
+    arn = "arn:aws:secretsmanager:us-east-1:1:secret:gh-key-AbC12"
+
+    def __init__(self, name: str, touched: list[str]):
+        self._name = name
+        self._touched = touched
+
+    def __getattr__(self, attribute):
+        self._touched.append(f"{self._name}.{attribute}")
+        raise AssertionError(f"{self._name}.{attribute} was used")
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_an_unhandled_lane_is_refused_before_any_read_or_mint(rsa_key, monkeypatch, scoped):
+    from src.github_jit import broker as broker_module
+
+    stray = _StrayLane()
+    monkeypatch.setitem(broker_module.LANE_PERMISSIONS, stray, {"members": "write"})
+    if scoped:  # raising=False: the constant may be gone once this is fixed
+        monkeypatch.setattr(
+            broker_module,
+            "REPOSITORY_SCOPED_LANES",
+            frozenset({broker_module.Lane.GRANT, broker_module.Lane.REVOKE, stray}),
+            raising=False,
+        )
+    opener = FakeOpener(_token_response(permissions={"members": "write"}))
+    touched: list[str] = []
+    broker = _broker(
+        rsa_key,
+        opener=opener,
+        secrets=_Untouchable("secrets", touched),
+        authority=_Untouchable("authority", touched),
+        entitlements=_Untouchable("entitlements", touched),
+        policy=_Untouchable("policy", touched),
+    )
+
+    with pytest.raises(broker_module.BrokerRefused) as refused:
+        broker.mint(lane=stray, organization_id=ORG_ID)
+
+    assert refused.value.reason == "lane_not_handled"
+    assert touched == []
+    assert opener.requests == []
+
+
+def test_a_lane_without_permissions_is_refused(rsa_key):
+    from src.github_jit import broker as broker_module
+
+    stray = _StrayLane()
+    assert stray not in broker_module.LANE_PERMISSIONS
+    opener = FakeOpener(_token_response(permissions={}))
+
+    with pytest.raises(broker_module.BrokerRefused):
+        _broker(rsa_key, opener=opener).mint(lane=stray, organization_id=ORG_ID)
+
+    assert opener.requests == []

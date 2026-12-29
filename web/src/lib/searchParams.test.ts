@@ -4,6 +4,7 @@ import {
   filtersFromSearchParams,
   grantFiltersFromSearchParams,
   providerOptions,
+  groupedProviderOptions,
   auditFiltersFromSearchParams,
   searchParamsFromFilters,
 } from "./searchParams";
@@ -70,9 +71,10 @@ describe("filtersFromSearchParams", () => {
     const params = new URLSearchParams(
       "status=pending&provider=aws&requester=alex&account=1234&from_date=2026-08-01&to_date=2026-08-07",
     );
-    // As an ADMIN: `requester` is an admin-only param (see the dedicated
-    // describe below), so the full field set is only parsed for one.
-    expect(filtersFromSearchParams(params, { isAdmin: true })).toEqual({
+    // As one who sees all rows: `requester` is only parsed for them (see the
+    // dedicated describe below). `isAdmin` became `seesAll` because console
+    // `requests` viewers see all rows too.
+    expect(filtersFromSearchParams(params, { seesAll: true })).toEqual({
       status: "pending",
       provider: "aws",
       requester: "alex",
@@ -87,7 +89,7 @@ describe("filtersFromSearchParams", () => {
   });
 
   it("ignores a status or provider value outside the known set", () => {
-    const params = new URLSearchParams("status=bogus&provider=azure");
+    const params = new URLSearchParams("status=bogus&provider=il");
     expect(filtersFromSearchParams(params)).toEqual({});
   });
 
@@ -164,7 +166,7 @@ describe("searchParamsFromFilters", () => {
       from_date: "2026-08-01",
       to_date: "2026-08-07",
     };
-    expect(filtersFromSearchParams(searchParamsFromFilters(filters), { isAdmin: true })).toEqual(
+    expect(filtersFromSearchParams(searchParamsFromFilters(filters), { seesAll: true })).toEqual(
       filters,
     );
   });
@@ -179,7 +181,7 @@ describe("grantFiltersFromSearchParams", () => {
       requester: "alex",
       account: "demo-prod",
     });
-    expect(grantFiltersFromSearchParams(params, { isAdmin: true })).toEqual({
+    expect(grantFiltersFromSearchParams(params, { seesAll: true })).toEqual({
       active: true,
       provider: "tencent",
       requester: "alex",
@@ -253,8 +255,8 @@ describe("filter options", () => {
 });
 
 /**
- * `requester=` is an admin-only param: the API honors it for admins and
- * DISCARDS it for everyone else, forcing a non-admin's scope to their own
+ * `requester=` is honored only for callers who see all rows (admins and
+ * `requests` viewers, `Viewer.seesAll`): the API DISCARDS it for everyone else, forcing a non-admin's scope to their own
  * address (routers/requests.py, routers/grants.py). The filter INPUT is
  * hidden from non-admins (pages/__tests__/requesterFilter.test.tsx), but a
  * URL is shareable — a non-admin opening an admin's link would otherwise
@@ -263,21 +265,21 @@ describe("filter options", () => {
  * that does nothing. Dropping it at the parse layer keeps the URL, the query
  * key and the visible controls telling the same story.
  */
-describe("requester is admin-only", () => {
+describe("requester needs seesAll", () => {
   it("keeps requester for an admin", () => {
     const params = new URLSearchParams("requester=alice@example.org");
-    expect(filtersFromSearchParams(params, { isAdmin: true }).requester).toBe("alice@example.org");
-    expect(grantFiltersFromSearchParams(params, { isAdmin: true }).requester).toBe(
+    expect(filtersFromSearchParams(params, { seesAll: true }).requester).toBe("alice@example.org");
+    expect(grantFiltersFromSearchParams(params, { seesAll: true }).requester).toBe(
       "alice@example.org",
     );
   });
 
   it("drops requester for a non-admin", () => {
     const params = new URLSearchParams("requester=alice@example.org&provider=aws");
-    expect(filtersFromSearchParams(params, { isAdmin: false }).requester).toBeUndefined();
-    expect(grantFiltersFromSearchParams(params, { isAdmin: false }).requester).toBeUndefined();
+    expect(filtersFromSearchParams(params, { seesAll: false }).requester).toBeUndefined();
+    expect(grantFiltersFromSearchParams(params, { seesAll: false }).requester).toBeUndefined();
     // Every OTHER filter survives — this drops one param, not the filter set.
-    expect(filtersFromSearchParams(params, { isAdmin: false }).provider).toBe("aws");
+    expect(filtersFromSearchParams(params, { seesAll: false }).provider).toBe("aws");
   });
 
   it("drops requester when admin status is unknown (fails closed)", () => {
@@ -285,4 +287,22 @@ describe("requester is admin-only", () => {
     expect(filtersFromSearchParams(params).requester).toBeUndefined();
     expect(grantFiltersFromSearchParams(params).requester).toBeUndefined();
   });
+});
+
+it("groups tenants in provider order and keeps full labels in filters", () => {
+  const items = [
+    { id: "azure-dev", display_name: "Azure · Dev", family: "azure", group: "Azure", group_label: "Dev" },
+    { id: "tencent", display_name: "Tencent", family: "tencent" },
+    { id: "aws", display_name: "AWS", family: "aws" },
+    { id: "azure-primary", display_name: "Azure · Primary", family: "azure", group: "Azure", group_label: "Primary" },
+  ];
+  expect(groupedProviderOptions(items)).toEqual([
+    { value: "aws", label: "AWS" },
+    { value: "tencent", label: "Tencent" },
+    { value: "group:azure", label: "Azure", members: [
+      { value: "azure-dev", label: "Dev" },
+      { value: "azure-primary", label: "Primary" },
+    ] },
+  ]);
+  expect(providerOptions(items)[2].label).toBe("Azure · Dev");
 });

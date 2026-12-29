@@ -172,7 +172,7 @@ def test_lazy_handler_owns_view_update():
     client.views_update.assert_called_once()
 
 
-def test_pick_caps_permission_options_at_100_and_logs_total(monkeypatch):
+def test_external_permission_picker_limits_results_to_100_and_finds_later_matches(monkeypatch):
     monkeypatch.setenv("FLAG_SLACK_ACCOUNT_SCOPED_PERMISSION_PICKER", "true")
     names = [f"Permission{i:03}" for i in range(101)]
     client = MagicMock()
@@ -187,9 +187,18 @@ def test_pick_caps_permission_options_at_100_and_logs_total(monkeypatch):
         for b in client.views_update.call_args.kwargs["view"]["blocks"]
         if b.get("block_id", "").startswith("permission_block:")
     )
-    assert len(permission["element"]["options"]) == 100
-    warning.assert_called_once()
-    assert warning.call_args.args[1:] == ("aws", "900000001004", 101)
+    assert permission["element"]["type"] == "external_select"
+    assert "options" not in permission["element"]
+    assert permission["block_id"] == "permission_block:900000001004"
+    warning.assert_not_called()
+    body = {**_pick(), "block_id": permission["block_id"], "value": ""}
+    with (
+        patch.object(modals, "_resolve_modal_requester_email", return_value=None),
+        patch.object(modals, "account_role_names", return_value=names),
+    ):
+        assert [option["value"] for option in modals._permission_options(body, client, None)] == names[:100]
+        body["value"] = "100"
+        assert [option["value"] for option in modals._permission_options(body, client, None)] == names[100:]
 
 
 def test_account_pick_non_benign_slack_error_is_logged_and_swallowed():

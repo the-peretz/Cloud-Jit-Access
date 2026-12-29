@@ -4,7 +4,7 @@ from src.core.errors import ProviderDisabled
 
 
 def test_api_submit_returns_409_provider_disabled_and_stores_nothing(make_client):
-    client = make_client(email="alexm@acme.example", is_admin=False, actor_type="oauth_user", first_party=True)
+    client = make_client(email="alice@example.test", is_admin=False, actor_type="oauth_user", first_party=True)
     with (
         patch("src.api.routers.write_requests.get_slack_client"),
         patch(

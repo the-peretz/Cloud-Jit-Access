@@ -122,10 +122,10 @@ def test_creating_the_update_policies_beside_a_digest_move_trips_no_release_rule
     assert violations == []
 
 
-def test_widening_the_create_statement_instead_is_still_refused():
-    """The control: the shape this change avoids really is refused, so the test above is not vacuous."""
-    old = '{"Effect":"Allow","Action":["scheduler:CreateSchedule"],"Resource":"g"}'
-    widened = '{"Effect":"Allow","Action":["scheduler:CreateSchedule","scheduler:UpdateSchedule"],"Resource":"g"}'
+def test_narrowing_the_create_statement_is_refused():
+    """The control: dropping an action from a statement is refused, so the test above is not vacuous."""
+    narrow = '{"Effect":"Allow","Action":["scheduler:CreateSchedule"],"Resource":"g"}'
+    wide = '{"Effect":"Allow","Action":["scheduler:CreateSchedule","scheduler:UpdateSchedule"],"Resource":"g"}'
     policy = {
         "address": "aws_iam_role_policy.revoke_exec",
         "type": "aws_iam_role_policy",
@@ -133,8 +133,8 @@ def test_widening_the_create_statement_instead_is_still_refused():
         "mode": "managed",
         "change": {
             "actions": ["update"],
-            "before": {"policy": '{"Version":"2012-10-17","Statement":[' + old + "]}"},
-            "after": {"policy": '{"Version":"2012-10-17","Statement":[' + widened + "]}"},
+            "before": {"policy": '{"Version":"2012-10-17","Statement":[' + wide + "]}"},
+            "after": {"policy": '{"Version":"2012-10-17","Statement":[' + narrow + "]}"},
         },
     }
     violations = evaluate({"resource_changes": [_digest_move(), policy]}, legacy_image_uri="warn")

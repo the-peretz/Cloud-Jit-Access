@@ -389,6 +389,14 @@ class TestPatchContract:
         assert response.status_code == 200
         assert response.json()["members"] == []
 
+    def test_a_failed_membership_enqueue_logs_the_lost_token(self, client, stub_enqueue, caplog):
+        user_id = _make_user(client, "dana")
+        group_id = _make_group(client, members=[{"value": user_id}])
+        stub_enqueue.side_effect = RuntimeError("lambda down")
+        with caplog.at_level("ERROR"):
+            _patch(client, group_id, {"op": "remove", "path": f'members[value eq "{user_id}"]'})
+        assert "cloud_access.scim.deprovision_lost stage=enqueue reason=group_membership_removed" in caplog.text
+
     def test_patch_on_an_unknown_group_is_404(self, client):
         response = _patch(client, "no-such-group", {"op": "add", "path": "members", "value": []})
         assert response.status_code == 404

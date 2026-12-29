@@ -177,3 +177,92 @@ def test_the_lease_rule_does_not_allow_other_providers_or_permissions(protected)
 
     assert _decide("aws", "111122223333", "lease").action == "deny"
     assert _decide("aws-sandbox", "*", "ReadOnlyAccess").action == "deny"
+
+
+def test_an_oversize_ruleset_write_is_an_invalid_request_refusal(protected):
+    from src.security.admin_authoring import AdminWriteRefused
+
+    big = {**_aws_rule(), "principal": {"users": [f"u{i}@acme.example" for i in range(15_000)]}}
+    with pytest.raises(AdminWriteRefused) as refused:
+        _write(protected, [big])
+    assert refused.value.code == "invalid_request"
+    assert "too large" in str(refused.value)
+
+
+def test_the_writer_resolves_only_the_groups_the_submitted_rules_name(protected):
+    seen = []
+
+    def fake(candidates):
+        seen.append(set(candidates))
+        return set(candidates)
+
+    rule = _aws_rule() | {
+        "principal": {
+            "groups": ["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"],
+            "users": [],
+        }
+    }
+    from src.security.admin_authoring import AdminWriteRefused
+
+    with patch("src.core.policy_store.get_scim_group_ids", side_effect=fake):
+        # _write patches get_scim_group_ids itself, so drive the writer directly.
+        from src.security.admin_authoring import handle_admin_ruleset_write
+        from src.security.web_ingress import WebIdentity
+
+        identity = WebIdentity(
+            email=ADMIN,
+            session_id="sess_test",
+            client_id="console",
+            actor_type="user",
+            is_admin=True,
+            first_party=True,
+            agent_context=False,
+            scopes=("approvals:write",),
+        )
+        with patch.dict("os.environ", {"POLICY_AUTHORITY_TABLE": AUTHORITY_TABLE, "AWS_REGION": "us-east-1"}):
+            handle_admin_ruleset_write(
+                identity=identity,
+                body=json.dumps({"version": 1, "default_action": "deny", "rules": [rule]}).encode(),
+            )
+        assert seen == [{"11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"}]
+        version = int((protected.read(RULESET_KEY).value or {}).get("version") or 0)
+
+        with (
+            patch("src.core.policy_store.get_scim_group_ids", return_value={"11111111-1111-1111-1111-111111111111"}),
+            patch.dict("os.environ", {"POLICY_AUTHORITY_TABLE": AUTHORITY_TABLE, "AWS_REGION": "us-east-1"}),
+            pytest.raises(AdminWriteRefused, match="exist"),
+        ):
+            handle_admin_ruleset_write(
+                identity=identity,
+                body=json.dumps({"version": version, "default_action": "deny", "rules": [rule]}).encode(),
+            )
+
+
+def test_the_writer_accepts_a_padded_id_of_an_existing_group_and_stores_it_stripped(protected):
+    padded = _aws_rule() | {"principal": {"groups": [" 11111111-1111-1111-1111-111111111111 "], "users": []}}
+
+    with patch(
+        "src.core.policy_store.get_scim_group_ids",
+        side_effect=lambda candidates: set(candidates) & {"11111111-1111-1111-1111-111111111111"},
+    ):
+        from src.security.admin_authoring import handle_admin_ruleset_write
+        from src.security.web_ingress import WebIdentity
+
+        identity = WebIdentity(
+            email=ADMIN,
+            session_id="sess_test",
+            client_id="console",
+            actor_type="user",
+            is_admin=True,
+            first_party=True,
+            agent_context=False,
+            scopes=("approvals:write",),
+        )
+        with patch.dict("os.environ", {"POLICY_AUTHORITY_TABLE": AUTHORITY_TABLE, "AWS_REGION": "us-east-1"}):
+            handle_admin_ruleset_write(
+                identity=identity,
+                body=json.dumps({"version": 1, "default_action": "deny", "rules": [padded]}).encode(),
+            )
+
+    stored = protected.read(RULESET_KEY).value
+    assert stored["rules"][0]["principal"]["groups"] == ["11111111-1111-1111-1111-111111111111"]

@@ -135,3 +135,18 @@ def test_worker_scope_refuses_unrelated_drift():
         "resource_drift": [dict(worker(), address="aws_lambda_function.main")],
     }
     assert release_scope(plan, "github-jit")
+
+
+def test_all_and_only_declared_github_workers_can_receive_independent_images():
+    from scripts.plan_policy import GITHUB_WORKERS, release_scope
+
+    source = (ROOT / "infrastructure/terraform/github_jit.tf").read_text()
+    functions = re.findall(r'^resource "aws_lambda_function" "(\w+)"', source, re.M)
+    assert len(functions) == 12
+    assert GITHUB_WORKERS == {f"aws_lambda_function.{name}" for name in functions}
+    updates = [dict(worker(), address=f"{name}[0]") for name in GITHUB_WORKERS]
+    assert policy(*updates) == 0
+    for update in updates:
+        assert release_scope({"resource_changes": [update]}, "platform")
+        update["change"]["after"]["environment"] = {"variables": {"FLAG": "true"}}
+        assert policy(update) == 1

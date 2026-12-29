@@ -66,11 +66,15 @@ from typing import Any
 import boto3
 from botocore.exceptions import ClientError
 
-from src.github_jit.client import CallOutcome, GitHubApiClient
+from src.github_jit.client import MAX_RESPONSE_BYTES, CallOutcome, GitHubApiClient
 from src.github_jit.config import GitHubJitConfig
 from src.github_jit.models import ROLE_ORDER
 
 logger = logging.getLogger(__name__)
+
+#: The walk warns once a page or the clock passes this share of its cap, so
+#: the alarm fires while there is still room to act (per_page or the budget).
+WALK_HEADROOM_FRACTION = 0.7
 
 #: The single pointer item the picker reads. One partition key for every
 #: pointer kind so a reader needs one GetItem, and a range key per kind.
@@ -87,6 +91,60 @@ _BATCH_SIZE = 25
 #: is abandoned WITHOUT flipping the pointer -- a partially staged generation
 #: is simply never named by anything.
 _MAX_BATCH_RETRIES = 5
+
+
+class SnapshotNotPublished(LookupError):
+    """There is no per-org pointer for THIS organization.
+
+    Before an organization's first publish it always lands here. The retired
+    single-org (legacy) pointers are never consulted. Raised by the catalog AND
+    identity readers; a caller may treat it as "this organization has not been
+    published yet".
+    """
+
+
+class SnapshotOrganizationMismatch(LookupError):
+    """The per-org pointer itself names another organization (corruption)."""
+
+
+class SnapshotIncomplete(LookupError):
+    """A pointer exists but its generation holds fewer rows than it claims.
+
+    Deliberately NOT a ``SnapshotNotPublished``: the organization HAS been
+    published, and a short generation is damage, not "not yet".
+    """
+
+
+@dataclasses.dataclass(frozen=True)
+class SnapshotLayout:
+    """Where one organization's snapshot lives.
+
+    ``legacy=True`` is the retired single-org key shape (``CURRENT/CATALOG``,
+    ``SNAPSHOT#<gen>``, ``STATUS/CATALOG``). Nothing in production constructs
+    it any more: it stays only to document those key shapes for the later data
+    step and ``scripts/github_catalog_prune_orphans.py``. The per-org shape
+    suffixes the organization id so two organizations published with the same
+    ``now`` never share a partition.
+    """
+
+    organization_id: str
+    legacy: bool = False
+
+    def pointer_sk(self, kind: str) -> str:
+        return kind if self.legacy else f"{kind}#{self.organization_id}"
+
+    def status_sk(self, kind: str) -> str:
+        return kind if self.legacy else f"{kind}#{self.organization_id}"
+
+    def snapshot_pk(self, generation: int) -> str:
+        if self.legacy:
+            return f"{_SNAPSHOT_PK_PREFIX}{generation}"
+        return f"{_SNAPSHOT_PK_PREFIX}{self.organization_id}#{generation}"
+
+
+def layouts_for(organization_id: str) -> tuple[SnapshotLayout, ...]:
+    """The layouts a sync publishes for one organization: the per-org shape only."""
+    return (SnapshotLayout(organization_id),)
 
 
 class CatalogSyncOutcome(str, enum.Enum):
@@ -126,9 +184,9 @@ class RepositoryRecord:
     #: fails at the provider.
     writable: bool
 
-    def to_item(self, *, generation: int) -> dict:
+    def to_item(self, *, layout: SnapshotLayout, generation: int) -> dict:
         return {
-            "pk": f"{_SNAPSHOT_PK_PREFIX}{generation}",
+            "pk": layout.snapshot_pk(generation),
             "sk": f"REPO#{self.repository_id}",
             "repository_id": self.repository_id,
             "node_id": self.node_id,
@@ -282,8 +340,8 @@ class CatalogStore:
         """
         return int(now.timestamp() * 1_000_000)
 
-    def stage_repositories(self, *, generation: int, records: list[RepositoryRecord]) -> bool:
-        return self._stage([record.to_item(generation=generation) for record in records])
+    def stage_repositories(self, *, layout: SnapshotLayout, generation: int, records: list[RepositoryRecord]) -> bool:
+        return self._stage([record.to_item(layout=layout, generation=generation) for record in records])
 
     def stage_items(self, *, items: list[dict]) -> bool:
         return self._stage(items)
@@ -314,10 +372,10 @@ class CatalogStore:
     def publish_pointer(
         self,
         *,
+        layout: SnapshotLayout,
         kind: str,
         generation: int,
         item_count: int,
-        organization_id: str,
         published_at: datetime,
         previous_generations: list[int] | None = None,
     ) -> bool:
@@ -325,8 +383,8 @@ class CatalogStore:
         backwards or equal generation.
 
         ``previous_generations`` is written ONLY when the caller supplies it
-        (identity's call site never does, so the identity pointer item is
-        byte-for-byte unchanged). It is the bounded list of still-retained
+        (both the catalog and the identity sync now do; a pointer written
+        before this field existed simply has none). It is the bounded list of still-retained
         superseded generations, carried in this SAME conditional PutItem as
         the flip itself so "what generation is CURRENT" and "what is safe to
         prune" can never disagree -- a separate tracking write could desync
@@ -336,10 +394,10 @@ class CatalogStore:
         """
         item: dict[str, Any] = {
             "pk": CATALOG_POINTER_PK,
-            "sk": kind,
+            "sk": layout.pointer_sk(kind),
             "generation": generation,
             "item_count": item_count,
-            "organization_id": organization_id,
+            "organization_id": layout.organization_id,
             "published_at": published_at.astimezone(UTC).isoformat(),
         }
         if previous_generations is not None:
@@ -357,22 +415,24 @@ class CatalogStore:
             raise
         return True
 
-    def read_pointer(self, kind: str) -> dict | None:
-        response = self.table.get_item(Key={"pk": CATALOG_POINTER_PK, "sk": kind}, ConsistentRead=True)
+    def read_pointer(self, kind: str, *, layout: SnapshotLayout) -> dict | None:
+        response = self.table.get_item(
+            Key={"pk": CATALOG_POINTER_PK, "sk": layout.pointer_sk(kind)}, ConsistentRead=True
+        )
         return response.get("Item")
 
-    def read_repository_item(self, *, generation: int, repository_id: str) -> dict | None:
+    def read_repository_item(self, *, layout: SnapshotLayout, generation: int, repository_id: str) -> dict | None:
         """One repository row, by its exact key. A POINT READ, not a scan of
         the whole generation: a caller that only wants a display name (Task 4
         fix round 1's ``read_repository_name``) has no reason to pull the
         full ~500-row snapshot to find one row in it."""
         response = self.table.get_item(
-            Key={"pk": f"{_SNAPSHOT_PK_PREFIX}{generation}", "sk": f"REPO#{repository_id}"},
+            Key={"pk": layout.snapshot_pk(generation), "sk": f"REPO#{repository_id}"},
             ConsistentRead=True,
         )
         return response.get("Item")
 
-    def delete_generation_rows(self, *, generation: int, sk_prefix: str) -> bool:
+    def delete_generation_rows(self, *, layout: SnapshotLayout, generation: int, sk_prefix: str) -> bool:
         """Delete every row of ONE generation under ONE sk prefix.
 
         Reads the exact keys via ``query_generation`` first and deletes only
@@ -388,7 +448,7 @@ class CatalogStore:
         """
         keys = [
             {"pk": item["pk"], "sk": item["sk"]}
-            for item in self.query_generation(generation=generation, sk_prefix=sk_prefix)
+            for item in self.query_generation(layout=layout, generation=generation, sk_prefix=sk_prefix)
         ]
         if not keys:
             return True
@@ -402,14 +462,15 @@ class CatalogStore:
                     break
             if requests:
                 logger.error(
-                    "github_jit.catalog.prune_incomplete generation=%s unprocessed=%s",
+                    "github_jit.catalog.prune_incomplete organization=%s generation=%s unprocessed=%s",
+                    layout.organization_id,
                     generation,
                     len(requests),
                 )
                 return False
         return True
 
-    def query_generation(self, *, generation: int, sk_prefix: str) -> list[dict]:
+    def query_generation(self, *, layout: SnapshotLayout, generation: int, sk_prefix: str) -> list[dict]:
         """Read one generation's rows with a STRONGLY CONSISTENT query.
 
         Consistent because the row count is compared against the pointer's
@@ -420,8 +481,7 @@ class CatalogStore:
 
         items: list[dict] = []
         kwargs: dict[str, Any] = {
-            "KeyConditionExpression": Key("pk").eq(f"{_SNAPSHOT_PK_PREFIX}{generation}")
-            & Key("sk").begins_with(sk_prefix),
+            "KeyConditionExpression": Key("pk").eq(layout.snapshot_pk(generation)) & Key("sk").begins_with(sk_prefix),
             "ConsistentRead": True,
         }
         while True:
@@ -435,6 +495,7 @@ class CatalogStore:
     def record_status(
         self,
         *,
+        layout: SnapshotLayout,
         kind: str,
         now: datetime,
         success_generation: int | None,
@@ -478,14 +539,14 @@ class CatalogStore:
             values[":writable"] = writable_count
             sets.append("#writable = :writable")
         self.table.update_item(
-            Key={"pk": _STATUS_PK, "sk": kind},
+            Key={"pk": _STATUS_PK, "sk": layout.status_sk(kind)},
             UpdateExpression="SET " + ", ".join(sets),
             ExpressionAttributeNames=names,
             ExpressionAttributeValues=values,
         )
 
-    def read_status(self, kind: str) -> dict | None:
-        response = self.table.get_item(Key={"pk": _STATUS_PK, "sk": kind}, ConsistentRead=True)
+    def read_status(self, kind: str, *, layout: SnapshotLayout) -> dict | None:
+        response = self.table.get_item(Key={"pk": _STATUS_PK, "sk": layout.status_sk(kind)}, ConsistentRead=True)
         return response.get("Item")
 
 
@@ -604,9 +665,9 @@ def enumerate_repositories(
     """Every repository in the CONFIGURED organization, or an incomplete
     result.
 
-    Scoped by ``organization_login``, which the handler reads from the
-    ``GITHUB_ORGANIZATION_LOGIN`` environment variable
-    (``src/app_github_sync.py::_resolve_scope``) -- NOT from the protected
+    Scoped by ``organization_login``, which the handler takes from the
+    ``GITHUB_ORGANIZATIONS`` environment list
+    (``src/app_github_sync.py``) -- NOT from the protected
     installation document, which is consulted for ``organization_id`` only.
     The two are therefore independent, which is why the rows are filtered on
     ``owner.id`` below rather than trusted because of the login. No caller of
@@ -617,6 +678,24 @@ def enumerate_repositories(
     repository's 301 out of the enumeration path entirely.
     """
     walk = client.list_paginated(path=f"/orgs/{organization_login}/repos?type=all&sort=full_name")
+    logger.info(
+        "github_jit.catalog.walk pages=%d max_page_bytes=%d seconds=%.1f complete=%s",
+        walk.pages,
+        walk.max_page_bytes,
+        walk.elapsed_seconds,
+        walk.complete,
+    )
+    if (
+        walk.max_page_bytes >= WALK_HEADROOM_FRACTION * MAX_RESPONSE_BYTES
+        or walk.elapsed_seconds >= WALK_HEADROOM_FRACTION * client.budget_seconds
+    ):
+        logger.warning(
+            "github_jit.catalog.walk_headroom_low organization=%s pages=%d max_page_bytes=%d seconds=%.1f",
+            organization_id,
+            walk.pages,
+            walk.max_page_bytes,
+            walk.elapsed_seconds,
+        )
     if not walk.complete:
         logger.error(
             "github_jit.catalog.enumeration_incomplete outcome=%s reason=%s status=%s",
@@ -675,7 +754,7 @@ def enumerate_repositories(
         # which must remain representable.
         logger.error(
             "github_jit.catalog.every_row_foreign dropped=%s -- enumeration incomplete, nothing will publish; "
-            "check that github_organization_id is the NUMERIC owner id and not the O_-prefixed node id",
+            "check that the organization_id in github_organizations is the NUMERIC owner id and not the O_-prefixed node id",
             foreign,
         )
         return EnumerationResult(complete=False, reason="every_row_foreign")
@@ -688,36 +767,80 @@ def enumerate_repositories(
 # ---------------------------------------------------------------------------
 
 
-def sync_catalog(
+def split_retained_generations(old_pointer: dict | None, *, retained: int) -> tuple[list[int], list[int]]:
+    """``(keep_newest_first, prune)`` for the pointer read BEFORE staging.
+
+    known = CURRENT plus ``previous_generations``; keep the newest
+    ``max(retained - 1, 1)`` (CURRENT itself is the +1 once the new
+    generation flips); the rest is prunable. A pointer written before
+    ``previous_generations`` existed names one generation, so nothing is
+    prunable on its first run -- never "everything but current".
+    """
+    known: set[int] = set()
+    if old_pointer:
+        known.add(int(old_pointer["generation"]))
+        known.update(int(g) for g in (old_pointer.get("previous_generations") or []))
+    ordered = sorted(known, reverse=True)
+    keep = max(retained - 1, 1)
+    return ordered[:keep], ordered[keep:]
+
+
+def existing_snapshot_pointer(store: CatalogStore, kind: str, *, layout: SnapshotLayout) -> dict | None:
+    """The pointer the empty-overwrite guard must protect for ``layout``.
+
+    The layout's own pointer only: readers no longer serve the retired legacy
+    pointer, so it protects nothing here.
+    """
+    return store.read_pointer(kind, layout=layout)
+
+
+def prune_generations(
+    store: CatalogStore, generations: list[int], *, layout: SnapshotLayout, sk_prefix: str, kind: str
+) -> None:
+    """Prune LAST, and never fail the sync: the snapshot being current matters
+    more than it being small. Each generation is deleted independently so one
+    bad batch does not orphan the rest, and every failure is logged BY
+    GENERATION NUMBER for the one-off cleanup. ``kind`` is ``catalog`` or
+    ``identity``.
+    """
+    for stale_generation in generations:
+        try:
+            if not store.delete_generation_rows(layout=layout, generation=stale_generation, sk_prefix=sk_prefix):
+                logger.error(
+                    "github_jit.%s.prune_failed organization=%s generation=%s -- orphaned, will need a one-off cleanup",
+                    kind,
+                    layout.organization_id,
+                    stale_generation,
+                )
+        except Exception:
+            logger.exception(
+                "github_jit.%s.prune_failed organization=%s generation=%s -- orphaned, will need a one-off cleanup",
+                kind,
+                layout.organization_id,
+                stale_generation,
+            )
+
+
+def _publish_catalog_layout(
     *,
-    client: GitHubApiClient,
     store: CatalogStore,
-    organization_id: str,
-    organization_login: str,
+    layout: SnapshotLayout,
+    repositories: tuple[RepositoryRecord, ...],
     config: GitHubJitConfig,
     now: datetime,
-    token_can_administer: bool,
+    generation: int,
 ) -> SyncResult:
-    """One catalog sync run.
+    """The publish sequence for ONE layout: old pointer, empty-overwrite
+    guard, stage, publish, status, prune."""
+    # Read ONCE, before staging: reused both by the empty-enumeration guard
+    # below and, on the publish path, as the basis for the retained-
+    # generations history that travels into the new pointer's conditional
+    # PutItem. A pointer written before the 2026-09-18 retention fix has no
+    # ``previous_generations`` attribute -- treated as an empty history, not
+    # an error, so the migration is silent.
+    old_pointer = store.read_pointer(CATALOG_POINTER_SK, layout=layout)
 
-    Publishes ONLY on a complete enumeration and a fully accepted staging. On
-    any other path it records an alertable status and leaves the pointer --
-    and therefore the last good snapshot -- exactly where it was.
-    """
-    enumeration = enumerate_repositories(
-        client=client,
-        organization_login=organization_login,
-        organization_id=organization_id,
-        token_can_administer=token_can_administer,
-    )
-    if not enumeration.complete:
-        store.record_status(kind="CATALOG", now=now, success_generation=None, failure_reason=enumeration.reason)
-        logger.error("github_jit.catalog.sync_failed reason=%s -- last good snapshot retained", enumeration.reason)
-        return SyncResult(CatalogSyncOutcome.FAILED_INCOMPLETE, reason=enumeration.reason)
-
-    old_pointer = store.read_pointer(CATALOG_POINTER_SK)
-
-    if not enumeration.repositories and old_pointer:
+    if not repositories and existing_snapshot_pointer(store, CATALOG_POINTER_SK, layout=layout):
         # A COMPLETE but EMPTY enumeration over an existing snapshot. Publishing
         # it would record success while wiping the requestable set -- the same
         # end state as deleting the last good snapshot, which spec section 5
@@ -732,10 +855,14 @@ def sync_catalog(
         # broken by what there is to lose.
         #
         # Guarded on the pointer, not on emptiness alone: with no pointer there
-        # is no last-good snapshot to protect, and a genuinely empty
-        # organization is a legitimate picker state that must be representable.
+        # is no last-good snapshot to protect, and a genuinely empty organization
+        # is a legitimate picker state that must be representable.
         store.record_status(
-            kind="CATALOG", now=now, success_generation=None, failure_reason="empty_enumeration_would_overwrite"
+            layout=layout,
+            kind="CATALOG",
+            now=now,
+            success_generation=None,
+            failure_reason="empty_enumeration_would_overwrite",
         )
         logger.error(
             "github_jit.catalog.empty_enumeration_would_overwrite -- refusing to replace a non-empty snapshot; "
@@ -743,9 +870,10 @@ def sync_catalog(
         )
         return SyncResult(CatalogSyncOutcome.FAILED_PUBLICATION, reason="empty_enumeration_would_overwrite")
 
-    generation = store.next_generation(now=now)
-    if not store.stage_repositories(generation=generation, records=list(enumeration.repositories)):
-        store.record_status(kind="CATALOG", now=now, success_generation=None, failure_reason="staging_incomplete")
+    if not store.stage_repositories(layout=layout, generation=generation, records=list(repositories)):
+        store.record_status(
+            layout=layout, kind="CATALOG", now=now, success_generation=None, failure_reason="staging_incomplete"
+        )
         return SyncResult(CatalogSyncOutcome.FAILED_PUBLICATION, reason="staging_incomplete")
 
     # Publish-then-prune (never the reverse): the retained-generations history
@@ -753,43 +881,44 @@ def sync_catalog(
     # nothing is deleted until AFTER the pointer names the new generation
     # CURRENT. A crash before the flip leaves the old pointer, and therefore
     # every retained generation, untouched.
-    known_generations: set[int] = set()
-    if old_pointer:
-        known_generations.add(int(old_pointer["generation"]))
-        known_generations.update(int(g) for g in (old_pointer.get("previous_generations") or []))
-    # Newest-first, capped to (retained_generations - 1): CURRENT itself is
-    # the +1. Whatever falls off the end is what gets pruned below.
-    ordered_generations = sorted(known_generations, reverse=True)
-    keep = max(config.catalog_retained_generations - 1, 1)
-    generations_to_keep = ordered_generations[:keep]
-    generations_to_prune = ordered_generations[keep:]
+    generations_to_keep, generations_to_prune = split_retained_generations(
+        old_pointer, retained=config.catalog_retained_generations
+    )
 
     if not store.publish_pointer(
+        layout=layout,
         kind=CATALOG_POINTER_SK,
         generation=generation,
-        item_count=len(enumeration.repositories),
-        organization_id=organization_id,
+        item_count=len(repositories),
         published_at=now,
         previous_generations=generations_to_keep,
     ):
-        store.record_status(kind="CATALOG", now=now, success_generation=None, failure_reason="pointer_not_advanced")
+        store.record_status(
+            layout=layout, kind="CATALOG", now=now, success_generation=None, failure_reason="pointer_not_advanced"
+        )
         return SyncResult(CatalogSyncOutcome.FAILED_PUBLICATION, reason="pointer_not_advanced")
 
-    writable_count = sum(1 for record in enumeration.repositories if record.writable)
+    writable_count = sum(1 for record in repositories if record.writable)
     store.record_status(
+        layout=layout,
         kind="CATALOG",
         now=now,
         success_generation=generation,
         failure_reason=None,
-        item_count=len(enumeration.repositories),
+        item_count=len(repositories),
         writable_count=writable_count,
     )
-    if enumeration.repositories and not writable_count:
+    if repositories and not writable_count:
         logger.warning(
             "github_jit.catalog.no_writable_rows item_count=%s -- the catalog is complete but the picker is empty",
-            len(enumeration.repositories),
+            len(repositories),
         )
-    logger.info("github_jit.catalog.published generation=%s repositories=%s", generation, len(enumeration.repositories))
+    logger.info(
+        "github_jit.catalog.published organization=%s generation=%s repositories=%s",
+        layout.organization_id,
+        generation,
+        len(repositories),
+    )
 
     # Prune LAST, and a prune failure must never fail the sync: the catalog
     # being current matters more than the catalog being small. Each
@@ -797,40 +926,117 @@ def sync_catalog(
     # the rest, and every failure is logged BY GENERATION NUMBER so the same
     # operator cleanup that will retire the ~112 pre-fix generations can pick
     # these up too.
-    for stale_generation in generations_to_prune:
-        try:
-            if not store.delete_generation_rows(generation=stale_generation, sk_prefix="REPO#"):
-                logger.error(
-                    "github_jit.catalog.prune_failed generation=%s -- orphaned, will need a one-off cleanup",
-                    stale_generation,
-                )
-        except Exception:
-            logger.exception(
-                "github_jit.catalog.prune_failed generation=%s -- orphaned, will need a one-off cleanup",
-                stale_generation,
+    prune_generations(store, generations_to_prune, layout=layout, sk_prefix="REPO#", kind="catalog")
+
+    return SyncResult(CatalogSyncOutcome.PUBLISHED, generation=generation, item_count=len(repositories))
+
+
+def assert_layouts(layouts: tuple[SnapshotLayout, ...], organization_id: str) -> None:
+    assert layouts, "at least one layout is required"
+    assert all(layout.organization_id == str(organization_id) for layout in layouts), (
+        "every layout must carry the synced organization id"
+    )
+
+
+def sync_catalog(
+    *,
+    client: GitHubApiClient,
+    store: CatalogStore,
+    organization_id: str,
+    organization_login: str,
+    config: GitHubJitConfig,
+    now: datetime,
+    token_can_administer: bool,
+    layouts: tuple[SnapshotLayout, ...],
+) -> SyncResult:
+    """One catalog sync run.
+
+    Publishes ONLY on a complete enumeration and a fully accepted staging. On
+    any other path it records an alertable status and leaves the pointer --
+    and therefore the last good snapshot -- exactly where it was.
+
+    Enumerates once, then runs the publish sequence once per layout (today
+    always exactly the per-org shape). All layouts share one generation number.
+    Returns the result for ``layouts[0]``; a failure on a later layout logs the
+    same ``sync_failed`` token so the alarm still sees it.
+    """
+    assert_layouts(layouts, organization_id)
+    enumeration = enumerate_repositories(
+        client=client,
+        organization_login=organization_login,
+        organization_id=organization_id,
+        token_can_administer=token_can_administer,
+    )
+    if not enumeration.complete:
+        for layout in layouts:
+            store.record_status(
+                layout=layout, kind="CATALOG", now=now, success_generation=None, failure_reason=enumeration.reason
             )
+        logger.error(
+            "github_jit.catalog.sync_failed organization=%s reason=%s -- last good snapshot retained",
+            organization_id,
+            enumeration.reason,
+        )
+        return SyncResult(CatalogSyncOutcome.FAILED_INCOMPLETE, reason=enumeration.reason)
 
-    return SyncResult(CatalogSyncOutcome.PUBLISHED, generation=generation, item_count=len(enumeration.repositories))
+    generation = store.next_generation(now=now)
+    results: list[SyncResult] = []
+    for index, layout in enumerate(layouts):
+        result = _publish_catalog_layout(
+            store=store,
+            layout=layout,
+            repositories=enumeration.repositories,
+            config=config,
+            now=now,
+            generation=generation,
+        )
+        if index > 0 and result.outcome is not CatalogSyncOutcome.PUBLISHED:
+            logger.error(
+                "github_jit.catalog.sync_failed organization=%s reason=%s layout=%s -- last good snapshot retained",
+                organization_id,
+                result.reason,
+                "legacy" if layout.legacy else "per_org",
+            )
+        results.append(result)
+    return results[0]
 
 
-def read_catalog_snapshot(store: CatalogStore) -> CatalogSnapshot:
-    """The current published snapshot, or ``LookupError``.
+def read_current_pointer(store: CatalogStore, kind: str, *, organization_id: str) -> tuple[dict, SnapshotLayout]:
+    """The pointer THIS organization may use, and the layout it lives in.
+
+    The per-org pointer only. Absent is ``SnapshotNotPublished``; one naming
+    another organization is ``SnapshotOrganizationMismatch``. The retired
+    legacy pointers are never read.
+    """
+    organization_id = str(organization_id)
+    per_org = SnapshotLayout(organization_id)
+    pointer = store.read_pointer(kind, layout=per_org)
+    if pointer:
+        if str(pointer.get("organization_id")) != organization_id:
+            raise SnapshotOrganizationMismatch(
+                f"the {kind.lower()} pointer for organization {organization_id} names another organization"
+            )
+        return pointer, per_org
+    raise SnapshotNotPublished(f"no {kind.lower()} snapshot has been published for organization {organization_id}")
+
+
+def read_catalog_snapshot(store: CatalogStore, *, organization_id: str) -> CatalogSnapshot:
+    """The current published snapshot for ONE organization, or ``LookupError``.
 
     Raises rather than returning an empty snapshot: "no catalog published yet"
     and "the catalog is empty" must not be the same value to a caller, because
     the second is a legitimate picker state and the first is a rollout gate.
 
     Completeness is RE-PROVEN here, not assumed: the queried row count must
-    equal the pointer's ``item_count``. A short generation raises.
+    equal the pointer's ``item_count``. A short generation raises
+    ``SnapshotIncomplete`` (never ``SnapshotNotPublished``).
     """
-    pointer = store.read_pointer(CATALOG_POINTER_SK)
-    if not pointer:
-        raise LookupError("no catalog snapshot has been published")
+    pointer, layout = read_current_pointer(store, CATALOG_POINTER_SK, organization_id=organization_id)
     generation = int(pointer["generation"])
     item_count = int(pointer["item_count"])
-    items = store.query_generation(generation=generation, sk_prefix="REPO#")
+    items = store.query_generation(layout=layout, generation=generation, sk_prefix="REPO#")
     if len(items) != item_count:
-        raise LookupError(
+        raise SnapshotIncomplete(
             f"catalog generation {generation} holds {len(items)} rows but the pointer claims {item_count}"
         )
     return CatalogSnapshot(
@@ -842,7 +1048,7 @@ def read_catalog_snapshot(store: CatalogStore) -> CatalogSnapshot:
     )
 
 
-def read_repository_name(store: CatalogStore, *, repository_id: str) -> str | None:
+def read_repository_name(store: CatalogStore, *, organization_id: str, repository_id: str) -> str | None:
     """The catalog's display name for one repository, or ``None``.
 
     A POINT READ (pointer GetItem + one row GetItem), not
@@ -850,16 +1056,17 @@ def read_repository_name(store: CatalogStore, *, repository_id: str) -> str | No
     DM, and pulling the whole ~500-row published generation to find one row in
     it would cost a full table scan's worth of read capacity for a value used
     once. ``None`` covers every "no display name available" case alike: no
-    catalog published yet, the row absent from the current generation, or a
-    malformed row -- the caller (``src.handlers.github_jit.display_context``)
-    already treats an unknown name as a degrade, not a failure, so the two
-    causes need not be distinguished here.
+    catalog published for this organization yet, the row absent from the
+    current generation, or a malformed row -- the caller
+    (``src.handlers.github_jit.display_context``) already treats an unknown
+    name as a degrade, not a failure, so the causes need not be distinguished.
     """
-    pointer = store.read_pointer(CATALOG_POINTER_SK)
-    if not pointer:
+    try:
+        pointer, layout = read_current_pointer(store, CATALOG_POINTER_SK, organization_id=organization_id)
+    except (SnapshotNotPublished, SnapshotOrganizationMismatch):
         return None
     generation = int(pointer["generation"])
-    item = store.read_repository_item(generation=generation, repository_id=repository_id)
+    item = store.read_repository_item(layout=layout, generation=generation, repository_id=repository_id)
     if not item:
         return None
     name = item.get("name")

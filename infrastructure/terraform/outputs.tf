@@ -100,6 +100,11 @@ output "github_jit_catalog_table_arn" {
   value       = aws_dynamodb_table.github_catalog.arn
 }
 
+output "github_jit_team_entitlements_table_arn" {
+  description = "GitHub team memberships the bot gave, and their operation state"
+  value       = aws_dynamodb_table.github_team_entitlements.arn
+}
+
 # ---------------------------------------------------------------------------
 # GitHub JIT rollout (Task 24)
 # ---------------------------------------------------------------------------
@@ -136,6 +141,16 @@ output "github_jit_grant_queue_url" {
 output "github_jit_revoke_queue_url" {
   description = "URL of the GitHub revoke queue, or empty when the lane is not enabled"
   value       = try(aws_sqs_queue.github_revoke[0].url, "")
+}
+
+output "github_jit_team_grant_queue_url" {
+  description = "URL of the GitHub team grant queue, or empty when the lane is not enabled"
+  value       = try(aws_sqs_queue.github_team_grant[0].url, "")
+}
+
+output "github_jit_team_revoke_queue_url" {
+  description = "URL of the GitHub team revoke queue, or empty when the lane is not enabled"
+  value       = try(aws_sqs_queue.github_team_revoke[0].url, "")
 }
 
 # THE THREE FLAGS IN ONE PLACE, so an operator answering "why is nothing
@@ -195,6 +210,7 @@ output "release_versions" {
     },
     var.provision_oci_lane ? { (aws_lambda_function.oci_lane[0].function_name) = aws_lambda_function.oci_lane[0].version } : {},
     var.provision_gcp_lane ? { (aws_lambda_function.gcp_lane[0].function_name) = aws_lambda_function.gcp_lane[0].version } : {},
+    var.provision_azure_lane ? { (aws_lambda_function.azure_lane[0].function_name) = aws_lambda_function.azure_lane[0].version } : {},
   )
 }
 
@@ -212,6 +228,7 @@ output "release_aliases" {
     },
     var.provision_oci_lane ? { (aws_lambda_function.oci_lane[0].function_name) = aws_lambda_alias.oci_lane_live[0].name } : {},
     var.provision_gcp_lane ? { (aws_lambda_function.gcp_lane[0].function_name) = aws_lambda_alias.gcp_lane_live[0].name } : {},
+    var.provision_azure_lane ? { (aws_lambda_function.azure_lane[0].function_name) = aws_lambda_alias.azure_lane_live[0].name } : {},
   )
 }
 
@@ -220,4 +237,9 @@ output "release_aliases" {
 output "gcp_lane_role_unique_id" {
   description = "Unique id (AROA...) of the Google Cloud lane's execution role."
   value       = one(aws_iam_role.gcp_lane_exec[*].unique_id)
+}
+
+output "azure_lane_role_arn" {
+  description = "Subject for the Entra federated credential in each Azure tenant"
+  value       = one(aws_iam_role.azure_lane_exec[*].arn)
 }

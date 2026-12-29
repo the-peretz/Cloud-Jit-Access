@@ -397,6 +397,29 @@ class TestAutoApproveComesFromProtectedStorage:
             _load()
 
 
+class TestApproverSlackIdsComeFromTheProtectedAdminDocument:
+    def test_approver_slack_ids_come_from_the_protected_admin_users_document(self, protected):
+        from src.security.policy_authority import ADMIN_USERS_KEY
+
+        existing = protected.read_optional(ADMIN_USERS_KEY)
+        if existing is not None:
+            protected.delete(ADMIN_USERS_KEY, expected_version=existing.version, updated_by="admin")
+        assert _load().approver_slack_ids == frozenset()
+
+        protected.put(ADMIN_USERS_KEY, ["U1", "", 3], expected_version=None, updated_by="admin", now=NOW)
+        assert _load().approver_slack_ids == frozenset({"U1"})
+
+    def test_a_non_list_document_is_an_empty_set(self, protected):
+        from src.security.policy_authority import ADMIN_USERS_KEY
+
+        existing = protected.read_optional(ADMIN_USERS_KEY)
+        if existing is None:
+            protected.put(ADMIN_USERS_KEY, "U1", expected_version=None, updated_by="admin", now=NOW)
+        else:
+            protected.put(ADMIN_USERS_KEY, "U1", expected_version=existing.version, updated_by="admin", now=NOW)
+        assert _load().approver_slack_ids == frozenset()
+
+
 # ===========================================================================
 # 3. THE WORKFLOW ROWS
 # ===========================================================================

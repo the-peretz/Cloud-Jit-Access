@@ -1,7 +1,8 @@
 // web/src/components/ApiKeyTable.tsx
 //
 // Task 13 — the admin API-key table. Columns: Key ID, Owner, Scopes (badges),
-// Created, Last used (relative, or "Never"), Status, Revoke action. A revoked
+// Created, Expires, Last used (relative, or "Never"), Status (Active /
+// Expired / Revoked), Revoke action. A revoked
 // key renders struck-through/muted with the Revoke button absent — there is
 // no "un-revoke", so offering the control on a dead key would be a dead end.
 import { Badge } from "./ui/badge";
@@ -22,13 +23,17 @@ export function ApiKeyTable({
   apiKeys,
   onRevoke,
   canRevoke,
+  now,
 }: {
   apiKeys: ApiKey[];
   /** Omit for a read-only view: the revoke column is not rendered. */
   onRevoke?: (key: ApiKey) => void;
   /** Per-row gate on the revoke control; omitted means every row can be revoked. */
   canRevoke?: (key: ApiKey) => boolean;
+  /** Clock for the Expired status; tests pin it. */
+  now?: Date;
 }) {
+  const clock = now ?? new Date();
   return (
     <div className="overflow-hidden rounded-xl border border-border-subtle bg-surface">
       <Table>
@@ -39,6 +44,7 @@ export function ApiKeyTable({
             <TableHead>Owner</TableHead>
             <TableHead>Scopes</TableHead>
             <TableHead>Created</TableHead>
+            <TableHead>Expires</TableHead>
             <TableHead>Last used</TableHead>
             <TableHead>Status</TableHead>
             {onRevoke && (
@@ -50,7 +56,7 @@ export function ApiKeyTable({
         </TableHeader>
         <TableBody>
           {apiKeys.map((key) => (
-            <ApiKeyRow key={key.key_id} apiKey={key} onRevoke={onRevoke} canRevoke={canRevoke} />
+            <ApiKeyRow key={key.key_id} apiKey={key} onRevoke={onRevoke} canRevoke={canRevoke} now={clock} />
           ))}
         </TableBody>
       </Table>
@@ -62,11 +68,14 @@ function ApiKeyRow({
   apiKey,
   onRevoke,
   canRevoke,
+  now,
 }: {
   apiKey: ApiKey;
   onRevoke?: (key: ApiKey) => void;
   canRevoke?: (key: ApiKey) => boolean;
+  now: Date;
 }) {
+  const expired = isExpired(apiKey, now);
   const muted = apiKey.revoked ? "text-ink-muted line-through" : undefined;
 
   return (
@@ -88,15 +97,18 @@ function ApiKeyRow({
         </div>
       </TableCell>
       <TableCell className={muted}>{formatDateTime(apiKey.created_at)}</TableCell>
-      {/* "Never" is an explicit branch on last_used === null, not the fallback
-          dash formatRelative(null) already renders — the two must not be
-          conflated, or a null value would silently satisfy neither test. */}
+      <TableCell className={muted}>{formatDateTime(apiKey.expires_at)}</TableCell>
+      {/* "Never" is an explicit branch on a nullish last_used (the boundary
+          omits an absent field), not the fallback dash formatRelative(null)
+          already renders — the two must not be conflated. */}
       <TableCell className={muted}>
-        {apiKey.last_used === null ? "Never" : formatRelative(apiKey.last_used)}
+        {apiKey.last_used == null ? "Never" : formatRelative(apiKey.last_used)}
       </TableCell>
       <TableCell>
         {apiKey.revoked ? (
           <Badge tone="ended">Revoked</Badge>
+        ) : expired ? (
+          <Badge tone="ended">Expired</Badge>
         ) : (
           <Badge tone="active">Active</Badge>
         )}
@@ -112,4 +124,11 @@ function ApiKeyRow({
       )}
     </TableRow>
   );
+}
+
+/** Fail closed: a key with no (or unparseable) expires_at counts as expired. */
+function isExpired(apiKey: ApiKey, now: Date): boolean {
+  if (!apiKey.expires_at) return true;
+  const expiry = Date.parse(apiKey.expires_at);
+  return Number.isNaN(expiry) || expiry <= now.getTime();
 }

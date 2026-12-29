@@ -434,3 +434,13 @@ def test_many_removals_are_capped_per_section_too(world):
     assert "1 added, 200 removed" in detail
     assert E3["member"] in detail
     assert "more removed" in detail and "gone199@acme" not in detail
+
+
+def test_a_pruned_leftover_in_the_baseline_is_not_reported(world):
+    # LIFE-12: the lane may prune an expired cab-jit leftover of an ended row between baseline and end.
+    world.rows[OTHER] = _row(OTHER, provider_principal_id=SIBLING_MEMBER, lane_member=SIBLING_MEMBER, status="expired")
+    assert world.rows[OTHER].lane_add_confirmed_at
+    world.baseline([E1, OWN_OTHER])
+    world.end(entries=[E1])
+    assert world.alerts == []
+    assert world.deleted == [RID]

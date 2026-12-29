@@ -42,8 +42,13 @@ Keep locking enabled and use separate keys for [vendor roots](../../infrastructu
 Check [provider onboarding](../setup.md#provider-onboarding). Intake starts closed.
 Review `jit_providers` for AWS, Tencent and Alibaba, then directory membership,
 account mappings, role catalog and access rules. GovCloud has its own switch.
-Provision Google and Oracle lanes before enabling intake. For experimental
-GitHub JIT check App installation, catalog, workers and grant flags separately.
+Provision Google, Oracle and Azure lanes before enabling intake. For Azure check
+the selected tenant, trusted source domain, federation subject, role definition
+and duration ceiling. Follow [provider sync](../runbooks/provider-sync.md) for
+a stale subscription list. For GitHub check each App installation, catalog,
+workers and grant flags separately. Verify the designated team organization,
+blocked parents and matching [team rule](Policy-and-identity.md#team-membership-policy).
+Check the web or MCP switch if the target appears only in Slack.
 A public distribution variable cannot open role intake.
 
 ## Slack fails URL verification or requests return 401

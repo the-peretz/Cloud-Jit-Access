@@ -41,7 +41,7 @@ def _access_request(**overrides):
         request_id="r-1",
         status="pending",
         source="web",
-        user_email="alexm@acme.example",
+        user_email="alice@example.test",
         cloud_provider="aws",
         permission="ReadOnly",
     )
@@ -74,7 +74,7 @@ def slack_client():
 
 class TestTheEdgeValidator:
     def test_a_zero_duration_is_a_422(self, make_client, core_create):
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
 
         response = client.post(
             "/v1/requests",
@@ -90,7 +90,7 @@ class TestTheEdgeValidator:
         core_create.assert_not_called()
 
     def test_a_negative_duration_is_a_422(self, make_client, core_create):
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
 
         response = client.post(
             "/v1/requests",
@@ -106,7 +106,7 @@ class TestTheEdgeValidator:
         """Every existing client omits the field entirely. A required field or
         a non-None default here would change what every shipped caller's
         payload MEANS."""
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
 
         response = client.post(
             "/v1/requests",
@@ -120,7 +120,7 @@ class TestTheEdgeValidator:
 
 class TestForwarding:
     def test_the_duration_reaches_core(self, make_client, core_create, real_audit):
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
 
         client.post(
             "/v1/requests",
@@ -138,7 +138,7 @@ class TestTheRoleCeilingIsA422:
         CoreError handling (422 for policy_violation), never let it surface
         as an unhandled 500."""
         core_create.side_effect = PolicyViolation("requested duration exceeds this permission's maximum of 8 hours")
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
 
         response = client.post(
             "/v1/requests",
@@ -176,7 +176,7 @@ class TestIdempotencyKeyStaysReusableAfterAnOverAsk:
             PolicyViolation("requested duration exceeds this permission's maximum of 8 hours"),
             _access_request(),
         ]
-        client = make_client(email="alexm@acme.example", is_admin=False)
+        client = make_client(email="alice@example.test", is_admin=False)
 
         first = client.post(
             "/v1/requests",

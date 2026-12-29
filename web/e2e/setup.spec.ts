@@ -15,6 +15,10 @@ test("first install requires prerequisites, a valid provider and operator verifi
   await expect(page.getByText(/Complete or correct Organization ID/)).toBeVisible();
   await page.getByLabel("Google Cloud", { exact: true }).uncheck();
   await page.getByLabel("Tencent Cloud").check();
+  await expect(checklist.nth(2)).toBeDisabled();
+  await expect(page.getByText(/Complete or correct Tencent ReadOnly configuration ID/)).toBeVisible();
+  await page.getByLabel("Tencent ReadOnly configuration ID").fill("rc-example");
+  await expect(checklist.nth(2)).toBeEnabled();
   await checklist.nth(2).check();
   await checklist.nth(3).check();
   await checklist.nth(4).check();

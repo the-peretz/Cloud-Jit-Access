@@ -11,6 +11,9 @@ GITHUB_ENTRYPOINTS = (
     "app_github_reconcile.py",
     "app_github_revoke.py",
     "app_github_sync.py",
+    "app_github_team_broker.py",
+    "app_github_team_grant.py",
+    "app_github_team_revoke.py",
 )
 
 

@@ -34,8 +34,9 @@ logger = logging.getLogger(__name__)
 
 SOCKET_TIMEOUT_SECONDS = 4.0
 MAX_429_ATTEMPTS = 3
-PAGE_SIZE = 500
-MEMBER_PAGE_SIZE = 100  # full User resources per page; JIT groups are small and 500 risks the 4 MiB read cap
+# Both list calls use 100: full User resources are large and 500 per page risks the 4 MiB read cap.
+PAGE_SIZE = 100
+MEMBER_PAGE_SIZE = 100
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_PAGES = 200
 
@@ -206,15 +207,28 @@ class OciScimClient:
 
     def iter_users(self) -> Iterator[dict]:
         start = 1
+        pinned: int | None = None
         for _ in range(MAX_PAGES):
             page = self._send("GET", f"/admin/v1/Users?count={PAGE_SIZE}&startIndex={start}")
             resources = page.get("Resources") or []
-            yield from resources
             total = page.get("totalResults")
+            if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+                raise OciApiError("user listing returned no usable totalResults", retryable=True)
+            if pinned is None:
+                pinned = total
+            elif total != pinned:
+                raise OciApiError("user listing changed while paging", retryable=True)
+            if not resources:
+                if start - 1 == pinned:
+                    return
+                raise OciApiError("user listing ended before totalResults", retryable=True)
+            yield from resources
             start += len(resources)
-            if not resources or not isinstance(total, int) or start > total:
-                return
-        raise OciApiError("user listing exceeded the page cap")
+            if start - 1 >= pinned:
+                if start - 1 == pinned:
+                    return
+                raise OciApiError("user listing returned more users than totalResults", retryable=True)
+        raise OciApiError("user listing exceeded the page cap", retryable=True)
 
     def get_user(self, user_id: str) -> dict:
         return self._send("GET", f"/admin/v1/Users/{_check_id(user_id)}")

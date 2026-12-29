@@ -485,12 +485,16 @@ _SRC_ROOT = pathlib.Path(__file__).resolve().parents[2] / "src"
 ALLOWED_MODULE_FILES: dict[str, pathlib.Path] = {
     "src.core.errors": _SRC_ROOT / "core" / "errors.py",
     "src.core.safe_url": _SRC_ROOT / "core" / "safe_url.py",
+    "src.core.github_mcp_contract": _SRC_ROOT / "core" / "github_mcp_contract.py",
+    "src.core.mcp_transport": _SRC_ROOT / "core" / "mcp_transport.py",
     "src.core.provider_registry": _SRC_ROOT / "core" / "provider_registry.py",
     "src.core.provider_catalog": _SRC_ROOT / "core" / "provider_catalog.py",
     "src.core.grants": _SRC_ROOT / "core" / "grants.py",
     "src.core.audit": _SRC_ROOT / "core" / "audit.py",
     "src.core.config": _SRC_ROOT / "core" / "config.py",
     "src.core.oci": _SRC_ROOT / "core" / "oci.py",
+    "src.core.azure": _SRC_ROOT / "core" / "azure.py",
+    "src.core.azure_config": _SRC_ROOT / "core" / "azure_config.py",
     "src.core.gcp": _SRC_ROOT / "core" / "gcp.py",
     "src.core.gcp_config": _SRC_ROOT / "core" / "gcp_config.py",
     "src.core.requests": _SRC_ROOT / "core" / "requests.py",
@@ -1156,6 +1160,8 @@ def test_admin_actions_never_reaches_the_silent_approve_deny_engines():
 # got.
 _KEY_STORE_ALLOWED_CORE_NAMES = {
     "src.core.api_keys": {
+        "api_key_expires_at",
+        "api_key_is_expired",
         "create_api_key_record",
         "get_api_key_record",
         "list_api_key_records",
@@ -1557,6 +1563,12 @@ ALLOWED_MODULE_PREFIXES = (
     "src.api.",
     "src.core.errors",
     "src.core.safe_url",
+    # The GitHub MCP tool contract the API's stub tools publish. Leaf module (typing and
+    # typing_extensions only); pinned by tests/core/test_github_mcp_contract.py.
+    "src.core.github_mcp_contract",
+    # MCP transport pieces shared with the boundary's GitHub-only server. Stdlib only at module level
+    # (the mcp SDK is imported inside its functions); pinned by tests/security/test_github_mcp_interception.py.
+    "src.core.mcp_transport",
     # stdlib + src.core.flags + src.core.provider_catalog only; no I/O, no writers.
     "src.core.provider_registry",
     "src.core.provider_catalog",
@@ -1566,7 +1578,9 @@ ALLOWED_MODULE_PREFIXES = (
     # Task 11: accounts.py clamps the console role summary with clamp_oci_role. Pure, no I/O; imports only
     # the flag-free provider catalog.
     "src.core.oci",
-    # Task 9: accounts.py clamps the console role summary with clamp_gcp_role. Pure, no I/O.
+    # accounts.py reads role settings and clamps the Azure and Google Cloud role summaries.
+    "src.core.azure",
+    "src.core.azure_config",
     "src.core.gcp",
     "src.core.gcp_config",
     # Phase 4: write_requests.py's single allowed core mutation entry point
@@ -1647,8 +1661,8 @@ ALLOWED_MODULE_PREFIXES = (
     # it. Only the raw I/O is delegated.
     "src.core.scim_store",
     # Phase 6 Task 6: the async de-provisioning ENQUEUE seam. src/api/scim/
-    # routers/users.py imports exactly one name from it
-    # (enqueue_scim_deprovision) and calls it inside a try/except that swallows
+    # routers/users.py imports two names from it (enqueue_scim_deprovision
+    # and the DEPROVISION_LOST_EVENT log token) and calls it inside a try/except that swallows
     # every failure -- the SCIM response must never depend on it (spec section
     # 6). Note what this module is NOT: it holds no DynamoDB access of any kind
     # (its only side effect is a Lambda invoke, added by Task 12), so it

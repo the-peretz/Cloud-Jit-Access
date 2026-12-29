@@ -34,3 +34,21 @@ def requestable_permissions(email: str, provider: str, account_id: str) -> list[
     if not candidates:
         return []
     return eligible_permissions(email, provider, account_id, candidates)
+
+
+def azure_picker_hours(email: str, provider: str, account_id: str | None, names: list[str]) -> dict[str, int]:
+    """Show only the requester's matching rule limits, never the shared catalog bound."""
+    from src.core.azure import RULE_TIMED_ROLES
+    from src.core.policies import evaluate_request, load_ruleset_snapshot
+
+    try:
+        snapshot = load_ruleset_snapshot()
+        result = {}
+        for name in RULE_TIMED_ROLES.intersection(names):
+            decision = evaluate_request(email, provider, account_id, name, snapshot=snapshot)
+            if decision.action != "deny" and decision.azure_max_hours:
+                result[name] = decision.azure_max_hours
+        return result
+    except Exception as error:
+        logger.warning("Could not verify Azure role durations (%s)", type(error).__name__)
+        return {}

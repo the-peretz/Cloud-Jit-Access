@@ -2,8 +2,8 @@
 #
 # Lambda auto-creates these on first invocation with no retention (never expire).
 # Declaring them here pins a retention period and avoids unbounded log storage cost.
-# These already exist live, so they must be imported into state (see below) before
-# the first apply — otherwise apply fails with "log group already exists".
+# If Lambda created any of these groups before Terraform took ownership,
+# import those groups before applying. Adjust names for your deployment.
 #
 #   terraform import aws_cloudwatch_log_group.main         /aws/lambda/cloud-access-bot-main
 #   terraform import aws_cloudwatch_log_group.revoke       /aws/lambda/cloud-access-bot-revoke
@@ -89,8 +89,17 @@ resource "aws_kms_key" "logs" {
             aws_iam_role.github_authority_exec.arn,
             aws_iam_role.github_revoke_worker_exec.arn,
             aws_iam_role.github_reconciliation_exec.arn,
+            aws_iam_role.github_sync_exec.arn,
+            aws_iam_role.github_grant_worker_exec.arn,
+            aws_iam_role.github_broker_grant_exec.arn,
+            aws_iam_role.github_broker_revoke_exec.arn,
+            aws_iam_role.github_broker_sync_exec.arn,
+            aws_iam_role.github_team_broker_grant_exec.arn,
+            aws_iam_role.github_team_broker_revoke_exec.arn,
+            aws_iam_role.github_team_grant_worker_exec.arn,
+            aws_iam_role.github_team_revoke_worker_exec.arn,
             aws_iam_role.apigateway_cloudwatch.arn,
-          ], aws_iam_role.oci_lane_exec[*].arn, aws_iam_role.gcp_lane_exec[*].arn, aws_iam_role.access_reviews[*].arn, values(aws_iam_role.siem)[*].arn)
+          ], aws_iam_role.oci_lane_exec[*].arn, aws_iam_role.gcp_lane_exec[*].arn, aws_iam_role.azure_lane_exec[*].arn, aws_iam_role.access_reviews[*].arn, values(aws_iam_role.siem)[*].arn)
         }
         Action = [
           "kms:Encrypt",
@@ -127,13 +136,7 @@ resource "aws_cloudwatch_log_group" "revoke" {
   kms_key_id        = aws_kms_key.logs.arn
 }
 
-# Plan 3 Task 5 (review finding I1): codedeploy_groups.tf's
-# release_init_failure metric filter attaches to this group by name
-# (each.value.log_group). agent-vend has been invoked in production since
-# Phase 2/Task 18, so this group already exists live and MUST be imported
-# (see the block comment above) before the first apply that includes this
-# resource -- otherwise the apply fails with "log group already exists",
-# same reasoning as main/revoke/agent above.
+# The CodeDeploy initialization failure filter attaches to this group by name.
 resource "aws_cloudwatch_log_group" "agent_vend" {
   name              = "/aws/lambda/${var.project_name}-agent-vend"
   retention_in_days = 30
@@ -166,18 +169,14 @@ resource "aws_cloudwatch_log_group" "gcp_lane" {
   kms_key_id        = aws_kms_key.logs.arn
 }
 
-# Plan 3 Task 9 (P3-R17), MOVED HERE Task 10 (review M1): slack_boundary has
-# been invoked in production since well before Task 9 (it is the function
-# every Slack and web request enters), so this group already exists live and
-# MUST be imported (see the "import before apply" block comment above)
-# before the first apply that includes this resource -- otherwise the apply
-# fails with "log group already exists", same reasoning as
-# main/revoke/agent/agent_vend/grant_worker above. Task 9 originally placed
-# this block after the "must NOT be imported" header below; an operator
-# reading that header top-down would conclude this group falls under it,
-# which is backwards -- moved here, beside the other import-required groups,
-# so the file reads correctly without relying on this resource's own comment
-# alone to contradict its neighbour.
+resource "aws_cloudwatch_log_group" "azure_lane" {
+  count = var.provision_azure_lane ? 1 : 0
+
+  name              = "/aws/lambda/${var.project_name}-azure-lane"
+  retention_in_days = 30
+  kms_key_id        = aws_kms_key.logs.arn
+}
+
 resource "aws_cloudwatch_log_group" "slack_boundary" {
   name              = "/aws/lambda/${var.project_name}-slack-boundary"
   retention_in_days = 30

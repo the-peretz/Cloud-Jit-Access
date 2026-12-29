@@ -20,7 +20,19 @@ CHECKS = {
     "rollback",
     "teardown",
 }
-PROVIDERS = {"aws", "aws-gov", "tencent", "alicloud", "gcp", "oci", "github"}
+PROVIDERS = {
+    "aws",
+    "aws-gov",
+    "tencent",
+    "alicloud",
+    "gcp",
+    "oci",
+    "azure-primary",
+    "azure-dev",
+    "azure-research",
+    "github",
+    "github-team",
+}
 ACTIONS = {"grant", "expiry", "revocation"}
 
 

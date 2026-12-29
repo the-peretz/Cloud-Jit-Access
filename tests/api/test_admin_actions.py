@@ -91,7 +91,7 @@ def _record(**overrides):
         cloud_provider="aws",
         account_id="123456789012",
         permission="ReadOnly",
-        user_email="alexm@acme.example",
+        user_email="alice@example.test",
     )
     defaults.update(overrides)
     mock = MagicMock()

@@ -67,16 +67,18 @@ def _build_broker():
     (Task 12's ONE CLIENT PER WORKER INVOCATION rule), so a broker cached
     across invocations would hand later mints an already-expired budget.
 
-    ``GITHUB_APP_PRIVATE_KEY_SECRET_ARN`` and ``GITHUB_APP_ID`` are
-    SUBSCRIPTS, not ``.get()``: a missing secret ARN must fail loudly at the
-    first mint rather than resolve to ``None`` and produce a botocore error
-    three frames away. Terraform sets both on all three functions'
-    environments, and tests/terraform/test_github_jit.py scans this module's
-    reads against those blocks so a variable added here and forgotten there
-    fails the build.
+    ``GITHUB_APPS`` and ``GITHUB_ORGANIZATIONS`` are SUBSCRIPTS, not
+    ``.get()``: a missing App list must fail loudly at the first mint rather
+    than resolve to ``None`` and produce a botocore error three frames away.
+    Terraform sets both on all three functions' environments, and
+    tests/terraform/test_github_jit.py scans this module's reads against those
+    blocks so a variable added here and forgotten there fails the build.
 
-    THE APP ID IS NOT A SECRET and is an ordinary environment variable. The
-    KEY is not here at all: only the ARN of the secret that holds it.
+    THE APP ID IS NOT A SECRET. The KEY is not here at all: only the ARN of
+    the secret that holds it, one per organization. The legacy
+    ``GITHUB_APP_ID`` / ``GITHUB_APP_PRIVATE_KEY_SECRET_ARN`` variables stayed
+    set on the function for one release (rollback window) and were removed in
+    contract release 1; nothing reads them.
     """
     import boto3
 
@@ -85,13 +87,15 @@ def _build_broker():
     from src.github_jit.broker import CredentialBroker
     from src.github_jit.config import GitHubJitConfig
     from src.github_jit.entitlement_store import EntitlementStore
+    from src.github_jit.org_config import parse_apps, parse_organizations
     from src.security.policy_authority import PolicyAuthorityStore
 
     region = os.environ.get("AWS_REGION")
+    organizations = parse_organizations(os.environ["GITHUB_ORGANIZATIONS"])
     return CredentialBroker(
         config=GitHubJitConfig(clock_allowance_seconds=5, ambiguous_call_quarantine_seconds=180),
-        app_id=os.environ["GITHUB_APP_ID"],
-        secret_arn=os.environ["GITHUB_APP_PRIVATE_KEY_SECRET_ARN"],
+        apps=parse_apps(os.environ["GITHUB_APPS"], organizations=organizations),
+        organizations=organizations,
         secrets_client=boto3.client("secretsmanager", region_name=region),
         authority_store=AuthorityStore(
             table_name=get_table_name("github_authority"),
@@ -133,7 +137,8 @@ def _handle(event, context, *, lane):
     can produce. The three callers below each supply one literal member.
 
     Only IDENTIFIERS are read from the event -- ``intent_id`` for the grant
-    lane, ``entitlement_key`` for the revoke lane, nothing for sync. Every
+    lane, ``entitlement_key`` for the revoke lane, and an allow-listed
+    ``organization_id`` selector for sync. Every
     value that ends up in the token's scope (repository, installation,
     permissions) is read from durable state inside the broker. An event
     carrying ``repository_id`` or ``installation_id`` is not rejected; it is
@@ -185,6 +190,10 @@ def _handle(event, context, *, lane):
             # event is a clean structured refusal.
             intent_id=event.get("intent_id") if isinstance(event, dict) else None,
             entitlement_key=event.get("entitlement_key") if isinstance(event, dict) else None,
+            # Read for the SYNC lane only (the broker ignores it elsewhere),
+            # and only as a selector: the broker requires a string on its
+            # allow-list and takes the installation from protected storage.
+            organization_id=event.get("organization_id") if isinstance(event, dict) else None,
             remaining_invocation_seconds=remaining_invocation_seconds,
         )
     except BrokerRefused as refused:

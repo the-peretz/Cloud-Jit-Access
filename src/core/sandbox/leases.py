@@ -798,12 +798,13 @@ def _isb_configured() -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def sandbox_capability(email: str, *, is_admin: bool) -> dict:
+def sandbox_capability(email: str, *, sees_all_leases: bool) -> dict:
     """``/v1/me``'s ``sandbox: {visible, accepting}``. Never raises: every read here is advisory.
 
     ``accepting`` is the flag. ``visible`` is wider so a rollback never hides running work: accepting,
     OR the caller has a lease the console should show (``visible_lease``: its one window rule), OR the
-    caller is an admin and ISB is configured. A failed read counts as "not visible" for that clause only.
+    caller may list every lease (admin or view role) and ISB is configured. A failed read counts as
+    "not visible" for that clause only.
     """
     try:
         open_to_accept = is_enabled(FLAG)
@@ -816,7 +817,7 @@ def sandbox_capability(email: str, *, is_admin: bool) -> dict:
             visible = visible_lease(email) is not None
         except Exception as error:  # noqa: BLE001
             logger.error("Could not read the caller's sandbox lease (exception_class=%s)", type(error).__name__)
-    if not visible and is_admin:
+    if not visible and sees_all_leases:
         try:
             visible = _isb_configured()
         except Exception as error:  # noqa: BLE001

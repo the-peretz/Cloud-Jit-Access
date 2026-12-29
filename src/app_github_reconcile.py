@@ -13,6 +13,10 @@ caller who could reach this function still cannot aim it. This mirrors
 ``src/app_github_sync.py``, and it is why the sweep's own tests assert on what
 it enumerated rather than on a validation branch.
 
+**THREE PASSES.** The repository sweep, the pending pass, then the team pass
+(``src/github_jit/team_reconcile.py``), which cannot fail the other two: it
+only logs ``pass_degraded``.
+
 **IT NEVER TALKS TO GITHUB.** No broker invoke, no installation token, no
 signing key -- exactly one worker role may invoke each broker lane, and this
 is not one of them. The sweep decides from durable state and hands convergence
@@ -58,9 +62,14 @@ a read here without wiring it fails the build:
   reason as ``GITHUB_REVOKE_QUEUE_URL``: an unset value would mean every
   pending-pass dispatch invocation silently never happens.
 
-BOTH VARIABLES ABOVE are wired on this function's environment in THIS task
-(``infrastructure/terraform/github_jit.tf``'s ``github_reconcile`` function
-block). TASK 22b ADDS the IAM this pass needs to actually run against AWS:
+* ``GITHUB_TEAM_ENTITLEMENTS_TABLE`` -- the team pass's table, read via
+  ``get_table_name``.
+* ``GITHUB_TEAM_GRANT_QUEUE_URL`` and ``GITHUB_TEAM_REVOKE_QUEUE_URL`` -- where
+  the team pass sends. Without either, that pass alone fails.
+
+The authority table and authority function variables are wired on this
+function's environment in THIS task (``infrastructure/terraform/github_jit.tf``'s
+``github_reconcile`` function block). TASK 22b ADDS the IAM this pass needs to actually run against AWS:
 `dynamodb:Query` on the authority table's `pending-index` GSI (referenced by
 its constant name -- the GSI itself is Task 23's, not this task's, to
 create) and `lambda:InvokeFunction` on the constructed authority ARN, in its
@@ -137,8 +146,8 @@ def _build_pending_clients():
             table_name=authority_table,
             # THE SAME TABLE NAME, not a real audit table read. This pass
             # never calls any AuthorityStore method that touches the audit
-            # table (only `read_pending`, exposed via
-            # `reconcile_pending_work`) -- a real
+            # table (it reads the pending row, the request and its evidence,
+            # through `reconcile_pending_work`) -- a real
             # `os.environ["GITHUB_AUTHORITY_AUDIT_TABLE"]` here would be a
             # SECOND env read this handler does not otherwise need, which
             # would re-redden the terraform env pin for a table this pass
@@ -147,11 +156,46 @@ def _build_pending_clients():
             # caller.
             audit_table_name=authority_table,
             region_name=region,
+            # Alerts read the request to name its entitlement.
+            accept_teams=True,
         ),
         "pending_query": _pending_query,
         "lambda_client": boto3.client("lambda", region_name=region),
         "authority_function_name": _required_env("GITHUB_AUTHORITY_FUNCTION_NAME"),
     }
+
+
+def _build_team_clients():
+    """Built separately, inside the team pass's own ``try``: a missing variable
+    must not stop the other passes."""
+    import boto3
+    from botocore.config import Config
+
+    from src.config import get_table_name
+    from src.github_jit.team_entitlement_store import TeamEntitlementStore
+
+    region = os.environ.get("AWS_REGION")
+    # A hung call must not use up the function. The mode is set here because the
+    # image sets legacy retries. ``team_reconcile.MIN_SECONDS_PER_ROW`` is
+    # derived from these three settings.
+    short = Config(connect_timeout=3, read_timeout=5, retries={"mode": "standard", "total_max_attempts": 2})
+    return {
+        "store": TeamEntitlementStore(
+            table_name=get_table_name("github_team_entitlements"),
+            dynamodb_client=boto3.client("dynamodb", region_name=region, config=short),
+        ),
+        "sqs_client": boto3.client("sqs", region_name=region, config=short),
+        "grant_queue_url": _required_env("GITHUB_TEAM_GRANT_QUEUE_URL"),
+        "revoke_queue_url": _required_env("GITHUB_TEAM_REVOKE_QUEUE_URL"),
+    }
+
+
+def _seconds_left(context) -> float | None:
+    """Seconds the Lambda has left, or ``None`` when that cannot be read."""
+    try:
+        return context.get_remaining_time_in_millis() / 1000
+    except Exception:  # noqa: BLE001 -- unknown is never a reason to skip
+        return None
 
 
 def _pending_query(now):
@@ -206,8 +250,9 @@ def _required_env(name: str) -> str:
 
 
 def lambda_handler(event, context):
-    """Run one reconciliation pass over EACH of the two independent due-time
-    streams: the entitlement table's ``due-index`` (unchanged, Task 19), then
+    """The team pass runs last (see the module docstring). Before it, run one
+    reconciliation pass over EACH of the two independent due-time streams: the
+    entitlement table's ``due-index`` (unchanged, Task 19), then
     the authority table's ``pending-index`` (TASK 22a, ``PENDING`` rows --
     spec 6.4/6.4a).
 
@@ -277,12 +322,14 @@ def lambda_handler(event, context):
             now=now, entitlement_store=clients["entitlement_store"], **pending_clients
         )
         logger.info(
-            "github_jit.reconcile.pending_pass_complete processed=%d dispatched=%d nudged=%d skipped=%d errors=%d",
+            "github_jit.reconcile.pending_pass_complete "
+            "processed=%d dispatched=%d nudged=%d skipped=%d errors=%d unsupported=%d",
             pending_result.processed,
             pending_result.dispatched,
             pending_result.nudged,
             pending_result.skipped,
             pending_result.errors,
+            pending_result.unsupported,
         )
     except Exception as error:
         # NEVER SWALLOWED. See the docstring: the existing sweep has already
@@ -294,6 +341,16 @@ def lambda_handler(event, context):
             type(error).__name__,
         )
         pending_error = error
+
+    # LAST, and nothing it does escapes or changes the return value.
+    try:
+        from src.github_jit.team_reconcile import sweep_team_grants
+
+        team_result = sweep_team_grants(now=now, seconds_left=lambda: _seconds_left(context), **_build_team_clients())
+        logger.info("github_jit.reconcile.team_pass_complete %s", team_result)
+    except Exception as error:  # noqa: BLE001 -- teams must never break repository work
+        logger.error("github_jit.reconcile.team_pass_failed exception_class=%s", type(error).__name__)
+        logger.error("github_jit.reconcile.pass_degraded team_pass_failed=1")
 
     if pending_error is not None:
         raise pending_error
@@ -309,4 +366,5 @@ def lambda_handler(event, context):
         "pending_nudged": pending_result.nudged if pending_result else 0,
         "pending_skipped": pending_result.skipped if pending_result else 0,
         "pending_errors": pending_result.errors if pending_result else 0,
+        "pending_unsupported": pending_result.unsupported if pending_result else 0,
     }

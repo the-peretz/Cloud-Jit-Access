@@ -334,7 +334,10 @@ class TestRemainingSchemas:
         assert role.duration_hours == 8
 
     def test_identity_matches_auth_principal_fields(self):
-        """Identity mirrors src.api.auth.Principal so Task 9 can map it directly."""
+        """Identity mirrors src.api.auth.Principal so Task 9 can map it directly.
+
+        ``permissions`` lists eight areas since 2026-12-23 (view-only areas).
+        """
         from src.api.auth import Principal
         from src.api.schemas import Identity
 
@@ -353,7 +356,10 @@ class TestRemainingSchemas:
             # Unset means the CLOSED capability: forgetting to compute it hides the section.
             "sandbox": {"visible": False, "accepting": False},
             # Unset means the CLOSED level for every area.
-            "permissions": {"api_keys": "none", "rules": "none", "scim_tokens": "none", "account_sync": "none"},
+            "permissions": dict.fromkeys(
+                ("api_keys", "rules", "scim_tokens", "account_sync", "audit", "workflows", "requests", "sandboxes"),
+                "none",
+            ),
         }
         # Principal's raw claims must never reach the API surface.
         assert "claims" not in dumped

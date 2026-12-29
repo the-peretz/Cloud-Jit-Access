@@ -313,7 +313,7 @@ i {
 }
 .legend button {
   width: 100%;
-  padding: 6px 3px;
+  padding: 5px 3px;
   font-size: 12px;
   gap: 3px;
 }
@@ -400,6 +400,9 @@ label {
 select {
   color: var(--ink);
   background: var(--bg);
+}
+dialog select {
+  max-width: 100%;
 }
 dialog .line {
   padding: 9px 0;
@@ -598,11 +601,16 @@ time {
   }
 }
 #guide,
+#permissions,
 #csv,
 summary,
 .notice button {
   color: var(--cyan);
   cursor: pointer;
+}
+#permissions {
+  padding: 4px 0;
+  margin-right: 14px;
 }
 #guide {
   padding: 4px 0;

@@ -139,3 +139,65 @@ def test_a_config_read_error_never_fails_me(admin, store, world, monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["sandbox"] == {"visible": False, "accepting": False}
+
+
+# --- Console view role "All sandboxes" (2026-12-23) ---------------------------
+VIEW = ("console:sandboxes:read",)
+VIEWER_CLIENT = dict(email="dana@example.com", actor_type="oauth_user", first_party=True, console_scopes=VIEW)
+
+
+def _signed(make_client, **who):
+    """The caller the middleware verified from the signed assertion, not make_client's override."""
+    signed = make_client(**who)
+    signed.app.dependency_overrides.clear()
+    return signed
+
+
+def test_a_sandboxes_viewer_sees_the_section_only_when_isb_is_configured(make_client, store, world, monkeypatch):
+    _pause(monkeypatch)
+    viewer = _signed(make_client, **VIEWER_CLIENT)
+    assert viewer.get(ME).json()["sandbox"] == {"visible": False, "accepting": False}
+
+    world["config"]["isb_api_url"] = "https://isb.example.com"
+
+    assert viewer.get(ME).json()["sandbox"] == {"visible": True, "accepting": False}
+
+
+@pytest.mark.parametrize("who", [dict(first_party=False), dict(agent_context=True)])
+def test_a_forged_sandboxes_scope_shows_nothing_to_a_non_console_principal(make_client, store, world, monkeypatch, who):
+    _pause(monkeypatch)
+    world["config"]["isb_api_url"] = "https://isb.example.com"
+
+    assert _signed(make_client, **{**VIEWER_CLIENT, **who}).get(ME).json()["sandbox"]["visible"] is False
+
+
+def test_a_sandboxes_viewer_cannot_extend_someone_elses_lease(make_client, client, store, world):
+    lease_id = post_lease(client).json()["lease_id"]
+    activate(store, lease_id, started_ago=timedelta(days=14))
+    url, headers = f"/v1/sandbox/leases/{lease_id}/extend", {"Idempotency-Key": "k-ext"}
+    plain = _signed(make_client, **{**VIEWER_CLIENT, "console_scopes": ()}).post(url, headers=headers)
+
+    viewed = _signed(make_client, **VIEWER_CLIENT).post(url, headers=headers)
+
+    assert viewed.status_code == plain.status_code >= 400
+    assert viewed.json()["code"] == plain.json()["code"]
+    # The control: the lease IS extendable, so ownership is the only thing that refused them.
+    assert client.post(url, headers={"Idempotency-Key": "k-own"}).status_code == 202
+
+
+@pytest.mark.parametrize("state", [{"action": "deny"}, {"teams": []}])
+def test_a_sandboxes_viewer_requests_under_the_same_rules(make_client, store, world, state):
+    world.update(state)
+    plain = post_lease(_signed(make_client, **{**VIEWER_CLIENT, "console_scopes": ()}), key="k-plain")
+
+    viewed = post_lease(_signed(make_client, **VIEWER_CLIENT), key="k-view")
+
+    assert viewed.status_code == plain.status_code >= 400
+    assert viewed.json()["code"] == plain.json()["code"]
+
+
+def test_a_sandboxes_viewer_requests_a_sandbox_for_themself_only(make_client, store, world):
+    response = post_lease(_signed(make_client, **VIEWER_CLIENT))
+
+    assert response.status_code == 202, response.text
+    assert response.json()["holder_email"] == VIEWER_CLIENT["email"]

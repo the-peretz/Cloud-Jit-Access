@@ -63,7 +63,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Response, status
 from pydantic import BaseModel, field_validator, model_validator
 
-from src.api.auth import Principal, require_principal
+from src.api.auth import Principal, admin_or_role, require_principal
 from src.api.deps import AdminPrincipal
 from src.api.errors import ApiError
 from src.api.scopes import require_scope
@@ -268,7 +268,9 @@ def _audit_details(record: dict) -> dict:
     response_model=WorkflowListResponse,
     summary="List approval workflows",
 )
-def list_approval_workflows(principal: AdminPrincipal) -> WorkflowListResponse:
+def list_approval_workflows(
+    principal: Principal = Depends(admin_or_role("GET /v1/workflows")),
+) -> WorkflowListResponse:
     return WorkflowListResponse(items=[_summary(row) for row in list_workflows()], next_token=None)
 
 

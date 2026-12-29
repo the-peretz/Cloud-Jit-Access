@@ -1,4 +1,4 @@
-"""Ruleset and auto-approve writes accept a ``rules: edit`` console role; workflows never do."""
+"""Ruleset and auto-approve writes accept a ``rules: edit`` console role; workflows need their own area."""
 
 from __future__ import annotations
 
@@ -149,9 +149,10 @@ def test_full_admin_still_writes(protected):
         ("DELETE", "/v1/workflows/w1"),
     ],
 )
-def test_workflow_authoring_stays_full_admin_only(protected, method, path):
+def test_workflow_authoring_needs_workflows_edit(protected, method, path):
+    """Edit on every other area and workflows at read (edit areas design, 2026-12-23)."""
     before = _versions(protected)
-    scopes = tuple(s for area in AREAS for s in _scopes(area, "edit"))
+    scopes = tuple(s for area in AREAS for s in _scopes(area, "read" if area == "workflows" else "edit"))
     body = {"workflow_ids": []} if path.endswith("/order") else _write_body("w1", priority=10)
     response = _serve(_holder(scopes), method, path, None if method == "DELETE" else body)
     assert response["statusCode"] == 403, response

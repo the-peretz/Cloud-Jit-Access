@@ -155,3 +155,85 @@ resource "aws_scheduler_schedule" "gcp_drift_report" {
     input    = jsonencode({ action = "lane_drift_report", provider = "gcp" })
   }
 }
+
+resource "aws_scheduler_schedule" "azure_primary_drift_report" {
+  count = var.flag_provider_azure_primary ? 1 : 0
+
+  name       = "${var.project_name}-azure-primary-drift-report"
+  group_name = aws_scheduler_schedule_group.main.name
+
+  schedule_expression          = "rate(10 minutes)"
+  schedule_expression_timezone = "UTC"
+
+  flexible_time_window {
+    mode = "OFF"
+  }
+
+  target {
+    arn      = aws_lambda_alias.revoke_live.arn
+    role_arn = aws_iam_role.scheduler_role.arn
+    input    = jsonencode({ action = "lane_drift_report", provider = "azure-primary" })
+  }
+}
+
+resource "aws_scheduler_schedule" "azure_dev_drift_report" {
+  count = var.flag_provider_azure_dev ? 1 : 0
+
+  name       = "${var.project_name}-azure-dev-drift-report"
+  group_name = aws_scheduler_schedule_group.main.name
+
+  schedule_expression          = "rate(10 minutes)"
+  schedule_expression_timezone = "UTC"
+
+  flexible_time_window {
+    mode = "OFF"
+  }
+
+  target {
+    arn      = aws_lambda_alias.revoke_live.arn
+    role_arn = aws_iam_role.scheduler_role.arn
+    input    = jsonencode({ action = "lane_drift_report", provider = "azure-dev" })
+  }
+}
+
+resource "aws_scheduler_schedule" "azure_research_drift_report" {
+  count = var.flag_provider_azure_research ? 1 : 0
+
+  name       = "${var.project_name}-azure-research-drift-report"
+  group_name = aws_scheduler_schedule_group.main.name
+
+  schedule_expression          = "rate(10 minutes)"
+  schedule_expression_timezone = "UTC"
+
+  flexible_time_window {
+    mode = "OFF"
+  }
+
+  target {
+    arn      = aws_lambda_alias.revoke_live.arn
+    role_arn = aws_iam_role.scheduler_role.arn
+    input    = jsonencode({ action = "lane_drift_report", provider = "azure-research" })
+  }
+}
+
+# LIFE-11: weekly report of access renewed back to back for more than 7 days (src/core/continuous_hold.py). Read-only.
+# STAGED: the handler ships first; arm the schedule by a reviewed terraform.tfvars PR one release later.
+resource "aws_scheduler_schedule" "continuous_hold_report" {
+  count = var.continuous_hold_report_schedule ? 1 : 0
+
+  name       = "${var.project_name}-continuous-hold-report"
+  group_name = aws_scheduler_schedule_group.main.name
+
+  schedule_expression          = "cron(0 7 ? * MON *)"
+  schedule_expression_timezone = "UTC"
+
+  flexible_time_window {
+    mode = "OFF"
+  }
+
+  target {
+    arn      = aws_lambda_alias.revoke_live.arn
+    role_arn = aws_iam_role.scheduler_role.arn
+    input    = jsonencode({ action = "continuous_hold_report" })
+  }
+}

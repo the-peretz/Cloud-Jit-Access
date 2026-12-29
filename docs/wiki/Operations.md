@@ -59,3 +59,9 @@ Before rollback or teardown, reconcile pending actions, confirm removals and ret
 ## Share a reproducible issue
 
 Include the release revision, provider type, sanitized steps and expected result. Replace request IDs, account numbers, group names and email addresses with synthetic values. Never attach state files, saved plans, full log exports or tokens. Use a private channel for security reports.
+
+## Respond to alarms
+
+* Check [alert delivery and weekly canary](../runbooks/alert-delivery.md) and [sync failures and credentials](../runbooks/provider-sync.md).
+* Investigate [expiry and async failures](../runbooks/expiry-backstop.md) and [access drift](../runbooks/access-drift.md) before closing a grant.
+* For GitHub inspect [snapshot retention](../runbooks/github-catalog-retention.md) and follow [repository unfreeze](../runbooks/github-jit-unfreeze.md) only after reconciling the direct role.

@@ -433,6 +433,145 @@ class TestPutAndDelete:
         assert client.delete("/scim/v2/Users/nope", headers=AUTH).status_code == 404
 
 
+class TestApiKeyOffboardingHook:
+    """The key-revoking hook runs before the enqueue and never fails the response."""
+
+    OFF = {"schemas": [PATCH_SCHEMA], "Operations": [{"op": "replace", "path": "active", "value": False}]}
+    ON = {"schemas": [PATCH_SCHEMA], "Operations": [{"op": "replace", "path": "active", "value": True}]}
+
+    def _create(self, client):
+        return client.post("/scim/v2/Users", json=JUMPCLOUD_CREATE_USER, headers=AUTH).json()["id"]
+
+    def _recorder(self, client, order):
+        calls = []
+
+        def hook(*args, **kwargs):
+            order.append("hook")
+            calls.append((args, kwargs))
+
+        client.app.state.offboard_api_keys = hook
+        return calls
+
+    def _enqueue(self, order):
+        return patch(
+            "src.api.scim.routers.users.enqueue_scim_deprovision",
+            side_effect=lambda *a, **k: order.append("enqueue"),
+        )
+
+    def test_patch_deactivation_calls_the_hook_with_email_and_reason_before_enqueue(self, client):
+        scim_id = self._create(client)
+        order = []
+        calls = self._recorder(client, order)
+        with self._enqueue(order):
+            client.patch(f"/scim/v2/Users/{scim_id}", json=self.OFF, headers=AUTH)
+        assert order == ["hook", "enqueue"]
+        assert calls == [(("dana@acme.example",), {"reason": "deactivated"})]
+
+    def test_put_deactivation_calls_the_hook(self, client):
+        scim_id = self._create(client)
+        order = []
+        calls = self._recorder(client, order)
+        with self._enqueue(order):
+            response = client.put(
+                f"/scim/v2/Users/{scim_id}", json={**JUMPCLOUD_CREATE_USER, "active": False}, headers=AUTH
+            )
+        assert response.status_code == 200
+        assert order == ["hook", "enqueue"]
+        assert calls == [(("dana@acme.example",), {"reason": "deactivated"})]
+
+    def test_delete_calls_the_hook_with_reason_deleted(self, client):
+        scim_id = self._create(client)
+        order = []
+        calls = self._recorder(client, order)
+        with self._enqueue(order):
+            response = client.delete(f"/scim/v2/Users/{scim_id}", headers=AUTH)
+        assert response.status_code == 204
+        assert order == ["hook", "enqueue"]
+        assert calls == [(("dana@acme.example",), {"reason": "deleted"})]
+
+    def test_reactivation_does_not_call_the_hook(self, client):
+        scim_id = self._create(client)
+        client.patch(f"/scim/v2/Users/{scim_id}", json=self.OFF, headers=AUTH)
+        order = []
+        calls = self._recorder(client, order)
+        with self._enqueue(order):
+            client.patch(f"/scim/v2/Users/{scim_id}", json=self.ON, headers=AUTH)
+        assert calls == [] and order == []
+
+    def test_an_already_inactive_user_does_not_call_the_hook(self, client):
+        scim_id = self._create(client)
+        client.patch(f"/scim/v2/Users/{scim_id}", json=self.OFF, headers=AUTH)
+        order = []
+        calls = self._recorder(client, order)
+        with self._enqueue(order):
+            client.patch(f"/scim/v2/Users/{scim_id}", json=self.OFF, headers=AUTH)
+        assert calls == [] and order == []
+
+    def test_put_changing_email_and_deactivating_revokes_old_and_new_email(self, client):
+        scim_id = self._create(client)
+        order = []
+        calls = self._recorder(client, order)
+        body = {
+            **JUMPCLOUD_CREATE_USER,
+            "userName": "dana.new@acme.example",
+            "emails": [{"value": "dana.new@acme.example", "primary": True}],
+            "active": False,
+        }
+        with self._enqueue(order):
+            assert client.put(f"/scim/v2/Users/{scim_id}", json=body, headers=AUTH).status_code == 200
+        assert sorted(c[0][0] for c in calls) == ["dana.new@acme.example", "dana@acme.example"]
+        assert all(c[1] == {"reason": "deactivated"} for c in calls)
+        assert order.count("enqueue") == 1
+
+    def test_put_deactivation_with_unchanged_email_calls_the_hook_once(self, client):
+        scim_id = self._create(client)
+        order = []
+        calls = self._recorder(client, order)
+        body = {**JUMPCLOUD_CREATE_USER, "emails": [{"value": "Dana@Acme.example", "primary": True}], "active": False}
+        with self._enqueue(order):
+            client.put(f"/scim/v2/Users/{scim_id}", json=body, headers=AUTH)
+        assert len(calls) == 1
+
+    def test_a_failing_hook_still_returns_200_still_enqueues_and_logs_the_lost_token(self, client, caplog):
+        scim_id = self._create(client)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("keys down")
+
+        client.app.state.offboard_api_keys = boom
+        order = []
+        with self._enqueue(order), caplog.at_level("ERROR"):
+            response = client.patch(f"/scim/v2/Users/{scim_id}", json=self.OFF, headers=AUTH)
+        assert response.status_code == 200
+        assert order == ["enqueue"]
+        lost = [r for r in caplog.records if r.levelname == "ERROR"]
+        assert len(lost) == 1
+        assert "cloud_access.scim.deprovision_lost stage=api_keys reason=deactivated" in lost[0].getMessage()
+
+    def test_a_missing_hook_is_an_error_but_never_fails_the_response(self, client, caplog):
+        scim_id = self._create(client)
+        del client.app.state.offboard_api_keys
+        order = []
+        with self._enqueue(order), caplog.at_level("ERROR"):
+            response = client.patch(f"/scim/v2/Users/{scim_id}", json=self.OFF, headers=AUTH)
+        assert response.status_code == 200 and order == ["enqueue"]
+        assert "stage=api_keys" in caplog.text
+
+    def test_create_scim_app_installs_the_offboarding_hook(self):
+        from src.security.directory_ingress import create_scim_app, offboard_api_keys
+
+        assert create_scim_app().state.offboard_api_keys is offboard_api_keys
+
+    def test_a_failed_enqueue_logs_the_lost_token(self, client, caplog):
+        scim_id = self._create(client)
+        with (
+            patch("src.api.scim.routers.users.enqueue_scim_deprovision", side_effect=RuntimeError("lambda down")),
+            caplog.at_level("ERROR"),
+        ):
+            client.patch(f"/scim/v2/Users/{scim_id}", json=self.OFF, headers=AUTH)
+        assert "cloud_access.scim.deprovision_lost stage=enqueue reason=deactivated" in caplog.text
+
+
 class TestJumpCloudRequestShapes:
     """Verify connector behavior using synthetic directory records."""
 

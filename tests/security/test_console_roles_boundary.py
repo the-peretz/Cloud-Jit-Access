@@ -143,10 +143,11 @@ def test_v1_roles_is_untouched(drive, protected, console_roles_flag_state):
 
 
 @pytest.mark.parametrize("console_roles_flag_state", ["on"], indirect=True)
-def test_role_holder_workflow_post_is_refused_by_the_boundary(protected, console_roles_flag_state):
+def test_a_workflows_read_holder_workflow_post_is_refused_by_the_boundary(protected, console_roles_flag_state):
+    """Edit on every other area, workflows at read, seeded in the split stored shape."""
     from unittest.mock import patch
 
-    from src.security.console_permissions import AREAS
+    from src.security.console_permissions import AREAS, SETTINGS_AREAS, VIEW_AREAS
     from src.security.policy_authority import WORKFLOWS_KEY
     from tests.github_jit.test_admin_workflow_write_boundary import _env, _event, _write_body
     from tests.security.test_console_roles_authoring import _holder, _scopes
@@ -157,14 +158,16 @@ def test_role_holder_workflow_post_is_refused_by_the_boundary(protected, console
                 "id": "everything",
                 "name": "Everything",
                 "description": "",
-                "permissions": {a: "edit" for a in AREAS},
+                "permissions": {a: "edit" for a in SETTINGS_AREAS},
+                "view_permissions": {a: "read" for a in VIEW_AREAS},
+                "edit_areas": sorted(a for a in VIEW_AREAS if a != "workflows"),
                 "members": [MEMBER],
             }
         ]
     }
     protected.put("console_roles", doc, expected_version=None, updated_by="admin@example.com", now=NOW)
     before = protected.read(WORKFLOWS_KEY).version
-    holder = _holder(tuple(s for a in AREAS for s in _scopes(a, "edit")), email=MEMBER)
+    holder = _holder(tuple(s for a in AREAS for s in _scopes(a, "read" if a == "workflows" else "edit")), email=MEMBER)
     with (
         patch.object(boundary, "_forward_web", side_effect=AssertionError("an admin write was FORWARDED")),
         patch("src.security.web_ingress.classify_credential", return_value="human"),
@@ -174,6 +177,50 @@ def test_role_holder_workflow_post_is_refused_by_the_boundary(protected, console
         response = boundary.handle_web_request(_event("POST", "/v1/workflows", _write_body("w1", priority=10)))
     assert response["statusCode"] == 403, response
     assert protected.read(WORKFLOWS_KEY).version == before
+
+
+_VIEW_HOLDER_WRITES = [
+    ("PUT", "/v1/workflows/w1", "replace"),
+    ("PUT", "/v1/workflows/order", "reorder"),
+    ("DELETE", "/v1/workflows/w1", "delete"),
+    ("PUT", "/v1/rules", "rules"),
+]
+
+
+@pytest.mark.parametrize("console_roles_flag_state", ["on"], indirect=True)
+@pytest.mark.parametrize("method,path,kind", _VIEW_HOLDER_WRITES)
+def test_a_holder_of_every_view_area_cannot_write_at_the_boundary(
+    protected, console_roles_flag_state, method, path, kind
+):
+    """The admin replay of the same request is the control: it writes, so the 403 is the gate's."""
+    from src.security.console_permissions import VIEW_AREAS
+    from src.security.policy_authority import RULESET_KEY, WORKFLOWS_KEY
+    from tests.github_jit.test_admin_workflow_write_boundary import _workflow, _write_body
+    from tests.security.test_console_roles_authoring import _holder, _ruleset_body, _scopes, _serve
+
+    current = protected.read(WORKFLOWS_KEY).version
+    seeded = [_workflow("w1", priority=10), _workflow("w2", priority=20)]
+    protected.put(WORKFLOWS_KEY, seeded, expected_version=current, updated_by="seed", now=NOW)
+    body = {
+        "replace": _write_body("w1", priority=30, name="renamed"),
+        "reorder": {"workflow_ids": ["w2", "w1"]},
+        "delete": None,
+        "rules": _ruleset_body(protected),
+    }[kind]
+    key = RULESET_KEY if kind == "rules" else WORKFLOWS_KEY
+    before = protected.read(key)
+    holder = _holder(tuple(s for a in VIEW_AREAS for s in _scopes(a, "read")), email=MEMBER)
+
+    refused = _serve(holder, method, path, body)
+
+    assert refused["statusCode"] == 403, refused
+    after = protected.read(key)
+    assert (after.version, after.value) == (before.version, before.value)
+
+    allowed = _serve(_human(), method, path, body)
+
+    assert allowed["statusCode"] < 300, allowed
+    assert protected.read(key).version != before.version
 
 
 # ---------------------------------------------------------------------------
@@ -254,17 +301,23 @@ ON = pytest.mark.parametrize("console_roles_flag_state", ["on"], indirect=True)
 
 @ON
 def test_get_when_absent_is_version_0_with_areas_and_admins(serve, flag_on):
+    """Eight areas, every one with all three levels (edit areas design, 2026-12-23)."""
     result = serve("GET")
     body = result.json
     assert result.status == 200
     assert body["version"] == 0 and body["roles"] == []
     assert [a["key"] for a in body["areas"]] == list(AREAS)
-    assert [a["levels"] for a in body["areas"]] == [["none", "read", "edit"]] * len(AREAS)
+    assert len(body["areas"]) == 8
+    assert {a["key"]: a["levels"] for a in body["areas"]} == dict.fromkeys(AREAS, ["none", "read", "edit"])
     assert {a["key"]: a["admin_equivalent_level"] for a in body["areas"]} == {
         "api_keys": None,
         "rules": "edit",
         "scim_tokens": "edit",
         "account_sync": None,
+        "audit": None,
+        "workflows": "edit",
+        "requests": "edit",
+        "sandboxes": None,
     }
     assert body["full_admins"] == sorted(SEEDED_ADMINS)
 
@@ -538,3 +591,78 @@ def test_credentialed_methods_are_still_refused_and_never_forwarded(authorizatio
             _roles_event(method, {"roles": [], "version": 0}, authorization=authorization)
         )
     assert response["statusCode"] == status
+
+
+@ON
+def test_view_grants_are_stored_apart_and_returned_merged(serve, flag_on, protected):
+    result = serve("PUT", {"roles": [_role(perms={"rules": "read", "audit": "read"})], "version": 0})
+    assert result.status == 200, result.json
+    [stored] = protected.read("console_roles").value["roles"]
+    assert stored["permissions"] == {"rules": "read"}
+    assert stored["view_permissions"] == {"audit": "read"}
+    merged = {"rules": "read", "audit": "read"}
+    assert result.json["roles"][0]["permissions"] == merged
+    assert serve("GET").json["roles"][0]["permissions"] == merged
+    assert "view_permissions" not in serve("GET").json["roles"][0]
+
+
+@ON
+def test_a_put_of_edit_on_a_view_area_round_trips_and_the_areas_say_what_is_admin_equivalent(serve, flag_on, protected):
+    result = serve("PUT", {"roles": [_role(perms={"requests": "edit"})], "version": 0})
+    assert result.status == 200, result.json
+    assert serve("GET").json["roles"][0]["permissions"] == {"requests": "edit"}
+    [stored] = protected.read("console_roles").value["roles"]
+    assert (stored["view_permissions"], stored["edit_areas"]) == ({"requests": "read"}, ["requests"])
+    areas = {a["key"]: a for a in serve("GET").json["areas"]}
+    assert len(areas) == 8
+    assert all(a["levels"] == ["none", "read", "edit"] for a in areas.values())
+    assert {k: a["admin_equivalent_level"] for k, a in areas.items()} == {
+        "api_keys": None,
+        "rules": "edit",
+        "scim_tokens": "edit",
+        "account_sync": None,
+        "audit": None,
+        "workflows": "edit",
+        "requests": "edit",
+        "sandboxes": None,
+    }
+
+
+@pytest.mark.parametrize("console_roles_flag_state", ["on", "never_enabled", "killed"], indirect=True)
+def test_an_edit_grant_reaches_the_signed_assertion_only_with_the_flag_on(drive, protected, console_roles_flag_state):
+    call, minter = drive
+    role = {**DOC["roles"][0], "permissions": {}, "view_permissions": {"requests": "read"}, "edit_areas": ["requests"]}
+    protected.put("console_roles", {"roles": [role]}, expected_version=None, updated_by="admin@example.com", now=NOW)
+    _, forwarded, event = call(minter.identity(email=MEMBER))
+    console = {s for s in _verified(minter, forwarded, event).scopes if s.startswith("console:")}
+    on = console_roles_flag_state == "on"
+    assert console == ({"console:requests:read", "console:requests:edit"} if on else set())
+
+
+@ON
+def test_stored_permissions_hold_only_settings_areas_so_a_rollback_can_read_them(serve, flag_on, protected):
+    """The released reader rejects the WHOLE document on an unknown area or a non-dict ``permissions``."""
+    everything = {
+        **dict.fromkeys(("api_keys", "rules", "scim_tokens", "account_sync"), "edit"),
+        **dict.fromkeys(("audit", "workflows", "requests", "sandboxes"), "read"),
+    }
+    views_only = {"audit": "read"}
+    roles = [_role("all", perms=everything), _role("views", perms=views_only)]
+    assert serve("PUT", {"roles": roles, "version": 0}).status == 200
+    stored = protected.read("console_roles").value["roles"]
+    for role in stored:
+        assert isinstance(role["permissions"], dict) and isinstance(role["members"], list)
+        assert set(role["permissions"]) <= {"api_keys", "rules", "scim_tokens", "account_sync"}
+    assert stored[1]["permissions"] == {}
+    assert len(stored[0]["permissions"]) == 4 and len(stored[0]["view_permissions"]) == 4
+
+
+@pytest.mark.parametrize("console_roles_flag_state", ["on", "never_enabled", "killed"], indirect=True)
+def test_a_view_grant_reaches_the_signed_assertion_only_with_the_flag_on(drive, protected, console_roles_flag_state):
+    call, minter = drive
+    doc = {"roles": [{**DOC["roles"][0], "permissions": {}, "view_permissions": {"audit": "read"}}]}
+    protected.put("console_roles", doc, expected_version=None, updated_by="admin@example.com", now=NOW)
+    _, forwarded, event = call(minter.identity(email=MEMBER))
+    console = {s for s in _verified(minter, forwarded, event).scopes if s.startswith("console:")}
+    on = console_roles_flag_state == "on"
+    assert console == ({"console:audit:read"} if on else set())

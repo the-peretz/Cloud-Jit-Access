@@ -456,23 +456,23 @@ def test_the_flip_release_creating_the_mapping_is_clean_even_beside_a_digest_mov
     assert evaluate(plan) == []
 
 
-def test_widening_an_existing_statement_to_reach_the_queue_is_refused():
-    """The negative control: the same access delivered by widening revoke_exec is a removal."""
-    old = {
+def test_narrowing_an_existing_statement_back_from_the_queue_is_refused():
+    """The negative control: narrowing revoke_exec drops an atom, which is a removal."""
+    narrow = {
         "Effect": "Allow",
         "Action": ["sqs:SendMessage"],
         "Resource": ["arn:aws:sqs:::cloud-access-bot-github-revoke"],
     }
-    new = dict(old, Resource=[*old["Resource"], QUEUE_ARN])
-    widened = _change(
+    wide = dict(narrow, Resource=[*narrow["Resource"], QUEUE_ARN])
+    narrowed = _change(
         "aws_iam_role_policy.revoke_exec",
         "aws_iam_role_policy",
         ["update"],
-        before={"policy": json.dumps({"Version": "2012-10-17", "Statement": [old]})},
-        after={"policy": json.dumps({"Version": "2012-10-17", "Statement": [new]})},
+        before={"policy": json.dumps({"Version": "2012-10-17", "Statement": [wide]})},
+        after={"policy": json.dumps({"Version": "2012-10-17", "Statement": [narrow]})},
     )
     plan = _dark_release_plan()
-    plan["resource_changes"].append(widened)
+    plan["resource_changes"].append(narrowed)
 
     assert ("expand_contract", "aws_iam_role_policy.revoke_exec") in {(v.rule, v.address) for v in evaluate(plan)}
 

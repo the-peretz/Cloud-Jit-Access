@@ -52,6 +52,11 @@ def test_the_contract_constants():
             "binding_limit",
             "binding_edited",
             "baseline_too_large",
+            "subscription_refused",
+            "user_not_member",
+            "user_disabled",
+            "assignment_exists",
+            "assignment_name_taken",
         }
     )
     assert lc.LANE_DEFINITE_FAILURES == frozenset(f"lane_{c}" for c in lc.ADD_REFUSALS)

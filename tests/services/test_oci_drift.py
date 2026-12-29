@@ -160,7 +160,15 @@ def test_drift_path_invokes_only_list_members(env):
 
 def test_complete_run_with_no_discrepancy_is_quiet(env):
     result = env.run()
-    assert result == {"provider": "oci", "complete": True, "found": [], "resolved": [], "incomplete_runs": 0}
+    assert result == {
+        "provider": "oci",
+        "complete": True,
+        "found": [],
+        "resolved": [],
+        "incomplete_runs": 0,
+        "open": 0,
+        "not_running": False,
+    }
     assert env.alerts == []
 
 
@@ -421,7 +429,9 @@ def test_drift_action_routed_before_request_id_read():
     handler = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "lambda_handler")
     source = ast.unparse(handler)
     assert "lane_drift.DRIFT_ACTION" in source
-    assert source.index("lane_drift.DRIFT_ACTION") < source.index("event['request_id']\n    account_id")
+    assert source.index("lane_drift.DRIFT_ACTION") < source.index(
+        "return run_scheduled_expiry(event, context, origin='schedule')"
+    )
 
 
 def test_handler_runs_the_named_lane_and_never_raises(monkeypatch):
@@ -524,3 +534,77 @@ def test_undelivered_not_running_alert_is_resent_then_recorded(env, monkeypatch)
     for _ in range(3):
         env.run()
     assert _reasons(env) == ["lane_drift_not_running"] * 3
+
+
+def test_a_confirmed_mismatch_logs_open_on_every_run_until_resolved(env, caplog):
+    env.proxy.members = {("DEFAULT", "gA"): ["stray"]}
+    assert env.run()["open"] == 0  # first sighting, unconfirmed
+    for _ in range(3):
+        assert env.run()["open"] == 1
+    assert caplog.text.count("cloud_access.lane_drift.open provider=oci count=1") == 3
+    env.proxy.members = {("DEFAULT", "gA"): []}
+    assert env.run()["open"] == 0
+    assert caplog.text.count("cloud_access.lane_drift.open") == 3
+
+
+def test_incomplete_runs_log_not_running_from_the_threshold(env, caplog):
+    env.proxy.fail = {("DEFAULT", "gA")}
+    results = [env.run() for _ in range(4)]
+    assert [r["not_running"] for r in results] == [False, False, True, True]
+    assert caplog.text.count("cloud_access.lane_drift.not_running provider=oci") == 2
+    env.proxy.fail = set()
+    assert env.run()["not_running"] is False
+    assert caplog.text.count("cloud_access.lane_drift.not_running") == 2
+
+
+TOKEN = "cloud_access.lane_drift.not_running provider=oci"
+
+
+def test_a_state_read_failure_reports_not_running(env, monkeypatch, caplog):
+    def boom(*a, **kw):
+        raise RuntimeError("secret detail")
+
+    monkeypatch.setattr(lane_drift, "get_config_value", boom)
+    result = env.run()
+    assert result["not_running"] is True and result["open"] == 0
+    assert caplog.text.count(TOKEN) == 1
+    assert "secret detail" not in caplog.text.split(TOKEN)[-1]
+
+
+def test_a_state_write_failure_or_refusal_reports_not_running(env, monkeypatch, caplog):
+    env.config.refuse = True
+    assert env.run()["not_running"] is True
+    assert caplog.text.count(TOKEN) == 1
+
+    def boom(*a, **kw):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(lane_drift, "put_config_value_if_newer", boom)
+    assert env.run()["not_running"] is True
+    assert caplog.text.count(TOKEN) == 2
+
+
+def test_run_all_lanes_reports_not_running_when_a_lane_run_raises(env, monkeypatch, caplog):
+    def boom(**kw):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(lane_drift, "lane_provider_ids", lambda: ["oci"])
+    monkeypatch.setattr(lane_drift, "run_drift_report", boom)
+    results = lane_drift.run_all_lanes(client=object(), now=datetime.now(timezone.utc))
+    assert results[0]["not_running"] is True
+    assert caplog.text.count(TOKEN) == 1
+
+
+def test_handler_failure_logs_not_running_for_the_named_lane(monkeypatch, caplog):
+    from unittest.mock import MagicMock
+
+    from src import app_revoke
+
+    def boom(**kw):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(app_revoke, "_get_slack_client", lambda: object())
+    monkeypatch.setattr(lane_drift, "run_drift_report", boom)
+    result = app_revoke.lambda_handler({"action": "lane_drift_report", "provider": "oci"}, MagicMock())
+    assert result["result"]["not_running"] is True
+    assert caplog.text.count(TOKEN) == 1

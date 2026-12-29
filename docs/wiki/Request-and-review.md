@@ -42,3 +42,9 @@ See the [summary and CSV calculations](../../web/src/lib/requestAnalytics.ts).
 - GitHub requests use a separate repository catalog. A missing repository is a reason to check the App installation and catalog sync.
 - An AWS sandbox is a leased account. Check **My sandbox** and use the [sandbox runbook](../runbooks/aws-sandbox-isb.md) for cleanup problems.
 - Agent requests use a separate confirmation flow. See [Agents and API](Agents-and-API.md).
+
+## Try a tenant or organization request
+
+* **Azure** — Choose the configured tenant slot in Slack or the console. Confirm the subscription ID, select Reader for one hour and check the reviewer's view of the tenant and role. Compare the assignment with the recorded baseline at expiry.
+* **GitHub repository** — Select the organization when prompted, then a repository and `read`. Verify the organization and repository IDs before approving. Check direct access separately from access inherited through teams.
+* **GitHub team** — Select an eligible team and request temporary membership. Review the repositories this grants before deciding. Track the request to expiration, then check membership directly. If a target is missing, check [provider settings](Providers.md), catalog freshness and [team policy](Policy-and-identity.md#team-membership-policy).

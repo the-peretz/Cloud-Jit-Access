@@ -45,7 +45,11 @@ const LEGACY_LABELS: Record<string, string> = {
 /** The AWS-sandbox lease lane as a rule provider id (`provider_catalog.py`). */
 export const SANDBOX_PROVIDER_ID = "aws-sandbox";
 
+/** GitHub team membership as a rule provider id (`provider_catalog.py`). */
+export const GITHUB_TEAM_PROVIDER_ID = "github-team";
+
 const RULE_PROVIDER_LABELS: Record<string, string> = {
+  [GITHUB_TEAM_PROVIDER_ID]: "GitHub teams",
   [SANDBOX_PROVIDER_ID]: "AWS sandbox (lease)",
 };
 
@@ -63,15 +67,44 @@ export function orderProviderIds(ids: readonly string[]): string[] {
   ];
 }
 
-export function providerOptions(providers: ProviderInfo[]): Array<{ value: string; label: string }> {
+type ProviderOption = { value: string; label: string };
+export type GroupedProviderOption = ProviderOption & { members?: ProviderOption[] };
+
+function orderedProviders(providers: ProviderInfo[]): ProviderInfo[] {
   const byId = new Map<string, ProviderInfo>();
   for (const provider of providers) {
     if (!byId.has(provider.id)) byId.set(provider.id, provider);
   }
-  return orderProviderIds([...byId.keys()]).map((id) => {
-    const provider = byId.get(id)!;
-    return { value: id, label: LEGACY_LABELS[id] ?? provider.display_name };
-  });
+  return orderProviderIds([...byId.keys()]).map((id) => byId.get(id)!);
+}
+
+function providerOption(provider: ProviderInfo): ProviderOption {
+  return { value: provider.id, label: LEGACY_LABELS[provider.id] ?? provider.display_name };
+}
+
+export function providerOptions(providers: ProviderInfo[]): ProviderOption[] {
+  return orderedProviders(providers).map(providerOption);
+}
+
+export function groupedProviderOptions(providers: ProviderInfo[]): GroupedProviderOption[] {
+  const options: GroupedProviderOption[] = [];
+  const groups = new Map<string, ProviderOption[]>();
+  for (const provider of orderedProviders(providers)) {
+    const { group, group_label } = provider;
+    if (!group) {
+      options.push(providerOption(provider));
+      continue;
+    }
+    const value = "group:" + group.toLowerCase();
+    let members = groups.get(value);
+    if (!members) {
+      members = [];
+      groups.set(value, members);
+      options.push({ value, label: group, members });
+    }
+    members.push({ value: provider.id, label: group_label ?? provider.display_name });
+  }
+  return options;
 }
 
 /**
@@ -134,20 +167,21 @@ const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
  * router, so a one-sided range is a valid query and is forwarded as given.
  */
 /**
- * Who is reading the URL. `requester=` is honored by the API for ADMINS only
- * and discarded for everyone else (routers/requests.py `list_requests`,
+ * Who is reading the URL. `requester=` is honored by the API only for a caller
+ * who sees everyone's rows (an admin, or a console `requests` viewer) and
+ * discarded for everyone else (routers/requests.py `list_requests`,
  * routers/grants.py `list_grants`), so it is parsed out of the URL unless the
- * viewer is an admin.
+ * viewer `seesAll`.
  *
- * Optional, and its absence means NOT-admin: identity arrives from a separate
+ * Optional, and its absence means own-rows only: identity arrives from a separate
  * `useMe()` query, so it is undefined on the first render of every page load.
  * Failing closed there means a pending identity behaves exactly like a
  * non-admin -- the filter is dropped, the query key is the non-admin one, and
- * resolving to `is_admin: true` re-derives it with the param restored. Failing
+ * resolving to one who sees all re-derives it with the param restored. Failing
  * OPEN would instead mint an admin-shaped query key for one render on every
  * page load and refetch on settle.
  */
-export type Viewer = { isAdmin?: boolean; providers?: readonly string[] };
+export type Viewer = { seesAll?: boolean; providers?: readonly string[] };
 
 export function filtersFromSearchParams(
   params: URLSearchParams,
@@ -165,10 +199,10 @@ export function filtersFromSearchParams(
     filters.provider = provider as Provider;
   }
 
-  // Admin-only; see `Viewer`. A non-admin's value is dropped rather than
+  // See `Viewer`. Anyone else's value is dropped rather than
   // forwarded-and-ignored, so the query key matches the visible controls.
   const requester = params.get("requester");
-  if (requester && viewer.isAdmin) filters.requester = requester;
+  if (requester && viewer.seesAll) filters.requester = requester;
 
   const account = params.get("account");
   if (account) filters.account = account;
@@ -211,10 +245,10 @@ export function grantFiltersFromSearchParams(
     filters.provider = provider as Provider;
   }
 
-  // Admin-only; see `Viewer`. A non-admin's value is dropped rather than
+  // See `Viewer`. Anyone else's value is dropped rather than
   // forwarded-and-ignored, so the query key matches the visible controls.
   const requester = params.get("requester");
-  if (requester && viewer.isAdmin) filters.requester = requester;
+  if (requester && viewer.seesAll) filters.requester = requester;
 
   const account = params.get("account");
   if (account) filters.account = account;

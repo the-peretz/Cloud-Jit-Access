@@ -1,12 +1,8 @@
 """Provisioned-concurrency sizing for api and main, as validated variables.
 
-2026-10-11 measurement (f4-f5-measurements.md): api at PC=2 spilled 123
-minutes/week with observed peak 5, so api moves to 5. main stays at 2 but
-becomes a variable so both values share one validated shape.
-
 During a CodeDeploy shift the old and new versions both hold PC, and PC is
 allocated OUT OF the function's reserved concurrency. So 2 * PC must fit the
-reservation: api 2*17=34 < 35, main 2*24=48 < 50.
+reservation: api 2*17=34 < 60, main 2*24=48 < 50.
 """
 
 from __future__ import annotations

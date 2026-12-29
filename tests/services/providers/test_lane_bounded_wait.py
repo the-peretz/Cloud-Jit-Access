@@ -18,6 +18,7 @@ KW = dict(provider_principal_id="u1", provider_permission_id="g1")
 def lam(monkeypatch):
     monkeypatch.setenv("OCI_LANE_FUNCTION_NAME", "cloud-access-bot-oci-lane:live")
     monkeypatch.setenv("GCP_LANE_FUNCTION_NAME", "cloud-access-bot-gcp-lane:live")
+    monkeypatch.setenv("AZURE_LANE_FUNCTION_NAME", "cloud-access-bot-azure-lane:live")
     fake = FakeLambda(_lazy({"ok": True, "result": {}}))
     fake.configs = []
 
@@ -36,10 +37,10 @@ def hung_lane(lam):
 
 
 def _proxy(lane):
-    return LaneProxyProvider(SimpleNamespace(lane=lane, id=lane))
+    return LaneProxyProvider(SimpleNamespace(lane=lane, id={"oci": "oci", "gcp": "gcp", "azure": "azure-dev"}[lane]))
 
 
-@pytest.mark.parametrize("lane", ["oci", "gcp"])
+@pytest.mark.parametrize("lane", ["oci", "gcp", "azure"])
 @pytest.mark.parametrize("action", [ACTION_ADD_MEMBER, ACTION_REMOVE_MEMBER])
 def test_a_caller_never_waits_on_a_lane_longer_than_cap_plus_margin(lane, action, lam):
     _proxy(lane)._invoke(action, {}, None)
@@ -48,14 +49,14 @@ def test_a_caller_never_waits_on_a_lane_longer_than_cap_plus_margin(lane, action
     assert cfg.connect_timeout + cfg.read_timeout <= 11
 
 
-@pytest.mark.parametrize("lane", ["oci", "gcp"])
+@pytest.mark.parametrize("lane", ["oci", "gcp", "azure"])
 def test_a_hung_lane_gives_a_pending_grant_not_an_error(lane, hung_lane):
     result = _proxy(lane).assign_role("a@example.com", "acct", "Admin", expires_epoch=5000, **KW)
     assert result["status"] == "pending" and result["success"] is False
     assert len(hung_lane.calls) == 1
 
 
-@pytest.mark.parametrize("lane", ["oci", "gcp"])
+@pytest.mark.parametrize("lane", ["oci", "gcp", "azure"])
 def test_a_hung_lane_gives_lane_unavailable_for_a_revoke(lane, hung_lane):
     result = _proxy(lane).revoke_role("a@example.com", "acct", "Admin", **KW)
     assert result["error_code"] == "lane_unavailable" and result["success"] is False
@@ -68,6 +69,14 @@ def _reserved(filename, function):
     return int(re.search(r"reserved_concurrent_executions\s*=\s*(\d+)", block).group(1))
 
 
-def test_both_callers_reserve_thirteen():
-    assert _reserved("grant_worker.tf", "grant_worker") == 13
-    assert _reserved("lambda.tf", "revoke") == 13
+#: Each caller's own slots, before any lane (gcp spec 5.7, Alex 2026-11-19).
+CALLER_BASE = 10
+
+
+def test_both_callers_reserve_ten_plus_every_counted_lane_bulkhead():
+    """Each caller can hold every synchronous GCP and Azure wait. OCI is deliberately excluded."""
+    gcp = _reserved("gcp_lane.tf", "gcp_lane")
+    azure = _reserved("azure_lane.tf", "azure_lane")
+    assert (gcp, azure) == (10, 5)
+    assert _reserved("grant_worker.tf", "grant_worker") == CALLER_BASE + gcp + azure
+    assert _reserved("lambda.tf", "revoke") == CALLER_BASE + gcp + azure

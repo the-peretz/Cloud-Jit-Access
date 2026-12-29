@@ -55,6 +55,7 @@ class FakeClient:
         self.projects = []
         self.folders = {}
         self.get_error = None
+        self.set_errors = []
 
     def get_policy(self, project_id):
         self.calls.append("get_policy")
@@ -64,6 +65,9 @@ class FakeClient:
 
     def set_policy(self, project_id, policy):
         self.calls.append("set_policy")
+        error = self.set_errors.pop(0) if self.set_errors else None
+        if error:
+            raise error
         if self.conflict_budget:
             self.conflict_budget -= 1
             raise EtagConflict("conflict", status=409)
@@ -508,3 +512,185 @@ def test_list_accounts_keeps_only_projects_rooted_in_the_configured_organization
     ]
     out = list_accounts({"excluded_folder_ids": []}, deadline=FAR)["accounts"]
     assert [a["account_id"] for a in out] == ["direct", "nested"]
+
+
+PRUNE_NOW = int(time.time())
+OLD_A = "33333333-3333-4333-8333-333333333333"
+OLD_B = "44444444-4444-4444-8444-444444444444"
+
+
+def leftover(rid, *, age_hours=48, **kw):
+    return {
+        "role": kw.get("role", "roles/writer"),
+        "members": kw.get("members", [M]),
+        "condition": {
+            "title": binding_title(rid),
+            "expression": expiry_expression(PRUNE_NOW - age_hours * 3600),
+        },
+    }
+
+
+@pytest.fixture
+def prune_on(monkeypatch):
+    monkeypatch.setenv("FLAG_LANES_GCP_PRUNE_EXPIRED_BINDINGS", "true")
+
+
+@pytest.fixture
+def at_limit(monkeypatch):
+    monkeypatch.setattr(actions.gcp_client, "refusal_for", lambda exc: "binding_limit")
+
+
+def limited(client, policy, times=1):
+    client.policy = copy.deepcopy(policy)
+    error = GcpApiError(status=400, retryable=False)
+    # ``times`` refusals: the first now, any later one after one (passing) prune write.
+    client.set_errors = [error] + ([None, error] * (times - 1))
+
+
+def uuid(n):
+    return f"{n:08d}-0000-4000-8000-000000000000"
+
+
+def test_binding_limit_with_leftovers_prunes_then_adds(fake_client, flag_on, prune_on, at_limit, caplog):
+    limited(fake_client, {"version": 3, "etag": "e", "bindings": [OWNER, leftover(OLD_A), leftover(OLD_B)]})
+    with caplog.at_level("INFO"):
+        result = add_member(payload(), deadline=FAR)
+    assert result["added"] is True
+    assert len(fake_client.written) == 3
+    assert [len(p["bindings"]) for p in fake_client.written] == [2, 1, 2]
+    assert fake_client.written[0]["bindings"] == [OWNER, leftover(OLD_B)]
+    assert fake_client.written[1]["bindings"] == [OWNER]
+    assert (
+        fake_client.written[2]["bindings"][0] == OWNER
+        and fake_client.written[2]["bindings"][1]["condition"]["title"] == TITLE
+    )
+    assert result["pruned"] == 2
+    assert "cloud_access.gcp.pruned_expired_binding role=roles/writer count=1" in caplog.text
+    assert "cloud_access.gcp.pruned_expired_binding role=roles/writer count=2" in caplog.text
+    assert M not in caplog.text and "proj-abcde" not in caplog.text and "acme.example" not in caplog.text
+
+
+def test_binding_limit_without_leftovers_is_refused_as_today(fake_client, flag_on, prune_on, at_limit):
+    limited(fake_client, {"version": 3, "etag": "e", "bindings": [OWNER, leftover(OLD_A, age_hours=2)]})
+    assert add_member(payload(), deadline=FAR) == {"added": False, "refused": "binding_limit"}
+    assert fake_client.written == []
+
+
+def test_a_second_binding_limit_is_refused(fake_client, flag_on, prune_on, at_limit):
+    limited(fake_client, {"version": 3, "etag": "e", "bindings": [OWNER, leftover(OLD_A)]}, times=2)
+    assert add_member(payload(), deadline=FAR) == {"added": False, "refused": "binding_limit", "pruned": 1}
+    assert len(fake_client.written) == 1
+
+
+def test_prune_never_touches_other_members_or_roles(fake_client, flag_on, prune_on, at_limit):
+    others = [
+        leftover(OLD_A, members=["user:someone@acme.example"]),
+        leftover(OLD_B, role="roles/reader"),
+        {"role": "roles/writer", "members": [M], "condition": {"title": "human", "expression": expiry_expression(1)}},
+        {"role": "roles/writer", "members": [M]},
+    ]
+    limited(fake_client, {"version": 3, "etag": "e", "bindings": [OWNER, *others]})
+    assert add_member(payload(), deadline=FAR) == {"added": False, "refused": "binding_limit"}
+    assert fake_client.written == []
+
+
+def test_prune_is_bounded_per_add(fake_client, flag_on, prune_on, at_limit):
+    leftovers = [leftover(uuid(n)) for n in range(7)]
+    limited(fake_client, {"version": 3, "etag": "e", "bindings": [OWNER, *leftovers]})
+    result = add_member(payload(), deadline=FAR)
+    assert result["added"] is True
+    assert actions.PRUNE_MAX_PER_ADD == 5
+    assert len(fake_client.written) == 5 + 1
+    assert fake_client.calls.count("set_policy") == 1 + 5 + 1
+
+
+def test_an_etag_conflict_while_pruning_rereads_inside_the_bound(fake_client, flag_on, prune_on, at_limit):
+    limited(fake_client, {"version": 3, "etag": "e", "bindings": [OWNER, leftover(OLD_A)]})
+    fake_client.set_errors.append(EtagConflict("conflict", status=409))
+    result = add_member(payload(), deadline=FAR)
+    assert result["added"] is True
+    assert [len(p["bindings"]) for p in fake_client.written] == [1, 2]
+
+
+def test_prune_checks_the_deadline_before_each_write(fake_client, flag_on, prune_on, at_limit, monkeypatch):
+    limited(fake_client, {"version": 3, "etag": "e", "bindings": [OWNER, leftover(OLD_A), leftover(OLD_B)]})
+    real = actions._check_deadline
+    seen = {"n": 0}
+
+    def check(deadline):
+        seen["n"] += 1
+        real(deadline if seen["n"] <= 1 else 0.0)
+
+    monkeypatch.setattr(actions, "_check_deadline", check)
+    with pytest.raises(LaneRefusal) as e:
+        add_member(payload(), deadline=FAR)
+    assert e.value.error_code == "deadline_passed"
+    assert fake_client.written == []
+    assert fake_client.calls.count("set_policy") == 1
+
+
+def test_flag_off_never_prunes(fake_client, flag_on, at_limit):
+    limited(fake_client, {"version": 3, "etag": "e", "bindings": [OWNER, leftover(OLD_A)]})
+    assert add_member(payload(), deadline=FAR) == {"added": False, "refused": "binding_limit"}
+    assert fake_client.calls == ["get_policy", "set_policy"]
+    assert fake_client.written == []
+
+
+def test_the_prune_flag_killed_never_prunes(fake_client, flag_on, prune_on, at_limit, monkeypatch):
+    from src.core import flags
+
+    monkeypatch.setattr(flags, "_killed", lambda name: name == "lanes.gcp_prune_expired_bindings")
+    limited(fake_client, {"version": 3, "etag": "e", "bindings": [OWNER, leftover(OLD_A)]})
+    assert add_member(payload(), deadline=FAR) == {"added": False, "refused": "binding_limit"}
+    assert fake_client.written == []
+
+
+def test_remove_never_prunes(make_client, flag_on, prune_on):
+    client = make_client({"version": 3, "etag": "e", "bindings": [OWNER, leftover(OLD_A), tagged(epoch=EPOCH)]})
+    remove_member(remove_payload(), deadline=FAR)
+    assert [len(p["bindings"]) for p in client.written] == [2]
+    assert leftover(OLD_A) in client.written[0]["bindings"]
+
+
+def test_a_deadline_passing_after_one_prune_still_reports_it(
+    fake_client, flag_on, prune_on, at_limit, monkeypatch, caplog
+):
+    limited(fake_client, {"version": 3, "etag": "e", "bindings": [OWNER, leftover(OLD_A), leftover(OLD_B)]})
+    real = actions._check_deadline
+    seen = {"n": 0}
+
+    def check(deadline):
+        seen["n"] += 1
+        real(deadline if seen["n"] <= 2 else 0.0)
+
+    monkeypatch.setattr(actions, "_check_deadline", check)
+    with caplog.at_level("INFO"), pytest.raises(LaneRefusal) as e:
+        add_member(payload(), deadline=FAR)
+    assert e.value.error_code == "deadline_passed" and e.value.pruned == 1
+    assert len(fake_client.written) == 1
+    assert "cloud_access.gcp.pruned_expired_binding role=roles/writer count=1" in caplog.text
+
+
+def test_a_non_conflict_write_failure_after_one_prune_still_reports_it(
+    fake_client, flag_on, prune_on, at_limit, caplog
+):
+    limited(fake_client, {"version": 3, "etag": "e", "bindings": [OWNER, leftover(OLD_A), leftover(OLD_B)]})
+    fake_client.set_errors.append(None)
+    fake_client.set_errors.append(GcpApiError(status=403, retryable=False))
+    with caplog.at_level("INFO"), pytest.raises(LaneRefusal) as e:
+        add_member(payload(), deadline=FAR)
+    assert e.value.error_code == "cloud_rejected" and e.value.pruned == 1
+    assert "cloud_access.gcp.pruned_expired_binding role=roles/writer count=1" in caplog.text
+
+
+def test_the_handler_envelope_carries_the_pruned_count(monkeypatch):
+    from src import app_lane_gcp
+
+    def boom(payload, *, deadline):
+        raise LaneRefusal("cloud_rejected", pruned=2)
+
+    monkeypatch.setitem(app_lane_gcp._HANDLERS, "add_member", boom)
+    out = app_lane_gcp.lambda_handler(
+        {"v": 1, "action": "add_member", "deadline_ms": int(time.time() * 1000) + 9000}, None
+    )
+    assert out == {"ok": False, "error_code": "cloud_rejected", "pruned": 2}

@@ -286,6 +286,7 @@ def _approval_mode(role: str = "write"):
             rule_action=verdict.action,
             workflow_decision=decision,
             auto_approve_enabled=resolved.auto_approve_enabled,
+            manual_floor=False,
         )
 
 

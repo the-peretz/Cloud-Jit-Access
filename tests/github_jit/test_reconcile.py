@@ -69,6 +69,7 @@ from tests.github_jit.test_grant import (
     GH_USER_ID as _USER,
 )
 from tests.github_jit.test_grant import (
+    ORG_ID as _ORG_ID,
     ORG_LOGIN as _ORG,
 )
 from tests.github_jit.test_grant import (
@@ -1454,7 +1455,7 @@ def test_a_write_that_lands_AFTER_the_caller_gave_up_is_found_and_removed(harnes
         entitlement_store=harness.entitlements,
         lambda_client=_RevokeLambda(),
         broker_function_name="cloud-access-bot-github-broker-revoke",
-        organization_login=_ORG,
+        organization_logins={_ORG_ID: _ORG},
         config=harness.config,
         worker_id="worker-revoke",
         invocation_deadline=after + timedelta(seconds=30),
@@ -1509,7 +1510,7 @@ def test_a_write_that_NEVER_lands_converges_without_touching_github(harness):  #
         entitlement_store=harness.entitlements,
         lambda_client=_RevokeLambda(),
         broker_function_name="cloud-access-bot-github-broker-revoke",
-        organization_login=_ORG,
+        organization_logins={_ORG_ID: _ORG},
         config=harness.config,
         worker_id="worker-revoke",
         invocation_deadline=after + timedelta(seconds=30),
@@ -2202,6 +2203,7 @@ class _PendingEnv:
             table_name=AUTHORITY_TABLE,
             audit_table_name=AUTHORITY_TABLE,
             region_name="us-east-1",
+            accept_teams=True,
         )
         self.lambda_client = _RecordingLambdaClient()
 
@@ -2285,6 +2287,31 @@ class _PendingEnv:
         )
         self.authority_store.save_intent(intent, now=PENDING_NOW)
 
+    def seed_team_intent(self, intent_id: str) -> str:
+        """A real, readable team `INTENT` row. Returns its entitlement key."""
+        from src.github_jit.models import VerifiedGitHubIdentity
+        from src.github_jit.team_models import TeamIntent
+        from src.github_jit.team_policy import TEAM_ORGANIZATION_ID
+
+        intent = TeamIntent(
+            intent_id=intent_id,
+            identity=VerifiedGitHubIdentity(
+                actor_id="U_REQUESTER",
+                github_user_id="42",
+                github_login="octocat",
+                evidence_ref="saml:octocat@acme.example",
+            ),
+            actor_id="U_REQUESTER",
+            organization_id=TEAM_ORGANIZATION_ID,
+            team_id="123",
+            grant_mode="temporary",
+            requested_duration_hours=4,
+            justification="investigating incident 4821",
+            requested_at=PENDING_NOW,
+        )
+        self.authority_store.save_intent(intent, now=PENDING_NOW)
+        return intent.entitlement_key()
+
     def seed_submission_evidence(self, intent_id: str, *, submitted_at: datetime) -> None:
         self.authority_store.save_evidence(
             intent_id,
@@ -2306,7 +2333,9 @@ class _PendingEnv:
             intent_id, evidence_id="submission", payload={"submitted_at": "not-a-real-timestamp"}, now=now
         )
 
-    def seed_dispatch(self, intent_id: str, *, due: datetime, last_reason: str | None = None) -> None:
+    def seed_dispatch(
+        self, intent_id: str, *, due: datetime, last_reason: str | None = None, target_kind: str = "repository"
+    ) -> None:
         from src.github_jit import pending as pending_mod
 
         # `dispatch_put_from_submit` fixes the due time at `now + 10 min`, so
@@ -2314,7 +2343,11 @@ class _PendingEnv:
         self._client.transact_write_items(
             TransactItems=[
                 pending_mod.dispatch_put_from_submit(
-                    AUTHORITY_TABLE, intent_id, now=due - pending_mod.DISPATCH_DUE, approved_at=due
+                    AUTHORITY_TABLE,
+                    intent_id,
+                    now=due - pending_mod.DISPATCH_DUE,
+                    approved_at=due,
+                    target_kind=target_kind,
                 )
             ]
         )
@@ -2329,7 +2362,9 @@ class _PendingEnv:
                 intent_id, due, last_reason=last_reason
             )
 
-    def seed_approval(self, intent_id: str, *, due: datetime, submitted_at: datetime | None = None) -> None:
+    def seed_approval(
+        self, intent_id: str, *, due: datetime, submitted_at: datetime | None = None, target_kind: str = "repository"
+    ) -> None:
         from src.github_jit import pending as pending_mod
 
         # `approval_put` fixes the due time at `submitted_at + 2 min`, so a
@@ -2339,7 +2374,11 @@ class _PendingEnv:
         # independently: a row due NOW whose submission was 11 minutes ago).
         effective_submitted_at = submitted_at if submitted_at is not None else due - pending_mod.APPROVAL_FIRST_DUE
         self._client.transact_write_items(
-            TransactItems=[pending_mod.approval_put(AUTHORITY_TABLE, intent_id, submitted_at=effective_submitted_at)]
+            TransactItems=[
+                pending_mod.approval_put(
+                    AUTHORITY_TABLE, intent_id, submitted_at=effective_submitted_at, target_kind=target_kind
+                )
+            ]
         )
         if submitted_at is not None:
             # A BARE `pending_due_at` UPDATE, not `push_due` -- `push_due`
@@ -3509,6 +3548,17 @@ def test_an_open_dispatch_row_waiting_on_configuration_pages_once(pending_env):
     assert pending_env.delivered_reasons == ["github_dispatch_failed"]
 
 
+def test_organization_not_configured_pages_like_the_installation_refusals(pending_env):
+    from src.github_jit import reconcile
+
+    assert "organization_not_configured" in reconcile._DISPATCH_CONFIGURATION_REFUSAL_REASONS  # noqa: SLF001
+    pending_env.seed_intent("i5b")
+    pending_env.seed_dispatch("i5b", due=NOW - timedelta(seconds=1), last_reason="organization_not_configured")
+    reconcile.reconcile_pending_work(**pending_env.kwargs(now=NOW))
+    reconcile.reconcile_pending_work(**pending_env.kwargs(now=NOW + timedelta(minutes=5)))
+    assert pending_env.delivered_reasons == ["github_dispatch_failed"]
+
+
 def test_a_sent_dispatch_row_does_not_page(pending_env):
     from src.github_jit import reconcile
 
@@ -4178,6 +4228,7 @@ def test_a_corrupt_stuck_row_is_counted_not_fatal(entitlements, monkeypatch, cap
 
 def test_the_handler_logs_pass_degraded_only_when_the_backlog_is_nonzero(monkeypatch, caplog):
     from src import app_github_reconcile
+    from src.github_jit.team_reconcile import TeamSweepResult
 
     class _Degraded(_EmptySweep):
         errors = 1
@@ -4191,8 +4242,13 @@ def test_the_handler_logs_pass_degraded_only_when_the_backlog_is_nonzero(monkeyp
     monkeypatch.setattr(app_github_reconcile, "_build_clients", lambda: {"entitlement_store": None})
     monkeypatch.setattr(
         "src.github_jit.reconcile.reconcile_pending_work",
-        lambda **_: type("Pending", (), {"processed": 0, "dispatched": 0, "nudged": 0, "skipped": 0, "errors": 0})(),
+        lambda **_: type(
+            "Pending", (), {"processed": 0, "dispatched": 0, "nudged": 0, "skipped": 0, "errors": 0, "unsupported": 0}
+        )(),
     )
+    # The team pass is not what this test is about, and it logs the same token.
+    monkeypatch.setattr(app_github_reconcile, "_build_team_clients", lambda: {})
+    monkeypatch.setattr("src.github_jit.team_reconcile.sweep_team_grants", lambda **_: TeamSweepResult())
 
     def _degraded_lines(result):
         caplog.clear()
@@ -4207,3 +4263,321 @@ def test_the_handler_logs_pass_degraded_only_when_the_backlog_is_nonzero(monkeyp
         assert len(records) == 1
         assert records[0].levelno == logging.ERROR, "the metric filter is only useful on a line operators already read"
     assert "errors=1 enqueued=0" in _degraded_lines(_Degraded)[0].getMessage()
+
+
+# ---------------------------------------------------------------------------
+# ROWS OF AN UNKNOWN KIND. A newer release that was rolled back may leave some.
+# ---------------------------------------------------------------------------
+
+
+def _mark_kind(env, intent_id: str, kind: str = "not-a-kind") -> None:
+    from src.github_jit import pending as pending_mod
+
+    env._client.update_item(  # noqa: SLF001
+        TableName=AUTHORITY_TABLE,
+        Key={"pk": {"S": f"INTENT#{intent_id}"}, "sk": {"S": pending_mod.PENDING_SK}},
+        UpdateExpression="SET target_kind = :kind",
+        ExpressionAttributeValues={":kind": {"S": kind}},
+    )
+
+
+def _small_cap(monkeypatch, cap: int = 3) -> int:
+    from src.github_jit import reconcile
+
+    monkeypatch.setattr(reconcile, "PENDING_PASS_ITEM_CAP", cap)
+    return cap
+
+
+def _count_pending_reads(env, monkeypatch) -> list[str]:
+    reads: list[str] = []
+    real = env.authority_store.read_pending
+
+    def counting(intent_id):
+        reads.append(intent_id)
+        return real(intent_id)
+
+    monkeypatch.setattr(env.authority_store, "read_pending", counting)
+    return reads
+
+
+@pytest.mark.parametrize("kind", ["not-a-kind", "Team"])
+@pytest.mark.parametrize("phase", ["approval", "dispatch"])
+def test_a_due_row_of_an_unknown_kind_is_skipped_quietly(pending_env, monkeypatch, phase, kind):
+    """Each row is seeded so that handling it as a repository row WOULD alert:
+    an old unposted approval prompt, or a configuration refusal."""
+    from src.github_jit import reconcile
+
+    monkeypatch.setenv("SLACK_GATEWAY_FUNCTION_NAME", "cloud-access-bot-slack-boundary")
+    due = PENDING_NOW - timedelta(seconds=1)
+    if phase == "approval":
+        old = PENDING_NOW - timedelta(minutes=11)
+        pending_env.seed_approval("t1", due=due, submitted_at=old)
+        pending_env.seed_submission_evidence("t1", submitted_at=old)
+    else:
+        pending_env.seed_dispatch("t1", due=due, last_reason="installation_unconfigured")
+    _mark_kind(pending_env, "t1", kind)
+
+    result = reconcile.reconcile_pending_work(**pending_env.kwargs(now=PENDING_NOW))
+
+    assert result == reconcile.PendingSweepResult(unsupported=1)
+    assert pending_env.invokes == []
+    assert pending_env.delivered_reasons == []
+
+
+def test_a_backlog_of_unknown_rows_does_not_delay_repository_rows(pending_env, monkeypatch):
+    from src.github_jit import reconcile
+
+    monkeypatch.setenv("SLACK_GATEWAY_FUNCTION_NAME", "cloud-access-bot-slack-boundary")
+    cap = _small_cap(monkeypatch)
+    for i in range(cap):
+        pending_env.seed_dispatch(f"unknown-{i}", due=PENDING_NOW - timedelta(minutes=10, seconds=-i))
+        _mark_kind(pending_env, f"unknown-{i}")
+    pending_env.seed_dispatch("repo", due=PENDING_NOW - timedelta(seconds=1))
+
+    result = reconcile.reconcile_pending_work(**pending_env.kwargs(now=PENDING_NOW))
+
+    assert result == reconcile.PendingSweepResult(processed=1, dispatched=1, nudged=1, unsupported=cap)
+    assert pending_env.invokes == [
+        ("cloud-access-bot-github-authority", None),
+        ("cloud-access-bot-slack-boundary", "live"),
+    ]
+
+
+def test_an_unknown_row_at_the_head_never_pages_as_starved(pending_env, monkeypatch):
+    """The repository head moves between the two capped passes, so only an unknown
+    row wrongly taken as head could look starved."""
+    from src.github_jit import followup_nudge, pending as pending_mod, reconcile
+
+    monkeypatch.setattr(followup_nudge, "nudge", lambda intent_id, **_kw: True)
+    cap = _small_cap(monkeypatch)
+    pending_env.seed_approval("unknown", due=PENDING_NOW - timedelta(minutes=10))
+    _mark_kind(pending_env, "unknown")
+    for i in range(cap + 2):
+        pending_env.seed_intent(f"repo-{i}")
+        pending_env.seed_approval(f"repo-{i}", due=PENDING_NOW - timedelta(minutes=5, seconds=-i))
+
+    first = reconcile.reconcile_pending_work(**pending_env.kwargs(now=PENDING_NOW))
+    assert pending_env.entitlement_store.read_pending_head_status().head_intent_id == "repo-0"
+
+    store = pending_env.authority_store
+    pending_mod.PendingStore(store._table, pending_env._client).push_due(  # noqa: SLF001
+        "repo-0", PENDING_NOW + timedelta(hours=1), last_reason="dispatch_test_advance"
+    )
+    second = reconcile.reconcile_pending_work(**pending_env.kwargs(now=PENDING_NOW + timedelta(minutes=5)))
+
+    assert (first.processed, second.processed) == (cap, cap)
+    assert (first.errors, second.errors) == (0, 0)
+    assert pending_env.entitlement_store.read_pending_head_status().head_intent_id == "repo-1"
+    assert "github_pending_pass_starved" not in pending_env.delivered_reasons
+
+
+def test_the_pass_stops_after_twice_the_cap_in_rows_read(pending_env, monkeypatch, caplog):
+    from src.github_jit import reconcile
+
+    cap = _small_cap(monkeypatch)
+    for i in range(3 * cap):
+        pending_env.seed_approval(f"unknown-{i}", due=PENDING_NOW - timedelta(minutes=10, seconds=-i))
+        _mark_kind(pending_env, f"unknown-{i}")
+    reads = _count_pending_reads(pending_env, monkeypatch)
+
+    with caplog.at_level(logging.ERROR, logger="src.github_jit.reconcile"):
+        result = reconcile.reconcile_pending_work(**pending_env.kwargs(now=PENDING_NOW))
+
+    assert len(reads) == 2 * cap
+    assert result == reconcile.PendingSweepResult(unsupported=2 * cap, errors=1)
+    assert pending_env.invokes == []
+    logged = [r for r in caplog.records if "github_jit.reconcile.unsupported_backlog" in r.getMessage()]
+    assert [r.levelno for r in logged] == [logging.ERROR]
+
+
+def test_exactly_twice_the_cap_in_unknown_rows_is_not_a_backlog_error(pending_env, monkeypatch, caplog):
+    from src.github_jit import reconcile
+
+    cap = _small_cap(monkeypatch)
+    for i in range(2 * cap):
+        pending_env.seed_approval(f"unknown-{i}", due=PENDING_NOW - timedelta(minutes=10, seconds=-i))
+        _mark_kind(pending_env, f"unknown-{i}")
+
+    with caplog.at_level(logging.ERROR, logger="src.github_jit.reconcile"):
+        result = reconcile.reconcile_pending_work(**pending_env.kwargs(now=PENDING_NOW))
+
+    assert result == reconcile.PendingSweepResult(unsupported=2 * cap)
+    assert "unsupported_backlog" not in caplog.text
+
+
+def test_a_row_whose_read_raises_is_counted_and_does_not_stop_the_pass(pending_env, monkeypatch):
+    from src.github_jit import followup_nudge, reconcile
+
+    monkeypatch.setattr(followup_nudge, "nudge", lambda intent_id, **_kw: True)
+    pending_env.seed_approval("bad", due=PENDING_NOW - timedelta(minutes=2))
+    pending_env.seed_approval("good", due=PENDING_NOW - timedelta(minutes=1))
+    real = pending_env.authority_store.read_pending
+
+    def read_pending(intent_id):
+        if intent_id == "bad":
+            raise RuntimeError("simulated throttle")
+        return real(intent_id)
+
+    monkeypatch.setattr(pending_env.authority_store, "read_pending", read_pending)
+
+    result = reconcile.reconcile_pending_work(**pending_env.kwargs(now=PENDING_NOW))
+
+    assert result == reconcile.PendingSweepResult(processed=2, nudged=1, errors=1)
+
+
+def test_a_repository_row_is_read_once_per_pass(pending_env, monkeypatch):
+    from src.github_jit import followup_nudge, reconcile
+
+    monkeypatch.setattr(followup_nudge, "nudge", lambda intent_id, **_kw: True)
+    pending_env.seed_approval("a", due=PENDING_NOW - timedelta(minutes=2))
+    pending_env.seed_approval("b", due=PENDING_NOW - timedelta(minutes=1))
+    reads = _count_pending_reads(pending_env, monkeypatch)
+
+    reconcile.reconcile_pending_work(**pending_env.kwargs(now=PENDING_NOW))
+
+    assert reads == ["a", "b"]
+
+
+# ---------------------------------------------------------------------------
+# TEAM ROWS are handled like repository rows.
+# ---------------------------------------------------------------------------
+
+
+def test_team_rows_are_dispatched_and_nudged(pending_env, monkeypatch):
+    from src.github_jit import reconcile
+
+    monkeypatch.setenv("SLACK_GATEWAY_FUNCTION_NAME", "cloud-access-bot-slack-boundary")
+    pending_env.seed_dispatch("t-dispatch", due=PENDING_NOW - timedelta(minutes=2), target_kind="team")
+    pending_env.seed_approval("t-approval", due=PENDING_NOW - timedelta(minutes=1), target_kind="team")
+
+    result = reconcile.reconcile_pending_work(**pending_env.kwargs(now=PENDING_NOW))
+
+    assert result == reconcile.PendingSweepResult(processed=2, dispatched=1, nudged=2, unsupported=0)
+    assert pending_env.invokes == [
+        ("cloud-access-bot-github-authority", None),
+        ("cloud-access-bot-slack-boundary", "live"),
+        ("cloud-access-bot-slack-boundary", "live"),
+    ]
+
+
+def test_an_unknown_kind_is_counted_and_reported(pending_env, monkeypatch, caplog):
+    from src import app_github_reconcile
+    from src.github_jit.team_reconcile import TeamSweepResult
+
+    pending_env.seed_approval("u1", due=datetime.now(UTC) - timedelta(minutes=1))
+    _mark_kind(pending_env, "u1")
+    monkeypatch.setattr(
+        app_github_reconcile, "_build_clients", lambda: {"entitlement_store": pending_env.entitlement_store}
+    )
+    monkeypatch.setattr("src.github_jit.reconcile.reconcile_due_work", lambda **_: _EmptySweep())
+    clients = pending_env.kwargs(now=PENDING_NOW)
+    del clients["now"], clients["entitlement_store"]
+    monkeypatch.setattr(app_github_reconcile, "_build_pending_clients", lambda: clients)
+    monkeypatch.setattr(app_github_reconcile, "_build_team_clients", lambda: {})
+    monkeypatch.setattr("src.github_jit.team_reconcile.sweep_team_grants", lambda **_: TeamSweepResult())
+
+    with caplog.at_level(logging.INFO):
+        returned = app_github_reconcile.lambda_handler({}, _Ctx())
+
+    assert returned["pending_unsupported"] == 1
+    lines = [r.getMessage() for r in caplog.records if "pending_pass_complete" in r.getMessage()]
+    assert lines == [
+        "github_jit.reconcile.pending_pass_complete processed=0 dispatched=0 nudged=0 skipped=0 errors=0 unsupported=1"
+    ]
+    assert "github_jit.reconcile.pass_degraded" not in caplog.text, "one unknown row is not a backlog"
+
+
+def test_an_unsupported_backlog_still_reports_a_starved_head(pending_env, monkeypatch, caplog):
+    """The stuck row is the oldest due, so it is read before the unknown rows
+    use up the read limit. A row behind them is never read and cannot be head."""
+    from src.github_jit import followup_nudge, reconcile
+
+    monkeypatch.setattr(followup_nudge, "nudge", lambda intent_id, **_kw: True)
+    pending_env.seed_intent("stuck")
+    pending_env.seed_approval("stuck", due=PENDING_NOW - timedelta(minutes=30))
+    for i in range(2 * reconcile.PENDING_PASS_ITEM_CAP):
+        pending_env.seed_approval(f"unknown-{i}", due=PENDING_NOW - timedelta(minutes=10))
+        _mark_kind(pending_env, f"unknown-{i}")
+
+    with caplog.at_level(logging.ERROR, logger="src.github_jit.reconcile"):
+        first = reconcile.reconcile_pending_work(**pending_env.kwargs(now=PENDING_NOW))
+        assert pending_env.delivered_reasons == []
+        reconcile.reconcile_pending_work(**pending_env.kwargs(now=PENDING_NOW + timedelta(minutes=5)))
+
+    assert first.errors == 1
+    assert pending_env.delivered_reasons == ["github_pending_pass_starved"]
+    assert pending_env.entitlement_store.read_pending_head_status().head_intent_id == "stuck"
+    degraded = [r for r in caplog.records if "github_jit.reconcile.pass_degraded" in r.getMessage()]
+    assert [r.levelno for r in degraded] == [logging.ERROR, logging.ERROR]
+
+
+def test_a_failed_read_takes_the_head_slot_without_a_due_time(pending_env, monkeypatch):
+    from src.github_jit import followup_nudge, reconcile
+
+    monkeypatch.setattr(followup_nudge, "nudge", lambda intent_id, **_kw: True)
+    cap = _small_cap(monkeypatch)
+    pending_env.seed_approval("bad", due=PENDING_NOW - timedelta(minutes=10))
+    for i in range(cap):
+        pending_env.seed_approval(f"good-{i}", due=PENDING_NOW - timedelta(minutes=5, seconds=-i))
+    real = pending_env.authority_store.read_pending
+
+    def read_pending(intent_id):
+        if intent_id == "bad":
+            raise RuntimeError("simulated throttle")
+        return real(intent_id)
+
+    monkeypatch.setattr(pending_env.authority_store, "read_pending", read_pending)
+
+    result = reconcile.reconcile_pending_work(**pending_env.kwargs(now=PENDING_NOW))
+
+    assert result == reconcile.PendingSweepResult(processed=cap, nudged=cap - 1, errors=1)
+    assert pending_env.entitlement_store.read_pending_head_status() is None
+
+
+def test_a_team_list_push_back_does_not_page_here(pending_env, monkeypatch):
+    from src.github_jit import reconcile
+
+    monkeypatch.setenv("SLACK_GATEWAY_FUNCTION_NAME", "cloud-access-bot-slack-boundary")
+    pending_env.seed_team_intent("t1")
+    pending_env.seed_dispatch(
+        "t1", due=PENDING_NOW - timedelta(seconds=1), last_reason="team_unavailable", target_kind="team"
+    )
+
+    result = reconcile.reconcile_pending_work(**pending_env.kwargs(now=PENDING_NOW))
+
+    assert pending_env.delivered_reasons == []
+    assert result == reconcile.PendingSweepResult(processed=1, dispatched=1, nudged=1)
+    assert pending_env.invokes[0] == ("cloud-access-bot-github-authority", None)
+
+
+def test_the_starvation_alert_names_a_team_row(pending_env, monkeypatch):
+    from src.github_jit import followup_nudge, reconcile
+
+    monkeypatch.setattr(followup_nudge, "nudge", lambda intent_id, **_kw: True)
+    cap = _small_cap(monkeypatch)
+    key = pending_env.seed_team_intent("t0")
+    for i in range(cap + 1):
+        pending_env.seed_approval(f"t{i}", due=PENDING_NOW - timedelta(minutes=5, seconds=-i), target_kind="team")
+    alerts: list[dict] = []
+    kwargs = pending_env.kwargs(now=PENDING_NOW) | {"alert": lambda **fields: alerts.append(fields)}
+
+    reconcile.reconcile_pending_work(**kwargs)
+    reconcile.reconcile_pending_work(**kwargs | {"now": PENDING_NOW + timedelta(minutes=5)})
+
+    assert [(a["entitlement_key"], a["grant_id"], a["operator_reason"]) for a in alerts] == [
+        (key, "t0", "github_pending_pass_starved")
+    ]
+
+
+def test_the_handler_builds_a_store_that_reads_team_requests(pending_env, monkeypatch):
+    """Every alert names the request's entitlement, so the sweep's own store
+    must be able to read a team request."""
+    from src import app_github_reconcile
+
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("GITHUB_AUTHORITY_FUNCTION_NAME", "cloud-access-bot-github-authority")
+    key = pending_env.seed_team_intent("t1")
+
+    store = app_github_reconcile._build_pending_clients()["authority_store"]  # noqa: SLF001
+
+    assert store.read_intent_for_action("t1").intent.entitlement_key() == key

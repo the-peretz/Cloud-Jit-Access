@@ -33,12 +33,32 @@
       "grant": false,
       "revocation": false
     },
+    "azure-dev": {
+      "expiry": false,
+      "grant": false,
+      "revocation": false
+    },
+    "azure-primary": {
+      "expiry": false,
+      "grant": false,
+      "revocation": false
+    },
+    "azure-research": {
+      "expiry": false,
+      "grant": false,
+      "revocation": false
+    },
     "gcp": {
       "expiry": false,
       "grant": false,
       "revocation": false
     },
     "github": {
+      "expiry": false,
+      "grant": false,
+      "revocation": false
+    },
+    "github-team": {
       "expiry": false,
       "grant": false,
       "revocation": false

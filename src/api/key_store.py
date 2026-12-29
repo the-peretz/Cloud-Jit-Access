@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 #: would leave every authenticated key principal ``first_party=False`` no
 #: matter what the row said, and the ``config:write`` authoring gate would
 #: refuse every key while the stored records looked correct.
-_PUBLIC_FIELDS = ("key_id", "owner_email", "scopes", "created_at", "last_used", "revoked", "first_party")
+_PUBLIC_FIELDS = ("key_id", "owner_email", "scopes", "created_at", "last_used", "revoked", "first_party", "expires_at")
 
 
 def _utc_now() -> datetime:
@@ -41,7 +41,11 @@ def _utc_now() -> datetime:
 
 def _public(record: dict) -> dict:
     """Strip every secret-derived field. Used on all outbound records."""
-    return {field: record.get(field) for field in _PUBLIC_FIELDS if field in record}
+    public = {field: record.get(field) for field in _PUBLIC_FIELDS if field in record}
+    # Effective expiry, not the stored value: rows minted before the rule carry none.
+    expiry = _api_keys_core.api_key_expires_at(record)
+    public["expires_at"] = expiry.isoformat() if expiry is not None else None
+    return public
 
 
 def create_api_key(owner_email: str, scopes: list[str], created_by: str) -> tuple[dict, str]:
@@ -50,13 +54,14 @@ def create_api_key(owner_email: str, scopes: list[str], created_by: str) -> tupl
         raise ValueError("owner_email must be an email address")
     normalized_scopes = validate_scopes(scopes)
     generated = generate_key()
+    created_at = _utc_now()
     item = {
         "key_id": generated.key_id,
         "hashed_secret": generated.hashed_secret,
         "salt": generated.salt,
         "owner_email": owner_email,
         "scopes": normalized_scopes,
-        "created_at": _utc_now().isoformat(),
+        "created_at": created_at.isoformat(),
         "revoked": False,
         # FIRST-PARTY BY CONSTRUCTION. This function is reached only through
         # POST /v1/api-keys, which is human-admin-only
@@ -68,6 +73,7 @@ def create_api_key(owner_email: str, scopes: list[str], created_by: str) -> tupl
         # READ side still defaults to False.
         "first_party": True,
     }
+    item["expires_at"] = _api_keys_core.api_key_expires_at(item).isoformat()
     _api_keys_core.create_api_key_record(item)
     # Never log or audit the secret -- key_id only.
     logger.info("api key created")
@@ -133,5 +139,8 @@ def authenticate(full_key: str) -> dict | None:
         return None
     if not verify_secret(secret, record.get("salt", ""), record.get("hashed_secret", "")):
         logger.warning("api key secret mismatch")
+        return None
+    if _api_keys_core.api_key_is_expired(record, _utc_now()):
+        logger.warning("api key expired")
         return None
     return _public(record)

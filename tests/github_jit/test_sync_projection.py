@@ -23,7 +23,7 @@ import boto3
 import pytest
 from moto import mock_aws
 
-from src.github_jit.catalog import RepositoryRecord
+from src.github_jit.catalog import RepositoryRecord, SnapshotLayout
 
 DURATIONS = {
     "read": {"maximum_hours": 12, "default_hours": 9},
@@ -106,6 +106,11 @@ TOKEN = "ghs_liveSyncTokenMustNeverBeLogged0002"  # noqa: S105 -- test fixture, 
 NOW = datetime(2026, 9, 22, 12, 0, tzinfo=UTC)
 
 
+def _top(result: dict) -> dict:
+    """The primary-mirroring top-level keys, without the per-org map."""
+    return {key: value for key, value in result.items() if key != "organizations"}
+
+
 class _Context:
     aws_request_id = "sched-projection-1"
 
@@ -171,8 +176,7 @@ def env(monkeypatch):
 
         monkeypatch.setenv("POLICY_AUTHORITY_TABLE", POLICY_TABLE)
         monkeypatch.setenv("GITHUB_CATALOG_TABLE", CATALOG_TABLE)
-        monkeypatch.setenv("GITHUB_ORGANIZATION_ID", ORG_ID)
-        monkeypatch.setenv("GITHUB_ORGANIZATION_LOGIN", ORG_LOGIN)
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", f"{ORG_ID}:{ORG_LOGIN}")
         monkeypatch.setenv("GITHUB_SYNC_BROKER_FUNCTION_NAME", BROKER_FUNCTION)
         monkeypatch.setenv("AWS_REGION", "us-east-1")
 
@@ -180,7 +184,7 @@ def env(monkeypatch):
 
         policy_store = PolicyAuthorityStore(table_name=POLICY_TABLE, region_name="us-east-1")
         policy_store.put(
-            "github_installation",
+            f"github_installation#{ORG_ID}",
             {"organization_id": ORG_ID, "installation_id": INSTALLATION_ID},
             expected_version=None,
             updated_by="admin",
@@ -212,7 +216,7 @@ def _publish_one_writable_repository(catalog_table):
     """Stage + flip a real catalog pointer directly through ``CatalogStore``,
     bypassing the sync handler's own enumeration entirely -- this test is
     about what happens AFTER a catalog is published, not about enumeration."""
-    from src.github_jit.catalog import CatalogStore, RepositoryRecord
+    from src.github_jit.catalog import CatalogStore, RepositoryRecord, SnapshotLayout
 
     store = CatalogStore(table_name=catalog_table, region_name="us-east-1")
     record = RepositoryRecord(
@@ -225,12 +229,13 @@ def _publish_one_writable_repository(catalog_table):
         archived=False,
         writable=True,
     )
-    store.stage_repositories(generation=1, records=[record])
+    layout = SnapshotLayout(ORG_ID)
+    store.stage_repositories(layout=layout, generation=1, records=[record])
     store.publish_pointer(
+        layout=layout,
         kind="CATALOG",
         generation=1,
         item_count=1,
-        organization_id=ORG_ID,
         published_at=NOW,
     )
 
@@ -341,7 +346,7 @@ def test_a_successful_sync_projects_the_published_snapshot_into_account_rows(env
 
     result = lambda_handler({}, _Context())
 
-    assert result == {"outcome": "completed", "catalog": "published", "identity": "published"}
+    assert _top(result) == {"outcome": "completed", "catalog": "published", "identity": "published"}
 
     # NOT boto3.client: _install_handler_seams patches the shared boto3
     # module's .client attribute (it is the same module object everywhere),
@@ -386,7 +391,7 @@ def test_a_projection_failure_does_not_fail_the_sync(env, caplog):
 
     result = lambda_handler({}, _Context())
 
-    assert result == {"outcome": "completed", "catalog": "published", "identity": "published"}, (
+    assert _top(result) == {"outcome": "completed", "catalog": "published", "identity": "published"}, (
         "a projection failure must not fail the sync"
     )
     assert len(calls) == 1, "the writer must actually have been reached with the published repository"
@@ -446,10 +451,10 @@ def _run_projection(env, *, installation_permissions, permissions=None):
     from src.app_github_sync import lambda_handler
 
     result = lambda_handler({}, _Context())
-    assert result == {"outcome": "completed", "catalog": "published", "identity": "published"}
+    assert _top(result) == {"outcome": "completed", "catalog": "published", "identity": "published"}
 
     store = CatalogStore(table_name=CATALOG_TABLE, region_name="us-east-1")
-    catalog_status = store.read_status("CATALOG")
+    catalog_status = store.read_status("CATALOG", layout=SnapshotLayout(ORG_ID))
     assert catalog_status.get("item_count") is not None and int(catalog_status["item_count"]) == 2, (
         "the enumeration itself must be complete: 2 repositories, correctly parsed"
     )
@@ -519,3 +524,121 @@ def test_a_write_lane_scope_with_a_read_only_capability_publishes_nothing(env):
         installation_permissions={"administration": "read"},
     )
     assert rows == [], "a write lane scope must not override a read-only installation capability"
+
+
+# ---------------------------------------------------------------------------
+# Task 6: the projection is the union of every configured org's snapshot
+# ---------------------------------------------------------------------------
+
+PG_ID = "100000002"
+PG_LOGIN = "acme-playground"
+
+
+@pytest.fixture
+def two_org_env(env):
+    policy_store, monkeypatch, accounts_table = env
+    monkeypatch.setenv("GITHUB_ORGANIZATIONS", f"{ORG_ID}:{ORG_LOGIN},{PG_ID}:{PG_LOGIN}")
+    policy_store.put(
+        f"github_installation#{PG_ID}",
+        {"organization_id": PG_ID, "installation_id": "99100200"},
+        expected_version=None,
+        updated_by="admin",
+        now=NOW,
+    )
+    _seed_duration_catalog(policy_store)
+    return policy_store, monkeypatch, accounts_table
+
+
+def _publish_repo(organization_id, login, repository_id, *, layout=None, item_count=1):
+    from src.github_jit.catalog import CatalogStore, RepositoryRecord
+
+    store = CatalogStore(table_name=CATALOG_TABLE, region_name="us-east-1")
+    layout = layout or SnapshotLayout(organization_id)
+    record = RepositoryRecord(
+        repository_id=repository_id,
+        node_id="n",
+        name=f"repo-{repository_id}",
+        organization_id=organization_id,
+        organization_login=login,
+        private=True,
+        archived=False,
+        writable=True,
+    )
+    store.stage_repositories(layout=layout, generation=1, records=[record])
+    store.publish_pointer(layout=layout, kind="CATALOG", generation=1, item_count=item_count, published_at=NOW)
+
+
+def _run(monkeypatch):
+    from src.github_jit.catalog import CatalogSyncOutcome
+
+    _install_handler_seams(monkeypatch, _FakeLambdaClient(_issued()), catalog_outcome=CatalogSyncOutcome.PUBLISHED)
+    from src.app_github_sync import lambda_handler
+
+    return lambda_handler({}, _Context())
+
+
+def _github_rows(accounts_table):
+    accounts = boto3.resource("dynamodb", region_name="us-east-1").Table(accounts_table)
+    return accounts.query(
+        IndexName="cloud_provider-index",
+        KeyConditionExpression=boto3.dynamodb.conditions.Key("cloud_provider").eq("github"),
+    )["Items"]
+
+
+def test_the_projection_is_the_union_of_every_published_org(two_org_env):
+    _policy_store, monkeypatch, accounts_table = two_org_env
+    _publish_repo(ORG_ID, ORG_LOGIN, "1000000001")
+    _publish_repo(PG_ID, PG_LOGIN, "2000000002")
+
+    result = _run(monkeypatch)
+
+    assert result["outcome"] == "completed"
+    names = sorted(row["account_name"] for row in _github_rows(accounts_table))
+    assert names == sorted([f"{ORG_LOGIN}/repo-1000000001", f"{PG_LOGIN}/repo-2000000002"])
+
+
+def test_a_never_published_org_contributes_nothing_and_does_not_block(two_org_env):
+    """The primary is published, the second org has nothing yet. The replace
+    still runs, with the primary's rows."""
+    _policy_store, monkeypatch, accounts_table = two_org_env
+    _publish_repo(ORG_ID, ORG_LOGIN, "1000000001")
+
+    _run(monkeypatch)
+
+    names = [row["account_name"] for row in _github_rows(accounts_table)]
+    assert names == [f"{ORG_LOGIN}/repo-1000000001"]
+
+
+def test_a_legacy_only_org_contributes_nothing(two_org_env):
+    """Contract release 1: the retired single-org pointer is not a published
+    snapshot, so an org that has only it contributes no rows."""
+    _policy_store, monkeypatch, accounts_table = two_org_env
+    _publish_repo(ORG_ID, ORG_LOGIN, "1000000001", layout=SnapshotLayout(ORG_ID, legacy=True))
+    _publish_repo(PG_ID, PG_LOGIN, "2000000002")
+
+    _run(monkeypatch)
+
+    names = [row["account_name"] for row in _github_rows(accounts_table)]
+    assert names == [f"{PG_LOGIN}/repo-2000000002"]
+
+
+def test_an_unreadable_published_org_skips_the_projection_replace(two_org_env, caplog):
+    """The playground pointer claims 3 rows and the generation holds 1: the
+    replace must NOT run, or the playground's rows would be wiped."""
+    _policy_store, monkeypatch, accounts_table = two_org_env
+    _publish_repo(ORG_ID, ORG_LOGIN, "1000000001")
+    _publish_repo(PG_ID, PG_LOGIN, "2000000002", item_count=3)
+    calls: list = []
+    monkeypatch.setattr("src.services.dynamo.replace_provider_accounts", lambda *a, **k: calls.append(a))
+    caplog.set_level(logging.INFO)
+
+    result = _run(monkeypatch)
+
+    assert result["outcome"] == "completed", "a skipped projection never fails the sync"
+    assert calls == []
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        message.startswith(f"github_jit.sync.accounts_projection_skipped organization={PG_ID} ")
+        and "exception_class=SnapshotIncomplete" in message
+        for message in messages
+    ), messages

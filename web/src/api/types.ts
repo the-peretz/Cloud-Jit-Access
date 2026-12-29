@@ -19,6 +19,8 @@ export const KNOWN_PROVIDERS = {
 } as const;
 
 export interface ProviderInfo {
+  group?: string | null;
+  group_label?: string | null;
   id: string;
   display_name: string;
   family: string;
@@ -338,8 +340,17 @@ export interface Role {
   duration_hours: number | null;
 }
 
-/** A Settings area a console role can grant (`src/security/console_roles.py`). */
-export type ConsoleArea = "api_keys" | "rules" | "scim_tokens" | "account_sync";
+/**
+ * An area a console role can grant (`src/security/console_permissions.py`): the
+ * four Settings areas, then the four admin pages.
+ */
+export type SettingsArea = "api_keys" | "rules" | "scim_tokens" | "account_sync";
+export type ConsoleArea =
+  | SettingsArea
+  | "audit"
+  | "workflows"
+  | "requests"
+  | "sandboxes";
 export type ConsoleLevel = "none" | "read" | "edit";
 
 /** `schemas.py` Identity — three fields; `claims` is deliberately withheld. */
@@ -354,9 +365,9 @@ export interface Me {
    */
   sandbox?: { visible: boolean; accepting: boolean };
   /**
-   * Area -> level for the Settings page. Every area is present and a full admin
-   * is `edit` everywhere. Absent on a server that predates console roles, so
-   * read it through `levelFor`, never directly.
+   * Area -> level. Every area is present and a full admin is `edit` everywhere.
+   * Absent on a server that predates console roles, and an older server omits
+   * the page areas, so read it through `levelFor`, never directly.
    */
   permissions?: Partial<Record<ConsoleArea, ConsoleLevel>>;
 }
@@ -380,15 +391,19 @@ export interface ConsoleRolesDocument {
 
 /**
  * `routers/api_keys.py` ApiKeyRecord — `GET /v1/api-keys` items. `last_used` is
- * nullable (a freshly-minted key has never been used); `revoked` is a bool, not
- * a status string — there is no separate "expired" state for a key.
+ * omitted by the boundary when a key has never been used (null is tolerated
+ * too); `revoked` is a bool, not a status string. Expiry is derived, never
+ * stored as a status: every key expires 90 days after creation (`expires_at`),
+ * and a record with no `expires_at` is treated as expired (fail closed).
  */
 export interface ApiKey {
   key_id: string;
   owner_email: string;
   scopes: string[];
   created_at: string;
-  last_used: string | null;
+  last_used?: string | null;
+  /** ISO timestamp the key stops authenticating; absent means expired. */
+  expires_at?: string | null;
   revoked: boolean;
   /** Who minted the key; absent on a server that predates console roles. */
   created_by?: string | null;
@@ -406,6 +421,7 @@ export interface ApiKeyCreated {
   owner_email: string;
   scopes: string[];
   created_at: string;
+  expires_at?: string | null;
   api_key: string;
 }
 
@@ -490,6 +506,7 @@ export interface Rule {
    * write `agent_initiated: null` explicitly.
    */
   agent_initiated?: boolean | null;
+  azure_max_hours?: number | null;
 }
 
 /**
@@ -528,6 +545,7 @@ export interface RuleWrite {
   enabled: boolean;
   /** Same tri-state contract as `Rule.agent_initiated` — see its docblock. */
   agent_initiated?: boolean | null;
+  azure_max_hours?: number | null;
 }
 
 /**
@@ -585,9 +603,8 @@ export interface AdminPermission {
  * NOTE WHAT IS ABSENT: there is no secret field of any kind. The model is an
  * explicit allowlist server-side rather than a passthrough of the stored row,
  * so a leaky record cannot serialize its way out through GET. `last_used` is
- * `null` on every real record today (Task 5 deliberately skipped
- * `touch_last_used` for SCIM tokens so the provisioning hot path pays no write
- * for telemetry).
+ * recorded by the boundary at most hourly on authenticated SCIM requests, so
+ * it can lag real use by up to an hour; `null` means never used.
  */
 export interface ScimToken {
   token_id: string;
@@ -769,6 +786,7 @@ export interface ApiErrorBody {
 export const API_ERROR_CODES = [
   "unauthorized", // 401 — auth.py
   "not_authorized", // 403 — core NotAuthorized / app.py
+  "self_approval", // 403 — core approvals: a role holder approving their own request
   "not_found", // 404 — core NotFound / app.py
   "method_not_allowed", // 405 — app.py
   "missing_idempotency_key", // 400 — routers/requests.py (Phase 4: POST /v1/requests)
@@ -788,3 +806,194 @@ export const API_ERROR_CODES = [
 ] as const;
 
 export type ApiErrorCode = (typeof API_ERROR_CODES)[number];
+
+/**
+ * `GET /v1/github/identity` (`app_identity_boundary._web_github_identity`).
+ *
+ * `web_requests_enabled: false` and any non-2xx answer both mean "the console
+ * cannot submit GitHub requests right now"; the dialog then keeps its
+ * presentation-only panel.
+ */
+export interface GitHubIdentityOrganization {
+  organization_id: string;
+  organization_login: string;
+  github_login: string | null;
+  github_user_id: string | null;
+  /** A stable machine code, set exactly when `github_login` is null. */
+  unresolved_reason: string | null;
+}
+
+export interface GitHubIdentity {
+  web_requests_enabled: boolean;
+  /** Present, and true, only while team requests are on for this person. */
+  teams_enabled?: boolean;
+  organizations: GitHubIdentityOrganization[];
+}
+
+/** One row of `GET /v1/github/repositories` (`web_github.repository_payload`). */
+export interface GitHubRepository {
+  repository_id: string;
+  node_id: string;
+  /** The catalog-verified `owner/name`. */
+  name: string;
+  organization_id: string;
+  organization_login: string;
+  private: boolean;
+  archived: boolean;
+  writable: boolean;
+}
+
+export interface GitHubRepositories {
+  items: GitHubRepository[];
+  generation: number | string;
+  organization_id: string;
+  published_at: string;
+  /** Present only when more than one organization is configured. */
+  organizations?: {
+    organization_id: string;
+    organization_login: string;
+    generation: number | string;
+    published_at: string;
+  }[];
+}
+
+/** One row of `GET /v1/github/teams`. */
+export interface GitHubTeam {
+  team_id: string;
+  name: string;
+  slug: string;
+  /** The end of the person's temporary membership in this team, when they have one. It may be past. */
+  temporary_until: string | null;
+}
+
+export interface GitHubTeams {
+  /** The only organization that takes team requests. */
+  organization_id: string;
+  teams: GitHubTeam[];
+  published_at: string;
+}
+
+/** One row of `GET /v1/github/team-catalog`, for the rule editor. Blocked teams are included, hidden ones are not. */
+export interface GitHubCatalogTeam {
+  team_id: string;
+  name: string;
+  slug: string;
+  blocked: boolean;
+}
+
+export interface GitHubTeamCatalog {
+  teams: GitHubCatalogTeam[];
+  published_at: string;
+}
+
+export type GitHubRole = "read" | "triage" | "write" | "maintain" | "admin";
+
+export type GitHubGrantMode = "temporary" | "permanent";
+
+/** `POST /v1/github/requests` body. The requester is the session's, never a field. */
+export interface CreateGitHubRequestBody {
+  organization_id: string;
+  repository_id: string;
+  role: GitHubRole;
+  justification: string;
+  /** The GitHub account the console displayed; the server refuses if it resolves differently now. */
+  shown_github_user_id: string;
+  shown_github_login: string;
+  /** Omitted (never null) for the role default. */
+  requested_duration_hours?: number;
+}
+
+/** `POST /v1/github/requests` body for a team. The server refuses any repository field in it. */
+export interface CreateGitHubTeamRequestBody {
+  organization_id: string;
+  target_kind: "team";
+  team_id: string;
+  grant_mode: GitHubGrantMode;
+  justification: string;
+  shown_github_user_id: string;
+  shown_github_login: string;
+  /** Only for a temporary membership. */
+  duration_hours?: number;
+}
+
+/** 201 on create, 200 on an idempotent replay. */
+export type GitHubRequestCreated = GitHubRepositoryRequestCreated | GitHubTeamRequestCreated;
+
+export interface GitHubRepositoryRequestCreated {
+  /** The server omits it for a repository. */
+  target_kind?: "repository";
+  request_id: string;
+  status: string;
+  route: string;
+  organization_id: string;
+  organization_login: string | null;
+  repository_id: string;
+  repository_name: string | null;
+  role: string;
+  github_login: string | null;
+  requested_duration_hours: number | null;
+  approved_duration_hours: number | null;
+  replayed: boolean;
+}
+
+export interface GitHubTeamRequestCreated {
+  target_kind: "team";
+  request_id: string;
+  status: string;
+  route: string;
+  organization_id: string;
+  organization_login: string | null;
+  team_id: string;
+  team_name: string | null;
+  grant_mode: GitHubGrantMode;
+  github_login: string | null;
+  requested_duration_hours: number | null;
+  approved_duration_hours: number | null;
+  replayed: boolean;
+}
+
+/** One row of `GET /v1/github/requests`, told apart by `target_kind`. */
+export type MyGitHubRequest = MyGitHubRepositoryRequest | MyGitHubTeamRequest;
+
+/** A team membership row (`github_my_requests.MyTeamRequest`). */
+export interface MyGitHubTeamRequest {
+  target_kind: "team";
+  request_id: string;
+  organization_id: string;
+  organization_login: string | null;
+  team_id: string;
+  team_name: string | null;
+  grant_mode: GitHubGrantMode;
+  status: string;
+  status_reason: string | null;
+  source: string;
+  requested_at: string;
+  requested_duration_hours: number | null;
+  approved_duration_hours: number | null;
+  /** Set only while a temporary membership is live. */
+  expires_at: string | null;
+}
+
+/** A repository row (`github_my_requests.MyRequest`). */
+export interface MyGitHubRepositoryRequest {
+  target_kind?: "repository";
+  request_id: string;
+  organization_id: string;
+  organization_login: string | null;
+  repository_id: string;
+  repository_name: string | null;
+  role: string;
+  status: string;
+  status_reason: string | null;
+  source: string;
+  requested_at: string;
+  requested_duration_hours: number;
+  approved_duration_hours: number | null;
+  expires_at: string | null;
+}
+
+export interface MyGitHubRequestsPage {
+  requests: MyGitHubRequest[];
+  count: number;
+  truncated: boolean;
+}

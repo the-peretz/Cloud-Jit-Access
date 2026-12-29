@@ -39,13 +39,13 @@ afterEach(() => {
   server.resetHandlers();
   // `identity` is MODULE state in handlers.ts, not a handler override —
   // resetHandlers() does NOT restore it. Leaving it admin would silently grant
-  // every later test in this process an admin view of an admin-only page.
+  // every later test in this process an admin view of a gated page.
   setMockIdentity(ME_USER);
 });
 afterAll(() => server.close());
 
 /**
- * `/v1/audit` is ADMIN-ONLY and requires an explicit inclusive range.
+ * `/v1/audit` is gated and requires an explicit inclusive range.
  *
  * The range is PINNED rather than defaulted: the default `lastNDays(7)` is
  * computed from the real clock, so a window covering the fixtures today becomes
@@ -103,8 +103,8 @@ function serveEndedOnPageOne() {
  */
 /**
  * NOTE FOR MERGES: each page's `filterLabels` is the ADMIN field set. The
- * Requester/User filter is admin-only (`requester=` is honored by the API for
- * admins and discarded otherwise), so the label test below calls
+ * Requester/User filter needs to see all rows (`requester=` is honored for
+ * admins and `requests` viewers, discarded otherwise), so the label test below calls
  * `setMockIdentity(ME_ADMIN)` before rendering. If you edit these lists and
  * the count assertion `controls.length === filterLabels.length` starts
  * failing, check the identity the test renders under before assuming the
@@ -330,8 +330,8 @@ describe("accessibility invariants", () => {
       "%s associates a label with every filter control",
       async (_n, page) => {
         // The enumerated `filterLabels` are the ADMIN field sets: the
-        // Requester/User filter is admin-only, because `requester=` is honored
-        // by the API for admins and discarded for everyone else
+        // Requester/User filter needs to see all rows, because `requester=` is
+        // honored for admins and `requests` viewers and discarded otherwise
         // (pages/__tests__/requesterFilter.test.tsx). Rendering as an admin
         // keeps this asserting the WIDEST set of controls -- the strongest
         // version of "nothing labelled is left over" below -- rather than

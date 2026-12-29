@@ -52,6 +52,19 @@ def _actions(change: dict) -> list[str]:
     return list(change.get("change", {}).get("actions") or [])
 
 
+def list_imports(plan: dict) -> list[str]:
+    """Addresses the plan adopts into state (`importing` on a resource change).
+
+    Informational only: an import never fails the gate, so it is listed and
+    kept out of `evaluate()`.
+    """
+    return [
+        change.get("address", "?")
+        for change in plan.get("resource_changes") or []
+        if change.get("mode", "managed") == "managed" and (change.get("change") or {}).get("importing")
+    ]
+
+
 def _is_destroy_or_replace(change: dict) -> bool:
     actions = _actions(change)
     return "delete" in actions
@@ -169,6 +182,10 @@ GITHUB_WORKERS = frozenset(
         "broker_grant",
         "broker_revoke",
         "broker_sync",
+        "team_broker_grant",
+        "team_broker_revoke",
+        "team_grant_worker",
+        "team_revoke_worker",
     )
 )
 
@@ -377,22 +394,79 @@ def _rule_pc_on_alias(plan: dict, legacy_pc_on_alias: str) -> list[Violation]:
     return found
 
 
-def _statements(policy_json: str | None) -> set[str]:
-    """The statement set of an IAM policy document, order-insensitive.
+def _as_list(value) -> list:
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
 
-    Compared as canonicalised JSON strings: reordering statements is not a
-    shrink, and a set of dicts is not hashable.
+
+def _is_permissive(statement: dict) -> bool:
+    """Allow + Action + Resource: adding atoms can only add access."""
+    return (
+        statement.get("Effect") == "Allow"
+        and "Action" in statement
+        and "Resource" in statement
+        and "NotAction" not in statement
+        and "NotResource" not in statement
+    )
+
+
+def _statement_atoms(statement: dict) -> set[str]:
+    """One canonical JSON atom per (Effect, Action entry, Resource entry),
+    carrying the statement's Condition and Principal. Permissive statements only.
+
+    Widening a Resource list, adding an Action or splitting a statement keeps
+    every old atom, so it is not a removal. Deliberately NO wildcard
+    subsumption: '*' replaced by a specific ARN removes the '*' atom, which is
+    the conservative reading. Case is not normalised for the same reason.
+    """
+    effect = statement.get("Effect")
+    condition = statement.get("Condition")
+    principal = {k: statement[k] for k in ("Principal", "NotPrincipal") if k in statement}
+    return {
+        json.dumps(
+            {
+                "Effect": effect,
+                "Action": action,
+                "Resource": resource,
+                "Condition": condition,
+                "Principal": principal,
+            },
+            sort_keys=True,
+        )
+        for action in _as_list(statement.get("Action"))
+        for resource in _as_list(statement.get("Resource"))
+    }
+
+
+def _policy_parts(policy_json: str | None) -> tuple[set[str], set[str]]:
+    """(permissive atoms, restrictive whole statements) of an IAM policy document.
+
+    Restrictive statements (Deny, or any NotAction/NotResource, or an unknown
+    Effect) invert the meaning of "more entries": adding an Action to a Deny
+    or an entry to NotAction narrows access. They are therefore compared as
+    whole canonical statements (Sid ignored), in both directions.
+    An unparseable document yields empty sets (no removal, as before).
     """
     if not policy_json:
-        return set()
+        return set(), set()
     try:
         document = json.loads(policy_json)
     except (TypeError, ValueError):
-        return set()
+        return set(), set()
     statements = document.get("Statement") or []
     if isinstance(statements, dict):
         statements = [statements]
-    return {json.dumps(s, sort_keys=True) for s in statements}
+    atoms: set[str] = set()
+    restrictive: set[str] = set()
+    for statement in statements:
+        if not isinstance(statement, dict):
+            continue
+        if _is_permissive(statement):
+            atoms |= _statement_atoms(statement)
+        else:
+            restrictive.add(json.dumps({k: v for k, v in statement.items() if k != "Sid"}, sort_keys=True))
+    return atoms, restrictive
 
 
 def _rule_expand_contract(plan: dict) -> list[Violation]:
@@ -450,17 +524,34 @@ def _rule_expand_contract(plan: dict) -> list[Violation]:
 
         if _is_unknown(change, "policy"):
             continue
-        before = _statements((change.get("change", {}).get("before") or {}).get("policy"))
-        after = _statements((change.get("change", {}).get("after") or {}).get("policy"))
-        removed = before - after
+        before_atoms, before_restrictive = _policy_parts((change.get("change", {}).get("before") or {}).get("policy"))
+        after_atoms, after_restrictive = _policy_parts((change.get("change", {}).get("after") or {}).get("policy"))
+        tail = (
+            " in the same plan as an image_digest change; ship the removal in its own "
+            "infrastructure-only release, after every version that needed it has left the "
+            "three-version retention window"
+        )
+        removed = before_atoms - after_atoms
         if removed:
+            found.append(Violation("expand_contract", address, f"removes {sorted(removed)}{tail}"))
+        removed_restrictive = before_restrictive - after_restrictive
+        if removed_restrictive:
             found.append(
                 Violation(
                     "expand_contract",
                     address,
-                    f"removes {sorted(removed)} in the same plan as an image_digest change; "
-                    "ship the removal in its own infrastructure-only release, after every "
-                    "version that needed it has left the three-version retention window",
+                    f"removes restrictive statement(s) {sorted(removed_restrictive)} (changing a Deny/NotAction/"
+                    f"NotResource statement is compared whole){tail}",
+                )
+            )
+        added_restrictive = after_restrictive - before_restrictive
+        if added_restrictive:
+            found.append(
+                Violation(
+                    "expand_contract",
+                    address,
+                    f"adds restrictive statement(s) {sorted(added_restrictive)} (a Deny/NotAction/NotResource "
+                    f"statement narrows access){tail}",
                 )
             )
     return found
@@ -545,6 +636,8 @@ def main(argv: list[str] | None = None) -> int:
         # VISIBLE, not silent: an exemption nobody sees is the warn-mode
         # problem again (P3-R27, Task 10 review I2).
         print(f"exempt: {address} ({reason})")
+    for address in list_imports(plan):
+        print(f"import: {address}")
     if blocking:
         print(f"\n{len(blocking)} plan-policy violation(s). Review the blocked resources before applying.")
         return 1

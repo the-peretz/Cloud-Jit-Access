@@ -19,15 +19,19 @@ Two invariants dominate the file:
    corrupt-item case.
 """
 
+import dataclasses
 from datetime import UTC, datetime, timedelta
 
 import boto3
 import pytest
 from moto import mock_aws
+from src.github_jit import authority_store as authority_store_module
 from src.github_jit.authority_store import (
     AuthorityStore,
+    AuthorityStoreError,
     IntentCancelled,
     IntentConflict,
+    UnsupportedTargetKind,
 )
 from src.github_jit.entitlement_store import (
     BaselineConflict,
@@ -169,6 +173,18 @@ def dynamodb():
             AttributeDefinitions=[
                 {"AttributeName": "pk", "AttributeType": "S"},
                 {"AttributeName": "sk", "AttributeType": "S"},
+                {"AttributeName": "identity_github_user_id", "AttributeType": "S"},
+                {"AttributeName": "requested_at", "AttributeType": "S"},
+            ],
+            GlobalSecondaryIndexes=[
+                {
+                    "IndexName": "github-subject-index",
+                    "KeySchema": [
+                        {"AttributeName": "identity_github_user_id", "KeyType": "HASH"},
+                        {"AttributeName": "requested_at", "KeyType": "RANGE"},
+                    ],
+                    "Projection": {"ProjectionType": "KEYS_ONLY"},
+                }
             ],
         )
         client.create_table(
@@ -219,6 +235,32 @@ def entitlements(dynamodb):
 # ---------------------------------------------------------------------------
 
 
+def _saved(authority, intent_id: str, user: str, hours: float) -> None:
+    identity = _identity(actor_id=f"actor-{user}", github_user_id=user)
+    intent = dataclasses.replace(_intent(intent_id, identity=identity), requested_at=_aware(hours))
+    authority.save_intent(intent, now=NOW)
+
+
+def test_query_subject_intent_ids_returns_newest_first(authority):
+    _saved(authority, "i-old", "101", -3)
+    _saved(authority, "i-new", "101", -1)
+    _saved(authority, "i-mid", "101", -2)
+    _saved(authority, "i-other", "202", -1)
+
+    rows = authority.query_subject_intent_ids("101", limit=10)
+
+    assert [intent_id for intent_id, _ in rows] == ["i-new", "i-mid", "i-old"]
+    assert [requested_at for _, requested_at in rows] == sorted((r for _, r in rows), reverse=True)
+    assert authority.query_subject_intent_ids("202", limit=10)[0][0] == "i-other"
+    assert len(authority.query_subject_intent_ids("101", limit=2)) == 2
+
+
+@pytest.mark.parametrize("limit", [0, 51, -1])
+def test_query_subject_intent_ids_bounds_limit(authority, limit):
+    with pytest.raises(ValueError):
+        authority.query_subject_intent_ids("101", limit=limit)
+
+
 def test_an_intent_round_trips_with_every_field_intact(authority):
     intent = _intent()
     authority.save_intent(intent, now=NOW)
@@ -227,6 +269,74 @@ def test_an_intent_round_trips_with_every_field_intact(authority):
 
     assert loaded.intent == intent
     assert loaded.cancelled_at is None
+
+
+def test_a_repository_intent_is_stored_without_a_target_kind(authority):
+    item = authority._intent_item(_intent(), now=NOW)
+    assert set(item) == {
+        "pk",
+        "sk",
+        "intent_id",
+        "actor_id",
+        "organization_id",
+        "repository_id",
+        "role",
+        "requested_duration_hours",
+        "justification",
+        "requested_at",
+        "entitlement_key",
+        "identity_actor_id",
+        "identity_github_user_id",
+        "identity_github_login",
+        "identity_evidence_ref",
+        "created_at",
+    }
+
+
+def _update_intent_row(authority, expression: str, values: dict) -> None:
+    authority._table.update_item(
+        Key={"pk": "INTENT#intent-1", "sk": authority_store_module._INTENT_SK},
+        UpdateExpression=expression,
+        ExpressionAttributeValues=values,
+    )
+
+
+@pytest.mark.parametrize("kind", ["team", "future", ""])
+def test_an_intent_of_another_kind_is_never_read_as_a_repository(authority, kind):
+    authority.save_intent(_intent(), now=NOW)
+    # Repository fields are left in place on purpose: the kind alone must decide.
+    _update_intent_row(authority, "SET target_kind = :kind", {":kind": kind})
+    with pytest.raises(UnsupportedTargetKind) as refused:
+        authority.read_intent_for_action("intent-1")
+    assert refused.value.intent_id == "intent-1"
+
+
+@pytest.mark.parametrize(("stored", "reported"), [("team", "team"), ("future", "future"), ("", "invalid")])
+def test_the_refusal_names_the_kind_it_refused(authority, stored, reported):
+    authority.save_intent(_intent(), now=NOW)
+    _update_intent_row(authority, "SET target_kind = :kind", {":kind": stored})
+    with pytest.raises(UnsupportedTargetKind) as refused:
+        authority.read_intent_for_action("intent-1")
+    assert refused.value.target_kind == reported
+    assert isinstance(refused.value, AuthorityStoreError)
+
+
+def test_the_kind_is_checked_before_any_repository_field(authority):
+    authority.save_intent(_intent(), now=NOW)
+    authority._table.update_item(
+        Key={"pk": "INTENT#intent-1", "sk": authority_store_module._INTENT_SK},
+        UpdateExpression="SET target_kind = :kind REMOVE repository_id, #role",
+        ExpressionAttributeNames={"#role": "role"},
+        ExpressionAttributeValues={":kind": "team"},
+    )
+    with pytest.raises(UnsupportedTargetKind):
+        authority.read_intent_for_action("intent-1")
+
+
+def test_an_intent_explicitly_marked_repository_reads_normally(authority):
+    authority.save_intent(_intent(), now=NOW)
+    _update_intent_row(authority, "SET target_kind = :kind", {":kind": "repository"})
+    assert authority.read_intent_for_action("intent-1").intent == _intent()
 
 
 def test_read_for_action_uses_a_strongly_consistent_read(authority, monkeypatch):
@@ -1686,6 +1796,59 @@ def test_scan_in_flight_operation_keys_follows_last_evaluated_key_past_an_empty_
     assert entitlements.scan_in_flight_operation_keys() == ["org-1/repo-1/gh-1"]
     assert len(calls) == 2, "an EMPTY page with a LastEvaluatedKey is normal for a filtered Scan: keep going"
     assert calls[1]["ExclusiveStartKey"] == {"pk": "x", "sk": "y"}
+
+
+def _scan_pages(entitlements, monkeypatch, pages, clock):
+    calls = []
+
+    def _fake_scan(**kwargs):
+        calls.append(kwargs)
+        clock["now"] += 10.0
+        return pages[len(calls) - 1]
+
+    entitlements._table.scan = _fake_scan
+    monkeypatch.setattr("src.github_jit.entitlement_store.time.monotonic", lambda: clock["now"])
+    return calls
+
+
+def test_the_in_flight_scan_logs_pages_scanned_and_matched(entitlements, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="src.github_jit.entitlement_store")
+    pages = [
+        {"Items": [{"entitlement_key": "a"}], "ScannedCount": 1000, "LastEvaluatedKey": {"pk": "x", "sk": "y"}},
+        {"Items": [], "ScannedCount": 500},
+    ]
+    _scan_pages(entitlements, monkeypatch, pages, {"now": 100.0})
+
+    assert entitlements.scan_in_flight_operation_keys() == ["a"]
+
+    lines = [r.getMessage() for r in caplog.records if "in_flight_scan" in r.getMessage()]
+    assert lines == ["github_jit.reconcile.in_flight_scan pages=2 scanned=1500 matched=1 seconds=20.0"]
+
+
+def test_a_slow_in_flight_scan_logs_scan_slow(entitlements, monkeypatch, caplog):
+    from src.github_jit import entitlement_store
+
+    caplog.set_level("INFO", logger="src.github_jit.entitlement_store")
+    assert entitlement_store.IN_FLIGHT_SCAN_SLOW_SECONDS == 60.0
+    pages = [{"Items": [], "ScannedCount": 10, "LastEvaluatedKey": {"pk": "x", "sk": "y"}} for _ in range(5)] + [
+        {"Items": [], "ScannedCount": 10}
+    ]
+    _scan_pages(entitlements, monkeypatch, pages, {"now": 0.0})
+
+    entitlements.scan_in_flight_operation_keys()
+
+    slow = [r for r in caplog.records if "in_flight_scan_slow" in r.getMessage()]
+    assert len(slow) == 1 and slow[0].levelname == "WARNING"
+    assert "pages=6 scanned=60 matched=0 seconds=60.0" in slow[0].getMessage()
+
+
+def test_a_fast_in_flight_scan_logs_no_slow_warning(entitlements, monkeypatch, caplog):
+    caplog.set_level("INFO", logger="src.github_jit.entitlement_store")
+    _scan_pages(entitlements, monkeypatch, [{"Items": [], "ScannedCount": 3}], {"now": 0.0})
+
+    entitlements.scan_in_flight_operation_keys()
+
+    assert not any("in_flight_scan_slow" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize(

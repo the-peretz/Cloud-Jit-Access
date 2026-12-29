@@ -9,7 +9,10 @@ import { TargetCell } from "../components/TargetCell";
 import { EmptyState } from "../components/EmptyState";
 import { ErrorState } from "../components/ErrorState";
 import { LoadMoreButton } from "../components/LoadMoreButton";
+import type { GitHubRequestCreated } from "../api/types";
+import { githubStatusLabel } from "../lib/githubDisplay";
 import { NewRequestDialog } from "../components/NewRequestDialog";
+import { MyGitHubRequests } from "../components/MyGitHubRequests";
 import { ApprovalActions } from "../components/ApprovalActions";
 import { Button } from "../components/ui/button";
 import { Skeleton } from "../components/ui/skeleton";
@@ -28,6 +31,7 @@ import type { Provider, RequestRecord } from "../api/types";
 import { formatDateTime, formatRelative } from "../lib/time";
 import { PROVIDER_OPTIONS, STATUS_OPTIONS, filtersFromSearchParams, providerOptions } from "../lib/searchParams";
 import { useProviders } from "../hooks/useProviders";
+import { canView } from "../lib/consolePermissions";
 
 const DASH = "—";
 
@@ -36,27 +40,28 @@ const COLUMN_COUNT = 9;
 
 /**
  * List of access requests, with a "New request" entry point (Task 9) and
- * inline admin Approve/Deny (Task 10). `ApprovalActions` renders nothing for
- * a non-admin — the API is the real authority (403), this is UX only.
+ * inline Approve/Deny (Task 10). `ApprovalActions` renders nothing for anyone
+ * but admins and `requests` editors — the API is the real authority (403).
  */
 export function RequestsPage() {
-  // Identity gates the admin-only "Requester" filter below. `ApprovalActions`
+  // Identity gates the "Requester" filter below, for admins and `requests` viewers. `ApprovalActions`
   // runs its own `useMe()` per row rather than taking a prop; both share one
   // cached ["me"] query, so this adds no request.
   const me = useMe();
-  const isAdmin = me.data?.is_admin ?? false;
+  const seesAll = canView(me.data, "requests");
   const providers = useProviders();
   const providerFilterOptions = providers.data ? providerOptions(providers.data.items) : PROVIDER_OPTIONS;
   const [searchParams, setSearchParams] = useSearchParams();
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [newRequestOpen, setNewRequestOpen] = useState(false);
+  const [githubCreated, setGithubCreated] = useState<GitHubRequestCreated | null>(null);
 
   // The URL is the source of truth; the query key derives from it, so a filter
   // edit starts a fresh query rather than replaying a token minted under the
   // old filters (which would be 400 invalid_next_token).
   const filters = useMemo(
-    () => filtersFromSearchParams(searchParams, { isAdmin, providers: providers.data?.items.map((item) => item.id) }),
-    [searchParams, isAdmin, providers.data],
+    () => filtersFromSearchParams(searchParams, { seesAll, providers: providers.data?.items.map((item) => item.id) }),
+    [searchParams, seesAll, providers.data],
   );
   // Feature 3: this is the estate-wide admin/operator view of in-flight
   // requests, so it opts into auto-poll (queries.ts pollWhileNonTerminal).
@@ -101,13 +106,12 @@ export function RequestsPage() {
       value: filters.provider ?? "",
       options: providerFilterOptions,
     },
-    // ADMIN-ONLY, on the same UI-only footing as ApprovalActions: `requester=`
-    // is honored for admins and DISCARDED for everyone else, whose scope the
-    // API forces to their own address (routers/requests.py `list_requests`).
-    // Shown to a non-admin it is a control that silently does nothing — type a
+    // Only for someone who sees everyone's rows: `requester=` is honored for
+    // them and DISCARDED for everyone else, whose scope the API forces to their
+    // own address (routers/requests.py `list_requests`). Shown to anyone else it is a control that silently does nothing — type a
     // colleague's address and your own rows come back. Fails CLOSED while
     // `useMe()` is pending, so an unresolved identity never flashes it.
-    ...(isAdmin
+    ...(seesAll
       ? ([
           {
             name: "requester",
@@ -154,7 +158,7 @@ export function RequestsPage() {
       <PageHeader
         eyebrow="Requests"
         title="Requests"
-        description="Every access request across providers. Admins can approve or deny inline."
+        description="Every access request across providers. Admins and request editors can approve or deny inline."
         actions={<Button onClick={() => setNewRequestOpen(true)}>New request</Button>}
       />
       {/* Unmounted entirely while closed, not merely hidden via `open={false}`:
@@ -163,8 +167,34 @@ export function RequestsPage() {
           opened. `NewRequestDialog`'s internal `if (!open) return null` stays
           as belt-and-braces for any caller that mounts it unconditionally. */}
       {newRequestOpen && (
-        <NewRequestDialog open={newRequestOpen} onOpenChange={setNewRequestOpen} />
+        <NewRequestDialog
+          open={newRequestOpen}
+          onOpenChange={setNewRequestOpen}
+          onGitHubCreated={setGithubCreated}
+        />
       )}
+      {githubCreated && (
+        <div
+          role="status"
+          data-testid="github-request-created"
+          className="mb-4 flex items-start justify-between gap-3 rounded-lg border border-border-subtle bg-surface-raised px-3 py-2 text-sm text-ink"
+        >
+          <span>
+            {githubCreated.target_kind === "team" ? (
+              <>GitHub request to join the team {githubCreated.team_name ?? githubCreated.team_id} is </>
+            ) : (
+              <>
+                GitHub request for {githubCreated.repository_name ?? "the repository"} ({githubCreated.role}) is{" "}
+              </>
+            )}
+            <strong>{githubStatusLabel(githubCreated.status)}</strong>.
+          </span>
+          <Button variant="ghost" size="sm" onClick={() => setGithubCreated(null)}>
+            Dismiss
+          </Button>
+        </div>
+      )}
+      <MyGitHubRequests />
       <FilterBar fields={fields} onChange={setFilter} onClear={clearFilters} />
       {!query.isPending && !showErrorInstead && (
         <RequestAnalytics requests={rows} partial={hasMore || query.isError} />
@@ -350,7 +380,7 @@ function RequestRow({
               {record.denial_reason && (
                 <div className="col-span-2 rounded-lg border border-status-fail-bd bg-status-fail-bg px-3 py-2.5">
                   <dt className="font-eyebrow text-[10px] font-bold tracking-[0.1em] uppercase text-status-fail">
-                    Denial reason
+                    {record.status === "failed" ? "Why it failed" : "Denial reason"}
                   </dt>
                   <dd className="mt-1.5 text-ink">{record.denial_reason}</dd>
                 </div>

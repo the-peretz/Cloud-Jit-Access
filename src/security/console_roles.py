@@ -21,7 +21,10 @@ from src.security.console_permissions import (
     ADMIN_EQUIVALENT,
     AREAS,
     LEVELS,
+    SETTINGS_AREAS,
+    VIEW_AREAS,
     is_console_human,
+    levels_allowed,
     scopes_for_levels,
 )
 from src.security.policy_authority import CONSOLE_ROLES_KEY
@@ -41,6 +44,8 @@ MAX_DOCUMENT_BYTES = 350_000
 ROLE_ID_PATTERN = r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
 _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+$")
 _ROLE_KEYS = frozenset({"id", "name", "description", "permissions", "members"})
+# ``view_permissions`` never holds ``edit``: the release before Edit existed rejects the whole document on it.
+_STORED_VIEW_LEVELS = ("none", "read")
 
 
 class ConsoleRolesInvalid(ValueError):
@@ -74,20 +79,35 @@ def roles_from_document(value: Any) -> list[ConsoleRole]:
         if not isinstance(raw, dict):
             raise ConsoleRolesInvalid("role must be an object")
         permissions = raw.get("permissions")
+        view_permissions = raw.get("view_permissions", {})
         members = raw.get("members")
         if not isinstance(permissions, dict) or not isinstance(members, list):
             raise ConsoleRolesInvalid("role needs permissions and members")
-        for area, level in permissions.items():
-            if area not in AREAS:
-                raise ConsoleRolesInvalid(f"unknown area: {area!r}")
-            if level not in LEVELS:
-                raise ConsoleRolesInvalid(f"unknown level: {level!r}")
+        if not isinstance(view_permissions, dict):
+            raise ConsoleRolesInvalid("view_permissions must be an object")
+        for stored, areas, stored_levels in (
+            (permissions, SETTINGS_AREAS, LEVELS),
+            (view_permissions, VIEW_AREAS, _STORED_VIEW_LEVELS),
+        ):
+            for area, level in stored.items():
+                if area not in areas:
+                    raise ConsoleRolesInvalid(f"unknown area: {area!r}")
+                if level not in stored_levels:
+                    raise ConsoleRolesInvalid(f"unknown level: {level!r}")
+        edit_areas = raw.get("edit_areas", [])
+        # Strings first: a non-hashable entry must be ConsoleRolesInvalid, never a TypeError.
+        if not isinstance(edit_areas, list) or not all(isinstance(area, str) for area in edit_areas):
+            raise ConsoleRolesInvalid("edit_areas must be a list of areas")
+        if len(set(edit_areas)) != len(edit_areas):
+            raise ConsoleRolesInvalid("edit_areas must not repeat an area")
+        if any(view_permissions.get(area) != "read" for area in edit_areas):
+            raise ConsoleRolesInvalid("every edit area must be read in view_permissions")
         roles.append(
             ConsoleRole(
                 id=_str(raw.get("id"), "id"),
                 name=_str(raw.get("name"), "name"),
                 description=_str(raw.get("description", ""), "description"),
-                permissions=dict(permissions),
+                permissions={**permissions, **view_permissions, **dict.fromkeys(edit_areas, "edit")},
                 members=tuple(_norm(_str(m, "member")) for m in members),
             )
         )
@@ -158,7 +178,7 @@ def _validate_role(raw: Any) -> dict:
     for area, level in permissions.items():
         if not isinstance(area, str) or area not in AREAS:
             raise _refuse(f"unknown area: {area!r}")
-        if not isinstance(level, str) or level not in LEVELS:
+        if not isinstance(level, str) or level not in levels_allowed(area):
             raise _refuse(f"unknown level: {level!r}")
         if level != "none":
             canonical_permissions[area] = level
@@ -200,6 +220,25 @@ def validate_roles_payload(roles: Any) -> list[dict]:
     if len(json.dumps(out, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) > MAX_DOCUMENT_BYTES:
         raise _refuse("roles document is too large")
     return out
+
+
+def _stored_form(role: dict) -> dict:
+    """Split a canonical role into the stored keys.
+
+    Releases before the view areas reject the whole document on an unknown area in ``permissions``,
+    so those grants live in ``view_permissions``. The release before Edit on them rejects ``edit``
+    there, so Edit is stored as ``read`` plus the area in ``edit_areas``. Both ignore unknown role
+    keys, so a rollback reads Edit as Read.
+    """
+    permissions = role["permissions"]
+    stored = {**role, "permissions": {a: lv for a, lv in permissions.items() if a in SETTINGS_AREAS}}
+    views = [a for a, lv in permissions.items() if a in VIEW_AREAS and lv != "none"]
+    if views:
+        stored["view_permissions"] = dict.fromkeys(views, "read")
+    edit_areas = sorted(a for a in views if permissions[a] == "edit")
+    if edit_areas:
+        stored["edit_areas"] = edit_areas
+    return stored
 
 
 def diff_roles(old: list[dict], new: list[dict]) -> dict:
@@ -278,7 +317,7 @@ def _view(roles: list[dict], version: int, full_admins: list[str]) -> dict:
         "areas": [
             {
                 "key": area,
-                "levels": list(LEVELS),
+                "levels": list(levels_allowed(area)),
                 "admin_equivalent_level": "edit" if (area, "edit") in ADMIN_EQUIVALENT else None,
             }
             for area in AREAS
@@ -338,7 +377,7 @@ def handle_console_roles_request(event: dict, identity: Any) -> dict:
         try:
             written = store.put(
                 CONSOLE_ROLES_KEY,
-                {"roles": canonical},
+                {"roles": [_stored_form(role) for role in canonical]},
                 expected_version=None if current is None else current.version,
                 updated_by=identity.email,
                 now=datetime.now(UTC),

@@ -112,7 +112,7 @@ export function RolesSection() {
             Roles
           </h2>
           <p className="mt-1 text-sm text-ink-muted">
-            Give people limited access to parts of Settings without making them full admins.
+            Let people use parts of Settings or admin pages without making them full admins.
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -171,7 +171,7 @@ export function RolesSection() {
           {roles.length === 0 ? (
             <EmptyState
               title="No roles yet"
-              description="Create a role to give specific people access to parts of Settings."
+              description="Create a role to give specific people access to parts of Settings or admin pages."
             />
           ) : (
             <div className="overflow-hidden rounded-lg border border-border-subtle bg-surface">

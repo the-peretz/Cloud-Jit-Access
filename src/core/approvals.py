@@ -18,19 +18,22 @@ import logging
 import threading
 import time
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from src.core import audit
 from src.core import config as core_config
 from src.core import grants as core_grants
+from src.core import processing_lease
 from src.core.flags import is_enabled
-from src.core.errors import InvalidState, NotFound, PolicyViolation, ProviderDisabled, Transient
+from src.core.errors import InvalidState, NotFound, PolicyViolation, ProviderDisabled, SelfApproval, Transient
 from src.core.github_requests import is_github_provider, refuse_github_request
 from src.core.lane_contract import LANE_DEFINITE_FAILURES
 from src.core.lanes import is_lane_provider, lane_alert_names, lane_display_name, lane_short_name
 from src.core.policies import evaluate_request
 from src.core.presenter import NULL_PRESENTER
+from src.core.processing_lease import PROCESSING_LEASE_SECONDS
+from src.core.processing_lease import normalized_utc_timestamp as _normalized_utc_timestamp
 from src.core.provider_catalog import get as get_provider_entry
 from src.core.provider_gate import OP_APPROVE, is_provider_enabled, require_provider_enabled
 from src.core.risk import requires_manual_review
@@ -77,7 +80,6 @@ logger = logging.getLogger(__name__)
 
 SYSTEM_APPROVER_ID = "auto-approve"
 FINALIZATION_LEASE_SECONDS = 600
-PROCESSING_LEASE_SECONDS = 600
 CONSERVATIVE_GRANT_TIMESTAMP_FALLBACK = "1970-01-01T00:00:00+00:00"
 DENIAL_REASON_MAX_LENGTH = 2000
 DECLINED_AFTER_CREATE_MESSAGE = (
@@ -113,31 +115,9 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _normalized_utc_timestamp(value) -> str | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-        return None
-    return timestamp.astimezone(timezone.utc).isoformat()
-
-
 def processing_lease_is_live(request, *, now: datetime | None = None) -> bool:
-    """Is this ``processing`` row still owned by a live approve attempt?
-
-    Mirrors ``claim_request_processing``'s own staleness rule
-    (``processing_started_at`` older than ``PROCESSING_LEASE_SECONDS`` is
-    reclaimable). An unreadable stamp counts as LIVE: every claim writes one,
-    and refusing a duplicate is recoverable where a duplicate grant is not.
-    """
-    started = _normalized_utc_timestamp(getattr(request, "processing_started_at", None))
-    if started is None:
-        return True
-    current = now or _utc_now()
-    return datetime.fromisoformat(started) > current - timedelta(seconds=PROCESSING_LEASE_SECONDS)
+    """Thin wrapper so patches on this module's ``_utc_now`` keep driving the lease check."""
+    return processing_lease.processing_lease_is_live(request, now=now or _utc_now())
 
 
 def _reclaimed_processing_safety_state(request, *, time_limited: bool) -> bool | None:
@@ -413,6 +393,7 @@ def _record_provider_failure(
     request=None,
     actor_message: str = "Access could not be granted. Retry approval or deny the request.",
     schedule_kept: bool = False,
+    denial_reason: str | None = None,
 ) -> bool:
     """Fail the attempt; True only when this call moved the row to ``failed``.
 
@@ -435,6 +416,8 @@ def _record_provider_failure(
             refresh_and_render(request_id, presenter)
             return False
     transition_kwargs = {}
+    if denial_reason is not None:
+        transition_kwargs["denial_reason"] = denial_reason
     if scheduler_arn and not schedule_kept:
         transition_kwargs["clear_schedule"] = True
     try:
@@ -2202,6 +2185,7 @@ def approve(
                 else "Access could not be granted. Retry approval or deny the request."
             ),
             schedule_kept=keep_schedule,
+            denial_reason=lane_notices.requester_refusal_text(request, refusal) if lane_refusal else None,
         )
         if failed and lane_refusal:
             lane_notices.notify_add_refusal(request, refusal, client=client)
@@ -2727,6 +2711,7 @@ def approve_for_actor(
     actor_type: str | None = None,
     actor: str | None = None,
     presenter=NULL_PRESENTER,
+    forbid_self_approval_by: str | None = None,
 ):
     """``approve`` for a headless caller: raises instead of going silent.
 
@@ -2739,6 +2724,10 @@ def approve_for_actor(
     Authorization remains the caller's responsibility, exactly as for
     :func:`approve`. ``actor`` is forwarded unchanged -- see :func:`approve`'s
     docstring for the ``approver_id`` vs ``actor`` split.
+
+    ``forbid_self_approval_by`` is the email of an approver who may not approve their own request
+    (someone admitted by a console role). When it is not ``None``, ``SelfApproval`` is raised if it
+    matches the requester's email, or if either of the two is blank.
     """
     request = _load_or_raise(request_id)
     # The RAISING form of the engine's presenter-shaped github guard above.
@@ -2751,6 +2740,12 @@ def approve_for_actor(
     # state a stray github row is in -- a status-dependent boundary is not
     # a boundary.
     refuse_github_request(request, detail=f"(request_id={request_id})")
+    # Before any status check, so the answer is the same whatever state the row is in.
+    if forbid_self_approval_by is not None:
+        approver = forbid_self_approval_by.strip().casefold()
+        requester = (request.user_email or "").strip().casefold()
+        if not approver or not requester or approver == requester:
+            raise SelfApproval("You cannot approve your own request.")
     if request.status not in APPROVE_PERMITTED_STATUSES:
         raise InvalidState(
             f"Request {request_id} is {request.status} and cannot be approved",

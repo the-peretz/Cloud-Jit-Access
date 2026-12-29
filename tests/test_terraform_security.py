@@ -882,21 +882,15 @@ def test_every_lambda_reserves_concurrency_so_revoke_cannot_be_starved():
     revoke worker, so expired grants OUTLIVE their TTL (2026-08-17 audit F3).
     Set-equality on exact values so a silent removal or edit fails the build.
 
-    Phase 2 agent access (2026-08-25 spec) adds agent_vend, reserved at 10 --
-    the same figure as revoke, since both are private workers invoked by
-    another principal rather than serving public traffic directly.
-
-    2026-09-01 minimal public-exposure reduction (Task 5) adds grant_worker,
-    also reserved at 10 for the same reason (raised to 13 for it and revoke with the GCP lane,
-    so a hung Google lane cannot take slots the other clouds need). Removing the debug-agent (which
-    reserved 5) leaves 50+13+35+10+13 = 121 of the account's 1000 concurrency
-    ceiling, still well clear of AWS's 100-unreserved-execution floor.
+    Both grant_worker and revoke reserve ten slots for their own work,
+    plus ten synchronous waits for the GCP lane and five for Azure.
+    tests/terraform/test_capacity_budget.py checks the account-wide floor.
     """
     expected = {
-        "lambda.tf": {"main": 50, "revoke": 13},
-        "api_v1.tf": {"api": 35},
+        "lambda.tf": {"main": 50, "revoke": 25},
+        "api_v1.tf": {"api": 60},
         "agent_vending.tf": {"agent_vend": 10},
-        "grant_worker.tf": {"grant_worker": 13},
+        "grant_worker.tf": {"grant_worker": 25},
     }
     for filename, functions in expected.items():
         content = (TERRAFORM_DIR / filename).read_text()
@@ -989,15 +983,15 @@ def test_http_api_routes_are_split_per_surface_with_throttles():
         "\nresource ", maxsplit=1
     )[0]
 
-    # The stage's default_route_settings (50/100) survives unchanged and now
+    # The stage's default_route_settings (100/200) survives unchanged and now
     # implicitly governs /v1 and /mcp (no route_settings block of their own).
     # Sliced to its own block -- not a file-wide search -- since the claim is
     # specifically that THIS block is untouched, and "50"/"100" both also
     # appear as substrings of the oauth/scim/catch-all throttle numbers'
     # surrounding text in other forms elsewhere in the file.
     default_settings = stage.split("default_route_settings {", maxsplit=1)[1].split("}", maxsplit=1)[0]
-    assert re.search(r"throttling_rate_limit\s+=\s+50\b", default_settings)
-    assert re.search(r"throttling_burst_limit\s+=\s+100\b", default_settings)
+    assert re.search(r"throttling_rate_limit\s+=\s+100\b", default_settings)
+    assert re.search(r"throttling_burst_limit\s+=\s+200\b", default_settings)
 
     # Exactly 3 real route_settings blocks -- NOT `stage.count("route_settings")`,
     # which also matches inside "default_route_settings" (1 + 2 real blocks

@@ -48,9 +48,7 @@ locals {
     # Task 8. SLACK PATH (the boundary forwards web and MCP requests here).
     # Canary, and the only alarm class that a private worker does not get:
     # p95 duration, because a slow api is a slow console.
-    # P3-R36: api ran p95 809 ms / max 29000 ms over the 7 days before the
-    # window, so the shared 2500 ms default was inside its own tail. 5000 ms
-    # is its measured backstop.
+    # Allow more time for API requests than for the Slack acknowledgment path.
     "${var.project_name}-api" = {
       terraform_key         = "api"
       log_group             = aws_cloudwatch_log_group.api.name
@@ -278,6 +276,34 @@ resource "aws_codedeploy_deployment_group" "gcp_lane" {
     alarms = [
       aws_cloudwatch_metric_alarm.gcp_lane_errors[0].alarm_name,
       aws_cloudwatch_metric_alarm.gcp_lane_throttles[0].alarm_name,
+    ]
+    ignore_poll_alarm_failure = false
+  }
+}
+
+resource "aws_codedeploy_deployment_group" "azure_lane" {
+  count = var.provision_azure_lane ? 1 : 0
+
+  app_name               = aws_codedeploy_app.releases.name
+  deployment_group_name  = aws_lambda_function.azure_lane[0].function_name
+  service_role_arn       = aws_iam_role.codedeploy_service.arn
+  deployment_config_name = "CodeDeployDefault.LambdaAllAtOnce"
+
+  deployment_style {
+    deployment_type   = "BLUE_GREEN"
+    deployment_option = "WITH_TRAFFIC_CONTROL"
+  }
+
+  auto_rollback_configuration {
+    enabled = true
+    events  = ["DEPLOYMENT_FAILURE", "DEPLOYMENT_STOP_ON_ALARM"]
+  }
+
+  alarm_configuration {
+    enabled = true
+    alarms = [
+      aws_cloudwatch_metric_alarm.azure_lane_errors[0].alarm_name,
+      aws_cloudwatch_metric_alarm.azure_lane_throttles[0].alarm_name,
     ]
     ignore_poll_alarm_failure = false
   }

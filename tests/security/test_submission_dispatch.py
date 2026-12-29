@@ -9,12 +9,16 @@ ordering rationale, carried from ``decision_dispatch.py:16-22``.
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import timedelta
 
 import pytest
 from moto import mock_aws
 from src.github_jit import pending as pending_mod
-from src.security.evidence import Action
+from src.github_jit.team_authority import TeamRefused
+from src.github_jit.team_models import TEMPORARY, TeamIntent
+from src.github_jit.team_policy import TEAM_ORGANIZATION_ID
+from src.security.evidence import Action, intent_digest
 from src.security.store import ClaimLost, CoCommitConflict, CoCommitRejected
 from src.security.submission_dispatch import (
     SUBMISSION_EVIDENCE_ID,
@@ -189,6 +193,89 @@ def test_terminal_refusals_cancel_with_the_mapped_reason(h, reason, cancel_reaso
     assert refused.value.cancelled is True
     assert h.authority.read_evidence(INTENT_ID, "cancellation")["reason"] == cancel_reason
     assert h.submit_row() is None
+
+
+@pytest.mark.parametrize(
+    ("reason", "text"),
+    [
+        (
+            "ineligible_request",
+            "You are not eligible for this repository access under the current access rules. "
+            "If you need it, ask an administrator to review the GitHub access rules.",
+        ),
+        (
+            "requester_inactive",
+            "Your directory account is no longer active, so repository access cannot be "
+            "requested or granted. If you believe this is wrong, ask an operator to check "
+            "your account status in the identity provider.",
+        ),
+    ],
+)
+def test_a_terminal_refusal_of_a_repository_request_keeps_its_text(h, reason, text):
+    with pytest.raises(SubmissionRefused) as refused:
+        h.submit(policy=_Refuse(reason, "terminal"))
+
+    assert refused.value.message == text
+
+
+def _stored_team_intent(h):
+    """A team request beside the harness's repository one, and its SUBMIT click."""
+    intent = TeamIntent(
+        intent_id="gh_team",
+        identity=h.authority.read_intent_for_action(INTENT_ID).intent.identity,
+        actor_id=REQUESTER,
+        organization_id=TEAM_ORGANIZATION_ID,
+        team_id="16000001",
+        grant_mode=TEMPORARY,
+        requested_duration_hours=2,
+        justification="on call",
+        requested_at=NOW,
+    )
+    h.authority._accept_teams = True
+    h.authority.save_intent(intent, now=NOW)
+    h.authority.save_evidence(
+        intent.intent_id,
+        evidence_id="evaluation",
+        payload={"requires_human": True, "requester_email": "r@x", "approved_duration_hours": 2},
+        now=NOW,
+    )
+    h.protected.record(DM, "555.666", intent.intent_id, kind="confirmation")
+    return dataclasses.replace(
+        _submit_evidence(),
+        intent_id=intent.intent_id,
+        message_ts="555.666",
+        claimed_intent_digest=intent_digest(intent),
+    )
+
+
+@pytest.mark.parametrize(
+    ("reason", "text"),
+    [
+        (
+            "ineligible_request",
+            "You are not eligible for membership of this team under the current access rules. "
+            "If you need it, ask an administrator to review the GitHub access rules.",
+        ),
+        (
+            "requester_inactive",
+            "Your directory account is no longer active, so team membership cannot be requested or "
+            "granted. If you believe this is wrong, ask an operator to check your account status in "
+            "the identity provider.",
+        ),
+        ("team_blocked", "This team can't be requested through the bot."),
+    ],
+)
+def test_a_terminal_refusal_of_a_team_request_speaks_of_the_team(h, reason, text):
+    evidence = _stored_team_intent(h)
+
+    with pytest.raises(SubmissionRefused) as refused:
+        h.submit(evidence, policy=_Refuse(reason, "terminal"))
+
+    assert refused.value.reason == reason
+    assert refused.value.cancelled is True
+    assert refused.value.message == text
+    if reason == "team_blocked":
+        assert refused.value.message == TeamRefused("team_blocked").message
 
 
 @pytest.mark.parametrize(

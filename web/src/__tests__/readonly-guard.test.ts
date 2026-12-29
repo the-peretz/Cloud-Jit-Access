@@ -565,7 +565,7 @@ describe("Phase 4 writes funnel through one narrow, audited surface", () => {
   // so `this.post` moves 7 -> 8 and the allowlist grows by one.
   // `getAccountSyncStatus` (GET) moves ONLY the exact-set backstop, the same
   // as `listWorkflows`. `this.put` and `this.delete` are UNCHANGED.
-  it("declares exactly the sixteen write methods on ApiClient, nothing else", async () => {
+  it("declares exactly the eighteen write methods on ApiClient, nothing else", async () => {
     const CLIENT = join("api", "client.ts");
     const client = FILES.find((f) => f.path.endsWith(CLIENT));
     expect(
@@ -618,6 +618,11 @@ describe("Phase 4 writes funnel through one narrow, audited surface", () => {
         // Console roles: PUT /v1/console-roles matches the verb regex.
         // `getConsoleRoles` (GET) does not appear here.
         "updateConsoleRoles",
+        // GitHub JIT web requests: POST /v1/github/requests matches the verb
+        // regex, so `this.post` moves 11 -> 12. The three GitHub reads
+        // (identity, repositories, my requests) are GETs and move ONLY the
+        // exact-set backstop below.
+        "createGitHubRequest",
       ].sort(),
     );
 
@@ -639,11 +644,11 @@ describe("Phase 4 writes funnel through one narrow, audited surface", () => {
     expect(
       postTokenCount,
       `client.ts references this.post ${postTokenCount} time(s) in executable code; ` +
-        "expected exactly 10 — a write method named outside " +
+        "expected exactly 12 — a write method named outside " +
         "{create,update,delete,approve,deny,revoke}, or one reached via " +
         "this.post.bind/.call/.apply, would not appear in the name-based allowlist " +
         "above but WOULD move this count",
-    ).toBe(11);
+    ).toBe(12);
 
     // The SAME tripwire, over `this.delete` — the second transport helper
     // Task 13 added for `DELETE /v1/api-keys/{key_id}` (its 204-no-body
@@ -798,6 +803,17 @@ describe("Phase 4 writes funnel through one narrow, audited surface", () => {
         "listSandboxLeases",
         "createSandboxLease",
         "createSandboxExtension",
+        // GitHub JIT web requests: the three GETs move only this backstop;
+        // `createGitHubRequest` also moved the allowlist and `this.post`.
+        "getGitHubIdentity",
+        "listGitHubRepositories",
+        "createGitHubRequest",
+        "listMyGitHubRequests",
+        // Team membership requests: a GET, so it moves only this backstop. Submitting
+        // one goes through `createGitHubRequest`, so `this.post` does not move.
+        "getGitHubTeams",
+        // The rule editor's team list: another GET.
+        "getGitHubTeamCatalog",
       ].sort(),
     );
   });

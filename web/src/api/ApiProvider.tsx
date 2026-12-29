@@ -49,6 +49,14 @@ export function useApiBaseUrl(): string {
   return baseUrl;
 }
 
+/** The app-wide query retry policy; a hook adds statuses via `queryRetry`. */
+export function queryRetry(extraNoRetryStatuses: readonly number[] = []) {
+  return (count: number, error: Error): boolean => {
+    if (error instanceof ApiError && [401, 403, 404, ...extraNoRetryStatuses].includes(error.status)) return false;
+    return count < 2;
+  };
+}
+
 export function createQueryClient(): QueryClient {
   return new QueryClient({
     defaultOptions: {
@@ -57,10 +65,7 @@ export function createQueryClient(): QueryClient {
         refetchOnWindowFocus: false,
         // 401/403/404 are ANSWERS, not failures: retrying a deliberate refusal
         // or a missing record just triples the latency before the same result.
-        retry: (count, error) => {
-          if (error instanceof ApiError && [401, 403, 404].includes(error.status)) return false;
-          return count < 2;
-        },
+        retry: queryRetry(),
       },
     },
   });
@@ -149,7 +154,7 @@ export function ApiTestProvider({
 
 /**
  * Current identity and admin flag. The API enforces scope; the UI only adapts
- * what it offers (e.g. hiding the admin-only audit link). A longer staleTime
+ * what it offers (e.g. hiding links the caller's areas do not cover). A longer staleTime
  * than the default: identity does not change mid-session.
  */
 export function useMe(): UseQueryResult<Me, unknown> {

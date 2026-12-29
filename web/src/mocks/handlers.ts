@@ -5,7 +5,9 @@
 //
 // These handlers model the API's OBSERVABLE behavior, not its implementation.
 // They deliberately do not replicate core's four-partition active-grant scan or
-// DynamoDB's post-filter emptiness — a page here is honest. Tests that need the
+// DynamoDB's post-filter emptiness — a page here is honest. Nor do they scope
+// request and grant ROWS to the caller: every identity gets every fixture row
+// (only `requester=` is gated, as on the server). Tests that need the
 // empty-page-with-a-live-token case install a `server.use(...)` override, which
 // is exactly how Tasks 7/10/11 assert it.
 import { http, HttpResponse } from "msw";
@@ -13,6 +15,7 @@ import {
   ACCOUNTS,
   API_KEYS,
   AUDIT,
+  GITHUB_TEAM_CATALOG,
   GRANTS,
   CONSOLE_ROLES_DOC,
   ME_USER,
@@ -25,6 +28,7 @@ import {
   SCIM_GROUPS,
   SCIM_TOKENS,
   ACCOUNT_SYNC_STATUS,
+  WORKFLOWS,
 } from "./data";
 import type {
   ConsoleArea,
@@ -42,6 +46,7 @@ import type {
   ScimToken,
 } from "../api/types";
 import { API_KEY_SCOPES } from "../api/types";
+import { normalizeEmail } from "../lib/email";
 import { makeSandboxHandlers } from "./sandbox";
 
 export const API_BASE = "https://api.test";
@@ -64,6 +69,15 @@ function allows(area: ConsoleArea, need: "read" | "edit"): boolean {
   if (identity.is_admin) return true;
   const level = identity.permissions?.[area] ?? "none";
   return level === "edit" || (need === "read" && level === "read");
+}
+
+/** `SUPPORT_READS` in console_permissions.py: the primary area, or any listed one. */
+function allowsAny(...areas: ConsoleArea[]): boolean {
+  return areas.some((area) => allows(area, "read"));
+}
+
+function forbidden() {
+  return errorBody("not_authorized", "Administrator privileges are required", 403);
 }
 
 /**
@@ -208,7 +222,7 @@ export const handlers = [
 
   http.get(`${API_BASE}/v1/providers`, ({ request }) => {
     const params = new URL(request.url).searchParams;
-    if (params.get("scope") === "all" && !allows("rules", "read")) {
+    if (params.get("scope") === "all" && !allowsAny("rules", "audit", "workflows", "requests")) {
       return HttpResponse.json({ detail: "Not authorized" }, { status: 403 });
     }
     const items = params.get("scope") === "all" ? PROVIDERS : PROVIDERS.filter(({ id }) => id !== "aws-gov");
@@ -221,7 +235,8 @@ export const handlers = [
 
     const status = params.get("status");
     const provider = params.get("provider");
-    const requester = params.get("requester");
+    // Honored only for someone who sees all rows; discarded otherwise.
+    const requester = allows("requests", "read") ? params.get("requester") : null;
     const account = params.get("account");
     const fromDate = params.get("from_date");
     const toDate = params.get("to_date");
@@ -271,7 +286,7 @@ export const handlers = [
 
     let items = GRANTS;
     const provider = params.get("provider");
-    const requester = params.get("requester");
+    const requester = allows("requests", "read") ? params.get("requester") : null;
     const account = params.get("account");
     if (provider) items = items.filter((g) => g.provider === provider);
     if (requester) items = items.filter((g) => g.requester.includes(requester));
@@ -284,11 +299,9 @@ export const handlers = [
   }),
 
   http.get(`${API_BASE}/v1/audit`, ({ request }) => {
-    // Admin-only: audit rows key on the actor, not the requester a row is
-    // about, so there is no sound per-user scope (audit.py).
-    if (!identity.is_admin) {
-      return errorBody("not_authorized", "Administrator privileges are required", 403);
-    }
+    // Admins and `audit` viewers only: audit rows key on the actor, not the
+    // requester a row is about, so there is no sound per-user scope (audit.py).
+    if (!allows("audit", "read")) return forbidden();
 
     const params = new URL(request.url).searchParams;
     const fromDate = params.get("from_date");
@@ -365,19 +378,29 @@ export const handlers = [
     return HttpResponse.json({ request_id: "r-mock-new", status: "pending" }, { status: 201 });
   }),
 
+  // Admins and `requests` editors. A role holder cannot approve their own
+  // request (core `approve_for_actor`, which also refuses a row with no
+  // requester email); denying or revoking it is allowed.
   http.post(`${API_BASE}/v1/requests/:id/approve`, ({ params }) => {
+    if (!allows("requests", "edit")) return forbidden();
     const record = REQUESTS.find((r) => r.request_id === params.id);
     if (!record) return errorBody("not_found", "Request not found", 404);
+    const owner = normalizeEmail(record.requester);
+    if (!identity.is_admin && (!owner || owner === normalizeEmail(identity.email))) {
+      return errorBody("self_approval", "You cannot approve your own request.", 403);
+    }
     return HttpResponse.json({ request_id: record.request_id, status: "approved" });
   }),
 
   http.post(`${API_BASE}/v1/requests/:id/deny`, ({ params }) => {
+    if (!allows("requests", "edit")) return forbidden();
     const record = REQUESTS.find((r) => r.request_id === params.id);
     if (!record) return errorBody("not_found", "Request not found", 404);
     return HttpResponse.json({ request_id: record.request_id, status: "denied" });
   }),
 
   http.post(`${API_BASE}/v1/grants/:id/revoke`, ({ params }) => {
+    if (!allows("requests", "edit")) return forbidden();
     const record = REQUESTS.find((r) => r.request_id === params.id);
     if (!record) return errorBody("not_found", "Request not found", 404);
     return HttpResponse.json({ request_id: record.request_id, status: "revoked" });
@@ -419,7 +442,8 @@ export const handlers = [
       owner_email: ownerEmail,
       scopes,
       created_at: "2026-08-11T00:00:00+00:00",
-      last_used: null,
+      // Mirrors the backend: every key expires 90 days after mint.
+      expires_at: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
       revoked: false,
     };
     apiKeys = [...apiKeys, record];
@@ -429,6 +453,7 @@ export const handlers = [
         owner_email: ownerEmail,
         scopes,
         created_at: record.created_at,
+        expires_at: record.expires_at,
         api_key: `cab_mocksecret_${keyId}`,
       },
       { status: 201 },
@@ -538,12 +563,13 @@ export const handlers = [
   }),
 
   // --- Task 16b: the two admin reads the policy editor needs ------------
-  // Both are GET-only and admin-gated, mirroring the server.
+  // Both are GET-only, for admins and `rules` or `workflows` readers, mirroring
+  // the server.
 
   // `/v1/scim/groups`, NOT `/scim/v2/Groups` — the latter is inside the SCIM
   // token-only path space (`is_scim_path`) and an admin JWT cannot reach it.
   http.get(`${API_BASE}/v1/scim/groups`, () => {
-    if (!allows("rules", "read")) {
+    if (!allowsAny("rules", "workflows")) {
       return errorBody("not_authorized", "Administrator privileges are required", 403);
     }
     return HttpResponse.json({ items: SCIM_GROUPS, next_token: null });
@@ -553,7 +579,7 @@ export const handlers = [
   // `/v1/roles`): one call carries every provider, so the policy dialog builds
   // its whole vocabulary without a request per provider.
   http.get(`${API_BASE}/v1/admin/permissions`, ({ request }) => {
-    if (!allows("rules", "read")) {
+    if (!allowsAny("rules", "workflows")) {
       return errorBody("not_authorized", "Administrator privileges are required", 403);
     }
     const provider = new URL(request.url).searchParams.get("provider");
@@ -621,6 +647,14 @@ export const handlers = [
   // the identical read/write asymmetry `/v1/policies` models for
   // `allowed_groups`.
 
+  // The rule editor's team list, behind the same permission as reading the rules.
+  http.get(`${API_BASE}/v1/github/team-catalog`, () => {
+    if (!allows("rules", "read")) {
+      return errorBody("not_authorized", "Administrator privileges are required", 403);
+    }
+    return HttpResponse.json(GITHUB_TEAM_CATALOG);
+  }),
+
   http.get(`${API_BASE}/v1/rules`, () => {
     if (!allows("rules", "read")) {
       return errorBody("not_authorized", "Administrator privileges are required", 403);
@@ -680,6 +714,37 @@ export const handlers = [
       updated_by: identity.email,
     };
     return HttpResponse.json(ruleset);
+  }),
+
+  // --- Workflows ----------------------------------------------------------
+  // Writes are stateless: a test that needs the next GET to change installs
+  // its own handler.
+  http.get(`${API_BASE}/v1/workflows`, () => {
+    if (!allows("workflows", "read")) return forbidden();
+    return HttpResponse.json({ items: WORKFLOWS, next_token: null });
+  }),
+
+  http.post(`${API_BASE}/v1/workflows`, async ({ request }) => {
+    if (!allows("workflows", "edit")) return forbidden();
+    const body = (await request.json()) as object;
+    return HttpResponse.json({ ...WORKFLOWS[0], ...body, workflow_id: "wf-mock-new" }, { status: 201 });
+  }),
+
+  // Before `:id`, which would otherwise take "order" as a workflow id.
+  http.put(`${API_BASE}/v1/workflows/order`, () => {
+    if (!allows("workflows", "edit")) return forbidden();
+    return HttpResponse.json({ items: WORKFLOWS, next_token: null });
+  }),
+
+  http.put(`${API_BASE}/v1/workflows/:id`, async ({ params, request }) => {
+    if (!allows("workflows", "edit")) return forbidden();
+    const body = (await request.json()) as object;
+    return HttpResponse.json({ ...WORKFLOWS[0], ...body, workflow_id: params.id });
+  }),
+
+  http.delete(`${API_BASE}/v1/workflows/:id`, () => {
+    if (!allows("workflows", "edit")) return forbidden();
+    return new HttpResponse(null, { status: 204 });
   }),
 
   // --- Console roles ------------------------------------------------------

@@ -274,6 +274,7 @@ def commit_submission(
     route: Literal["approval", "execute"],
     submission_payload: dict,
     now: datetime,
+    target_kind: str | None = None,
 ) -> dict:
     """Commit the submission and its PENDING row as ONE transaction with the
     claim itself, so "this submission is recorded" and "the PENDING row
@@ -285,6 +286,9 @@ def commit_submission(
     from src.security.dispatch_common import error_code, release_best_effort
     from src.security.store import ClaimLost, CoCommitConflict, CoCommitRejected
 
+    # Named only for a kind other than a repository's: the pending row is a
+    # full item, so a team request has to say what it is.
+    kind = {"target_kind": target_kind} if target_kind else {}
     result = {"route": route, "intent_id": intent_id}
     transact_items = [
         authority_store.evidence_transact_item(
@@ -295,7 +299,7 @@ def commit_submission(
         )
     ]
     if route == "approval":
-        transact_items.append(pending_mod.approval_put(authority_store.table_name, intent_id, submitted_at=now))
+        transact_items.append(pending_mod.approval_put(authority_store.table_name, intent_id, submitted_at=now, **kind))
     elif route == "execute":
         # T14-R1: ``approved_at=now`` (submit time), not the decision row's
         # own ``created_at`` -- ``read_evidence`` returns only the evidence
@@ -308,7 +312,9 @@ def commit_submission(
         # commit; ``approved_at`` itself is audit-trail display only, never
         # a security-conditioned field.
         transact_items.append(
-            pending_mod.dispatch_put_from_submit(authority_store.table_name, intent_id, now=now, approved_at=now)
+            pending_mod.dispatch_put_from_submit(
+                authority_store.table_name, intent_id, now=now, approved_at=now, **kind
+            )
         )
     else:
         # Fail before any write: an unvalidated route must never fall through to execute.
@@ -601,11 +607,14 @@ def dispatch_submission(
 
             if classification == "terminal" and reason in SUBMIT_CANCELLATION_REASON:
                 from src.github_jit.policy_messages import policy_blocked_message
+                from src.github_jit.target_kinds import REPOSITORY, TEAM
+                from src.github_jit.team_models import TeamIntent
 
+                kind = TEAM if isinstance(stored_intent.intent, TeamIntent) else REPOSITORY
                 cancel_reason = SUBMIT_CANCELLATION_REASON[reason]
                 logger.warning("github_jit.submission.terminal_refusal reason=%s intent_id=%s", reason, intent_id)
                 _cancel(authority_store, intent_id, reason=cancel_reason, actor_id="authority:submit", now=now)
-                raise SubmissionRefused(reason, policy_blocked_message(reason), cancelled=True)
+                raise SubmissionRefused(reason, policy_blocked_message(reason, target_kind=kind), cancelled=True)
             # CONFIGURATION. NO WRITE -- the button stays. This exact log
             # token is Task 24's metric filter match.
             logger.warning("github_jit.submission.config_blocked reason=%s intent_id=%s", reason, intent_id)
@@ -709,7 +718,12 @@ def dispatch_submission(
         "confirm_ts": evidence.message_ts,
         "submitted_at": _isoformat(now),
     }
+    from src.github_jit.target_kinds import TEAM
+    from src.github_jit.team_models import TeamIntent
+
+    team = {"target_kind": TEAM} if isinstance(stored_intent.intent, TeamIntent) else {}
     result = commit_submission(
+        **team,
         authority_store=authority_store,
         replay_store=replay_store,
         claim_key=replay_key,

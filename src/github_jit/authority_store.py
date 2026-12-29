@@ -42,16 +42,21 @@ from __future__ import annotations
 import dataclasses
 import logging
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 
 import boto3
 from botocore.exceptions import ClientError
 
 from src.github_jit.models import GrantIntent, VerifiedGitHubIdentity
+from src.github_jit.target_kinds import REPOSITORY, TARGET_KIND, TEAM, target_kind_of
+from src.github_jit.team_models import TeamIntent, kind_of_intent
 
 logger = logging.getLogger(__name__)
 
 _INTENT_SK = "INTENT"
+SUBJECT_INDEX_NAME = "github-subject-index"
+_SUBJECT_QUERY_MAX = 50
 _EVIDENCE_SK_PREFIX = "EVIDENCE#"
 _AUDIT_SK_PREFIX = "EVENT#"
 
@@ -81,6 +86,16 @@ class IntentNotFound(AuthorityStoreError):
     lifecycle outcome."""
 
 
+class UnsupportedTargetKind(AuthorityStoreError):
+    """The request is of a kind this store was not asked to handle, so it is
+    not read as another: its other fields may not mean what that one's would."""
+
+    def __init__(self, intent_id: str, target_kind: str) -> None:
+        super().__init__(f"intent {intent_id} has unsupported target kind {target_kind!r}")
+        self.intent_id = intent_id
+        self.target_kind = target_kind
+
+
 @dataclasses.dataclass(frozen=True)
 class StoredIntent:
     """An intent as it came back from storage, plus the mutable authority
@@ -88,7 +103,7 @@ class StoredIntent:
     snapshot; ``cancelled_at``/``cancellation_reason`` are the only fields
     the authority may change after creation."""
 
-    intent: GrantIntent
+    intent: GrantIntent | TeamIntent
     cancelled_at: datetime | None
     cancellation_reason: str | None
     created_at: datetime
@@ -160,6 +175,11 @@ class AuthorityStore:
     the environment inside this class so tests (and later tasks' local
     tooling) can point it at a fixture table; production callers resolve
     them through ``src.config.get_table_name``.
+
+    ``accept_teams`` is off unless a caller handles team requests: without it
+    a team request is neither saved nor read. The claim and generation writes
+    do not check the kind, so a caller reads the request first and picks its
+    path from that.
     """
 
     def __init__(
@@ -170,7 +190,9 @@ class AuthorityStore:
         region_name: str | None = None,
         dynamodb_resource: Any = None,
         dynamodb_client: Any = None,
+        accept_teams: bool = False,
     ) -> None:
+        self._accept_teams = accept_teams
         resource = dynamodb_resource or boto3.resource("dynamodb", region_name=region_name)
         self._table = resource.Table(table_name)
         self._audit_table = resource.Table(audit_table_name)
@@ -222,7 +244,7 @@ class AuthorityStore:
 
     # -- intents ---------------------------------------------------------
 
-    def save_intent(self, intent: GrantIntent, *, now: datetime) -> None:
+    def save_intent(self, intent: GrantIntent | TeamIntent, *, now: datetime) -> None:
         """Persist the immutable request snapshot.
 
         Conditional on the item not already existing. On collision the
@@ -236,6 +258,7 @@ class AuthorityStore:
         conditional put never fires for an existing row, so re-saving cannot
         resurrect a cancelled intent.
         """
+        self._refuse_unsupported_kind(intent.intent_id, kind_of_intent(intent))
         item = self._intent_item(intent, now=now)
         try:
             self._table.put_item(
@@ -268,6 +291,27 @@ class AuthorityStore:
         if item is None:
             return None
         return self._stored_intent(item)
+
+    def query_subject_intent_ids(self, github_user_id: str, *, limit: int) -> list[tuple[str, str]]:
+        """``(intent_id, requested_at)`` for one GitHub subject, newest first.
+
+        Reads the KEYS_ONLY ``github-subject-index`` GSI, which is eventually
+        consistent: callers re-read each intent from the base table and must
+        not act on this list alone. ``requested_at`` is the stored ISO string
+        (always ``+00:00``; ``+`` sorts before ``.``), so the index's string
+        ordering is chronological.
+        """
+        if not 1 <= limit <= _SUBJECT_QUERY_MAX:
+            raise ValueError(f"limit must be between 1 and {_SUBJECT_QUERY_MAX}, got {limit}")
+        response = self._table.query(
+            IndexName=SUBJECT_INDEX_NAME,
+            KeyConditionExpression="identity_github_user_id = :subject",
+            ExpressionAttributeValues={":subject": github_user_id},
+            ScanIndexForward=False,
+            Limit=limit,
+        )
+        prefix = self._intent_pk("")
+        return [(item["pk"].removeprefix(prefix), item["requested_at"]) for item in response.get("Items", [])]
 
     def cancel_intent(self, intent_id: str, *, reason: str, now: datetime) -> None:
         """Record a one-way cancellation.
@@ -674,16 +718,24 @@ class AuthorityStore:
     def _intent_pk(intent_id: str) -> str:
         return f"INTENT#{intent_id}"
 
-    def _intent_item(self, intent: GrantIntent, *, now: datetime) -> dict:
+    def _intent_item(self, intent: GrantIntent | TeamIntent, *, now: datetime) -> dict:
+        if isinstance(intent, TeamIntent):
+            target: dict = {TARGET_KIND: TEAM, "team_id": intent.team_id, "grant_mode": intent.grant_mode}
+            if intent.requested_duration_hours is not None:
+                target["requested_duration_hours"] = intent.requested_duration_hours
+        else:
+            target = {
+                "repository_id": intent.repository_id,
+                "role": intent.role,
+                "requested_duration_hours": intent.requested_duration_hours,
+            }
         return {
             "pk": self._intent_pk(intent.intent_id),
             "sk": _INTENT_SK,
             "intent_id": intent.intent_id,
             "actor_id": intent.actor_id,
             "organization_id": intent.organization_id,
-            "repository_id": intent.repository_id,
-            "role": intent.role,
-            "requested_duration_hours": intent.requested_duration_hours,
+            **target,
             "justification": intent.justification,
             "requested_at": _isoformat(intent.requested_at),
             "entitlement_key": intent.entitlement_key(),
@@ -694,31 +746,62 @@ class AuthorityStore:
             "created_at": _isoformat(now),
         }
 
+    def _refuse_unsupported_kind(self, intent_id: str, kind: str) -> None:
+        if kind == REPOSITORY or (kind == TEAM and self._accept_teams):
+            return
+        raise UnsupportedTargetKind(intent_id, kind)
+
+    @staticmethod
+    def _request_fields(item: dict) -> dict:
+        """The stored fields every kind of request has."""
+        return {
+            "intent_id": item["intent_id"],
+            "identity": VerifiedGitHubIdentity(
+                actor_id=item["identity_actor_id"],
+                github_user_id=item["identity_github_user_id"],
+                github_login=item["identity_github_login"],
+                evidence_ref=item["identity_evidence_ref"],
+            ),
+            "actor_id": item["actor_id"],
+            "organization_id": item["organization_id"],
+            "justification": item["justification"],
+            "requested_at": _parse_datetime(item["requested_at"], "requested_at"),
+        }
+
+    def _repository_intent(self, item: dict) -> GrantIntent:
+        return GrantIntent(
+            **self._request_fields(item),
+            repository_id=item["repository_id"],
+            role=item["role"],
+            # DynamoDB returns every N attribute as a Decimal, and the
+            # models reject anything that is not a true int -- so this
+            # cast is load-bearing, not cosmetic.
+            requested_duration_hours=int(item["requested_duration_hours"]),
+        )
+
+    def _team_intent(self, item: dict) -> TeamIntent:
+        # Only a whole number is converted. Anything else is left as stored for
+        # the model to refuse, as is an absent or unexpected duration.
+        hours = item.get("requested_duration_hours")
+        if isinstance(hours, Decimal) and hours % 1 == 0:
+            hours = int(hours)
+        return TeamIntent(
+            **self._request_fields(item),
+            team_id=item["team_id"],
+            grant_mode=item["grant_mode"],
+            requested_duration_hours=hours,
+        )
+
     def _stored_intent(self, item: dict) -> StoredIntent:
+        # Before any other field: a row of another kind need not carry them.
+        kind = target_kind_of(item)
+        self._refuse_unsupported_kind(item["pk"].removeprefix(self._intent_pk("")), kind)
         cancelled_at = item.get("cancelled_at")
         grant_deadline = item.get("grant_deadline")
         grant_deadline_anchored_at = item.get("grant_deadline_anchored_at")
         authorization_generation = item.get("authorization_generation")
         return StoredIntent(
-            intent=GrantIntent(
-                intent_id=item["intent_id"],
-                identity=VerifiedGitHubIdentity(
-                    actor_id=item["identity_actor_id"],
-                    github_user_id=item["identity_github_user_id"],
-                    github_login=item["identity_github_login"],
-                    evidence_ref=item["identity_evidence_ref"],
-                ),
-                actor_id=item["actor_id"],
-                organization_id=item["organization_id"],
-                repository_id=item["repository_id"],
-                role=item["role"],
-                # DynamoDB returns every N attribute as a Decimal, and the
-                # models reject anything that is not a true int -- so this
-                # cast is load-bearing, not cosmetic.
-                requested_duration_hours=int(item["requested_duration_hours"]),
-                justification=item["justification"],
-                requested_at=_parse_datetime(item["requested_at"], "requested_at"),
-            ),
+            intent=self._team_intent(item) if kind == TEAM else self._repository_intent(item),
             cancelled_at=None if cancelled_at is None else _parse_datetime(cancelled_at, "cancelled_at"),
             cancellation_reason=item.get("cancellation_reason"),
             created_at=_parse_datetime(item["created_at"], "created_at"),

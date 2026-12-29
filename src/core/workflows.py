@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from src.core import workflow_store
+from src.core.duration_bounds import MAX_ACTION_DURATION_HOURS
 from src.core.policies import SCIM_ID_PATTERN
 from src.services.revocation import SUPPORTED_CLOUD_PROVIDERS
 
@@ -48,12 +49,6 @@ logger = logging.getLogger(__name__)
 #: compatibility and never branched on -- a second trigger would need its own
 #: evaluation entry point, not an `if` here.
 TRIGGER_REQUEST_CREATED = "request_created"
-
-#: A sanity bound on an action's duration override, NOT the real ceiling. The
-#: real ceiling is the role catalog's per-account ``duration_hours``, enforced
-#: per-request by the ladder's min() and again at maybe_schedule_revocation --
-#: it cannot be checked here because it is unknowable without an account.
-MAX_ACTION_DURATION_HOURS = 720
 
 #: Every condition key this version implements. A row carrying anything else is
 #: INERT (see :func:`_matches`), and :func:`put_workflow` refuses to author one.

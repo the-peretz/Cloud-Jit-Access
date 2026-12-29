@@ -18,7 +18,8 @@
 //    exists to edit. The two must stay distinct hooks against distinct routes;
 //    "reuse useRoles" is the exact mistake this file exists to prevent.
 //
-// Both routes are admin-only and READ-ONLY. There is no mutation here, so
+// Both routes are READ-ONLY, for admins and console `rules` or `workflows`
+// readers. There is no mutation here, so
 // nothing in this file invalidates a query key and `readonly-guard.test.ts`'s
 // write-method counts must NOT move because of it.
 import { useQuery } from "@tanstack/react-query";

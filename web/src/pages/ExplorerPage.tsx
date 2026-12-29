@@ -26,13 +26,14 @@ import type { Grant, Provider } from "../api/types";
 import { formatDateTime, formatRelative } from "../lib/time";
 import { PROVIDER_OPTIONS, grantFiltersFromSearchParams, providerOptions } from "../lib/searchParams";
 import { useProviders } from "../hooks/useProviders";
+import { canEdit, canView } from "../lib/consolePermissions";
 
 const DASH = "—";
 
 /**
  * Every access grant that is currently live, across every user the caller may
- * see. (A non-admin is scoped to their own grants server-side; an admin sees
- * the estate.)
+ * see. (An admin or a console `requests` viewer sees the estate; everyone else
+ * is scoped to their own grants server-side.)
  *
  * SEARCH IS NOT FREE TEXT. The plan called for a single `q` box searching
  * "user, account, or role"; `/v1/grants` has no such parameter. Its shipped
@@ -43,14 +44,17 @@ const DASH = "—";
  * page 1 of a 30-page estate and look authoritative doing it. Role search is a
  * Phase 4 API gap, not a UI shortcut.
  *
- * Admins get an inline Revoke on every row (Task 10) — gated on `is_admin`
- * from `/v1/me`, the same UI-only gate as `ApprovalActions`; the API is the
- * real authority.
+ * Admins and console `requests` editors get an inline Revoke on every row
+ * (their own grants included) — the same UI-only `canEdit` gate as
+ * `ApprovalActions`; the API is the real authority.
  */
 export function ExplorerPage() {
   const me = useMe();
-  const isAdmin = me.data?.is_admin ?? false;
-  const providers = useProviders(isAdmin ? "all" : undefined);
+  // Seeing everyone's rows and acting on them are separate: Revoke needs
+  // `edit`.
+  const mayRevoke = canEdit(me.data, "requests");
+  const seesAll = canView(me.data, "requests");
+  const providers = useProviders(seesAll ? "all" : undefined);
   const providerFilterOptions = providers.data ? providerOptions(providers.data.items) : PROVIDER_OPTIONS;
   const [revokeTarget, setRevokeTarget] = useState<Grant | null>(null);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -60,8 +64,8 @@ export function ExplorerPage() {
   // starts a fresh, tokenless query rather than replaying a cursor bound to the
   // old filter set (§7b: that replay is 400 invalid_next_token).
   const filters = useMemo(
-    () => grantFiltersFromSearchParams(searchParams, { isAdmin, providers: providers.data?.items.map((item) => item.id) }),
-    [searchParams, isAdmin, providers.data],
+    () => grantFiltersFromSearchParams(searchParams, { seesAll, providers: providers.data?.items.map((item) => item.id) }),
+    [searchParams, seesAll, providers.data],
   );
   const query = useGrantsQuery(filters, {
     enabled: !(searchParams.has("provider") && (me.isPending || providers.isPending)),
@@ -85,17 +89,15 @@ export function ExplorerPage() {
   // The label is human-facing; the `name` is the SHIPPED API param and the URL
   // key at once (see lib/searchParams.ts), so nothing translates between them.
   //
-  // The "User" field is ADMIN-ONLY, and on the same UI-only footing as the
-  // Revoke button below: `requester=` is honored for admins and DISCARDED for
-  // everyone else, whose scope the API forces to their own address by EXACT
-  // match (routers/grants.py `list_grants` -- `requester_scope`). For an
-  // admin, `requester=` now matches as a case-insensitive SUBSTRING of the
+  // The "User" field shows only to someone who sees everyone's rows:
+  // `requester=` is honored for them and DISCARDED for everyone else, whose scope the API forces to their own address by EXACT
+  // match (routers/grants.py `list_grants` -- `requester_scope`). For them, `requester=` now matches as a case-insensitive SUBSTRING of the
   // requester's email server-side (`requester_filter`), same rule as the
   // Account ID box below, so a partial address narrows instead of requiring
-  // the full one. Shown to a non-admin it is a control that silently does
+  // the full one. Shown to anyone else it is a control that silently does
   // nothing — type a colleague's address and your own rows come back. It
   // fails CLOSED while `useMe()` is pending, so an unresolved identity never
-  // flashes an admin control.
+  // flashes the control.
   const fields: FilterField[] = [
     {
       name: "provider",
@@ -104,7 +106,7 @@ export function ExplorerPage() {
       value: filters.provider ?? "",
       options: providerFilterOptions,
     },
-    ...(isAdmin
+    ...(seesAll
       ? ([
           {
             name: "requester",
@@ -147,7 +149,7 @@ export function ExplorerPage() {
       <PageHeader
         eyebrow="Explorer"
         title="Explorer"
-        description="Every access grant that is live right now. Admins can revoke inline."
+        description="Every access grant that is live right now. Admins and request editors can revoke inline."
       />
 
       {revokeTarget && (
@@ -209,7 +211,7 @@ export function ExplorerPage() {
                 <GrantRow
                   key={grant.request_id}
                   grant={grant}
-                  isAdmin={isAdmin}
+                  mayRevoke={mayRevoke}
                   onRevoke={() => setRevokeTarget(grant)}
                 />
               ))}
@@ -243,11 +245,11 @@ export function ExplorerPage() {
 
 function GrantRow({
   grant,
-  isAdmin,
+  mayRevoke,
   onRevoke,
 }: {
   grant: Grant;
-  isAdmin: boolean;
+  mayRevoke: boolean;
   onRevoke: () => void;
 }) {
   // account_name is NULLABLE — never call a string method on it, and never let
@@ -286,12 +288,12 @@ function GrantRow({
         <StatusChip status={grant.status} />
       </TableCell>
       <TableCell>
-        {/* Admin-gated, UI-only — the API is the real authority (403
+        {/* Edit-gated, UI-only — the API is the real authority (403
             otherwise). No client-side status gate either: this list is
             already server-scoped to active=true, and a 409 on a grant that
             just ended is a normal, handled outcome (see RevokeConfirmDialog /
             lib/adminActionError.ts), not something to pre-filter here. */}
-        {isAdmin && (
+        {mayRevoke && (
           <Button
             size="sm"
             variant="outline"

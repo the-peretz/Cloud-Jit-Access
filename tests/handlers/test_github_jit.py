@@ -29,6 +29,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
+from src.github_jit.catalog import SnapshotNotPublished
 from src.github_jit.models import (
     DirectBaseline,
     OperationLifecycleState,
@@ -36,11 +37,17 @@ from src.github_jit.models import (
     VerifiedGitHubIdentity,
 )
 
+from src.github_jit.org_config import GitHubOrganization, OrganizationConfig
 from src.handlers import github_jit as handler
 from src.handlers import modals
 from src.security.modal_metadata import derive_metadata_key, mint_metadata, verify_metadata
 
 ORG_ID = "O_kgDOAcmeSec"
+ORG_B = "100000002"
+ONE_ORG = OrganizationConfig((GitHubOrganization(ORG_ID, "acme-security"),))
+TWO_ORGS = OrganizationConfig(
+    (GitHubOrganization(ORG_ID, "acme-security"), GitHubOrganization(ORG_B, "acme-playground"))
+)
 REPO_ID = "512400001"
 REPO_NAME = "acme-security/cloud-access-bot"
 SLACK_USER = "U01ABCDEFGH"
@@ -255,6 +262,17 @@ def _empty_render_context():
 _EMPTY_CONTEXT = _empty_render_context()
 
 
+def _real_verifier(now):
+    """The REAL verifier bound to TEST_KEY, as ``boundary_deps`` binds it."""
+
+    def verify(metadata, *, actor_id, view_id):
+        return verify_metadata(
+            metadata, key=TEST_KEY, actor_id=actor_id, view_id=view_id, now_epoch=int(now().timestamp())
+        )
+
+    return verify
+
+
 class _Deps:
     """The collaborator bundle the handler resolves at its own boundary.
 
@@ -271,10 +289,15 @@ class _Deps:
         self.read_entitlement = MagicMock(return_value=None)
         self.read_prior = MagicMock(return_value=MagicMock(intent=_intent()))
         self.organization_id = ORG_ID
+        self.organizations = ONE_ORG
         self.now = datetime.now(UTC)
         self.read_approval_channel = None
         self.read_repository_name = MagicMock(return_value=REPO_NAME)
         self.mint_modal_metadata = _recording_minter()
+        self.verify_modal_metadata = _real_verifier(lambda: self.now)
+        self.repository_in_catalog = MagicMock(return_value=True)
+        self.repository_record = MagicMock(return_value=_Repo())
+        self.deadline = None
         for key, value in overrides.items():
             setattr(self, key, value)
 
@@ -902,11 +925,256 @@ class TestTheThreeStatesAreSurfacedDistinctly:
         assert deps.create_request.call_count == 1
 
 
+def _picker_body(value: str = "", *, org: str = ORG_ID, actor: str = SLACK_USER, view: str = "V01PICKER") -> dict:
+    """A block_suggestion body carrying a boundary-MINTED blob for ``org``."""
+    blob = mint_metadata(
+        key=TEST_KEY,
+        organization_id=org,
+        shown_subject=SUBJECT,
+        actor_id=actor,
+        view_id=view,
+        issued_at=int(datetime.now(UTC).timestamp()),
+    )
+    return {"value": value, "user": {"id": actor}, "view": {"id": view, "private_metadata": json.dumps(blob)}}
+
+
+def _two_org_catalogs():
+    """Distinct A and B catalogs, so an empty answer can only mean a refusal."""
+    return {
+        ORG_ID: _Snapshot([_Repo("A1", "acme-security/alpha")]),
+        ORG_B: _Snapshot([_Repo("B1", "acme-playground/beta")]),
+    }
+
+
+def _two_org_deps(**overrides):
+    catalogs = _two_org_catalogs()
+    base = {
+        "organizations": TWO_ORGS,
+        "read_catalog": MagicMock(side_effect=lambda *, organization_id: catalogs[organization_id]),
+    }
+    return _Deps(**{**base, **overrides})
+
+
+class TestTheMacBoundPicker:
+    def test_the_picker_serves_only_the_macd_orgs_catalog(self):
+        ack, deps = MagicMock(), _two_org_deps()
+
+        handler.handle_repository_options(ack, _picker_body(org=ORG_B), _deps=deps, allow_non_primary=True)
+
+        assert [o["value"] for o in ack.call_args.kwargs["options"]] == ["B1"]
+        deps.read_catalog.assert_called_once_with(organization_id=ORG_B)
+
+    def test_the_primary_org_control_is_served_with_the_default_arguments(self):
+        ack, deps = MagicMock(), _two_org_deps()
+
+        handler.handle_repository_options(ack, _picker_body(org=ORG_ID), _deps=deps)
+
+        assert [o["value"] for o in ack.call_args.kwargs["options"]] == ["A1"]
+
+    def test_a_mac_for_org_a_never_serves_org_bs_repositories(self):
+        """The attacker edits organization_id to B but keeps A's MAC."""
+        ack, deps = MagicMock(), _two_org_deps()
+        body = _picker_body(org=ORG_ID)
+        blob = json.loads(body["view"]["private_metadata"])
+        blob["organization_id"] = ORG_B
+        body["view"]["private_metadata"] = json.dumps(blob)
+
+        handler.handle_repository_options(ack, body, _deps=deps, allow_non_primary=True)
+
+        assert ack.call_args.kwargs["options"] == []
+        deps.read_catalog.assert_not_called()
+
+    @pytest.mark.parametrize("breakage", ["no_mac", "bad_mac", "not_json", "no_metadata", "other_actor", "other_view"])
+    def test_a_missing_or_bad_mac_returns_an_empty_list(self, breakage):
+        ack, deps = MagicMock(), _two_org_deps()
+        body = _picker_body(org=ORG_ID)
+        blob = json.loads(body["view"]["private_metadata"])
+        if breakage == "no_mac":
+            del blob["mac"]
+        elif breakage == "bad_mac":
+            blob["mac"] = "0" * 64
+        if breakage == "not_json":
+            body["view"]["private_metadata"] = "{not json"
+        elif breakage == "no_metadata":
+            del body["view"]["private_metadata"]
+        else:
+            body["view"]["private_metadata"] = json.dumps(blob)
+        if breakage == "other_actor":
+            body["user"] = {"id": "U_SOMEONE_ELSE"}
+        if breakage == "other_view":
+            body["view"]["id"] = "V_ANOTHER"
+
+        handler.handle_repository_options(ack, body, _deps=deps, allow_non_primary=True)
+
+        assert ack.call_args.kwargs["options"] == []
+        deps.read_catalog.assert_not_called()
+
+    def test_an_organization_supplied_beside_the_blob_is_never_read(self):
+        """Only the MAC-verified blob names the organization. A stray organization_id on the
+        view, the body or the blob's siblings must not move the catalog read."""
+        ack, deps = MagicMock(), _two_org_deps()
+        body = _picker_body(org=ORG_ID)
+        body["view"]["organization_id"] = ORG_B
+        body["organization_id"] = ORG_B
+
+        handler.handle_repository_options(ack, body, _deps=deps, allow_non_primary=True)
+
+        assert [o["value"] for o in ack.call_args.kwargs["options"]] == ["A1"]
+        deps.read_catalog.assert_called_once_with(organization_id=ORG_ID)
+
+    def test_an_unbound_verifier_returns_an_empty_list(self):
+        ack, deps = MagicMock(), _two_org_deps(verify_modal_metadata=None)
+
+        handler.handle_repository_options(ack, _picker_body(), _deps=deps)
+
+        assert ack.call_args.kwargs["options"] == []
+        deps.read_catalog.assert_not_called()
+
+    def test_an_org_outside_the_list_returns_an_empty_list(self):
+        """A genuine MAC over an org the deployment no longer lists."""
+        ack, deps = MagicMock(), _two_org_deps(organizations=ONE_ORG)
+
+        handler.handle_repository_options(ack, _picker_body(org=ORG_B), _deps=deps, allow_non_primary=True)
+
+        assert ack.call_args.kwargs["options"] == []
+        deps.read_catalog.assert_not_called()
+
+    def test_a_non_primary_mac_with_the_flag_off_returns_an_empty_list(self):
+        ack, deps = MagicMock(), _two_org_deps()
+
+        handler.handle_repository_options(ack, _picker_body(org=ORG_B), _deps=deps, allow_non_primary=False)
+        handler.handle_repository_options(ack, _picker_body(org=ORG_B), _deps=deps)
+
+        assert [c.kwargs["options"] for c in ack.call_args_list] == [[], []]
+        deps.read_catalog.assert_not_called()
+
+    def test_the_handler_module_never_reads_a_flag(self):
+        """Every multi_org_picker read lives in the boundary (the reader-set pin)."""
+        import ast
+        import inspect
+
+        names = {n.id for n in ast.walk(ast.parse(inspect.getsource(handler))) if isinstance(n, ast.Name)}
+        attrs = {n.attr for n in ast.walk(ast.parse(inspect.getsource(handler))) if isinstance(n, ast.Attribute)}
+        assert "is_enabled" not in names | attrs
+
+
+class TestTheOrgStepAndOrgBoundDetails:
+    def test_the_org_view_lists_the_logins_with_the_ids_as_values(self):
+        view = handler.build_org_select_view(TWO_ORGS)
+
+        assert view["type"] == "modal"
+        assert view["callback_id"] == "github_org_select_modal"
+        assert view["title"] == {"type": "plain_text", "text": "GitHub Access Request"}
+        assert view["submit"] == {"type": "plain_text", "text": "Next"}
+        assert view["close"] == {"type": "plain_text", "text": "Cancel"}
+        (block,) = view["blocks"]
+        assert block["type"] == "input"
+        assert block["block_id"] == "github_org_block"
+        element = block["element"]
+        assert element["type"] == "static_select" and element["action_id"] == "github_org_select"
+        assert "initial_option" not in element
+        assert element["options"] == [
+            {"text": {"type": "plain_text", "text": "acme-security"}, "value": ORG_ID},
+            {"text": {"type": "plain_text", "text": "acme-playground"}, "value": ORG_B},
+        ]
+
+    def test_the_constants_are_the_contract(self):
+        assert handler.GITHUB_ORG_SELECT_CALLBACK_ID == "github_org_select_modal"
+        assert handler.GITHUB_ORG_BLOCK_ID == "github_org_block"
+        assert handler.GITHUB_ORG_ACTION_ID == "github_org_select"
+
+    def test_choosing_an_org_resolves_identity_in_that_org_and_macs_that_org(self):
+        ack, deps = MagicMock(), _two_org_deps()
+        body = {"user": {"id": SLACK_USER}, "view": {"id": "V1"}}
+
+        modals._ack_github_details_modal(ack, body, _deps=deps, organization_id=ORG_B)
+
+        assert deps.resolve_identity.call_args.kwargs == {"slack_user_id": SLACK_USER, "organization_id": ORG_B}
+        assert deps.mint_modal_metadata.calls[0]["organization_id"] == ORG_B
+
+    def test_no_organization_means_the_primary_org(self):
+        ack, deps = MagicMock(), _two_org_deps()
+        body = {"user": {"id": SLACK_USER}, "view": {"id": "V1"}}
+
+        modals._ack_github_details_modal(ack, body, _deps=deps)
+
+        assert deps.resolve_identity.call_args.kwargs == {"slack_user_id": SLACK_USER, "organization_id": ORG_ID}
+        assert deps.mint_modal_metadata.calls[0]["organization_id"] == ORG_ID
+
+    def test_the_submit_halves_resolve_identity_in_the_primary_org(self):
+        deps = _Deps()
+        body = _github_view_body(metadata=_minted_github_metadata())
+
+        handler.submit(MagicMock(), body, _deps=deps)
+
+        assert deps.resolve_identity.call_args.kwargs["organization_id"] == ORG_ID
+
+
+class TestTheBoundaryCatalogMembership:
+    def _fields(self, org=ORG_ID):
+        return {
+            "slack_user_id": SLACK_USER,
+            "organization_id": org,
+            "repository_id": REPO_ID,
+            "role": "write",
+            "justification": "investigating incident 4821",
+            "requested_duration_hours": None,
+        }
+
+    def test_a_repository_outside_the_org_is_refused_before_identity_and_authority(self):
+        deps = _Deps(repository_in_catalog=MagicMock(return_value=False))
+
+        with pytest.raises(handler.RepositoryNotInOrganization):
+            handler.create_from_boundary(
+                fields=self._fields(), verified_actor_id=SLACK_USER, deps=deps, shown_subject=SUBJECT, now=deps.now
+            )
+
+        deps.repository_in_catalog.assert_called_once_with(organization_id=ORG_ID, repository_id=REPO_ID)
+        deps.resolve_identity.assert_not_called()
+        deps.create_request.assert_not_called()
+
+    def test_an_unbound_seam_refuses_rather_than_skips(self):
+        deps = _Deps(repository_in_catalog=None)
+
+        with pytest.raises(handler.RepositoryNotInOrganization):
+            handler.create_from_boundary(
+                fields=self._fields(), verified_actor_id=SLACK_USER, deps=deps, shown_subject=SUBJECT, now=deps.now
+            )
+
+        deps.create_request.assert_not_called()
+
+    def test_a_member_repository_proceeds_and_identity_is_resolved_in_the_orgs_snapshot(self):
+        deps = _Deps()
+
+        handler.create_from_boundary(
+            fields=self._fields(), verified_actor_id=SLACK_USER, deps=deps, shown_subject=SUBJECT, now=deps.now
+        )
+
+        assert deps.resolve_identity.call_args.kwargs == {"slack_user_id": SLACK_USER, "organization_id": ORG_ID}
+        assert deps.create_request.call_count == 1
+
+
+class TestTheDisplayContextOrgLogin:
+    def test_two_configured_orgs_fill_the_login(self):
+        deps = _Deps(organizations=TWO_ORGS)
+        record = _Record(_intent())
+
+        assert handler.display_context(record, deps).organization_login == "acme-security"
+
+    def test_one_configured_org_keeps_todays_id_only_line(self):
+        assert handler.display_context(_Record(_intent()), _Deps()).organization_login is None
+
+    def test_an_intent_org_missing_from_the_list_has_no_login(self):
+        record = _Record(dataclasses.replace(_intent(), organization_id="999"))
+
+        assert handler.display_context(record, _Deps(organizations=TWO_ORGS)).organization_login is None
+
+
 class TestRepositorySearchAndPagination:
     def test_the_repository_options_come_from_the_published_catalog(self):
         ack = MagicMock()
         deps = _Deps(read_catalog=MagicMock(return_value=_Snapshot([_Repo(), _Repo("2", "acme-security/api")])))
-        body = {"value": "", "view": {"private_metadata": _github_metadata()}}
+        body = _picker_body("")
 
         handler.handle_repository_options(ack, body, _deps=deps)
 
@@ -916,7 +1184,7 @@ class TestRepositorySearchAndPagination:
     def test_the_search_term_filters_the_options(self):
         ack = MagicMock()
         deps = _Deps(read_catalog=MagicMock(return_value=_Snapshot([_Repo(), _Repo("2", "acme-security/api-gateway")])))
-        body = {"value": "gateway", "view": {"private_metadata": _github_metadata()}}
+        body = _picker_body("gateway")
 
         handler.handle_repository_options(ack, body, _deps=deps)
 
@@ -932,7 +1200,7 @@ class TestRepositorySearchAndPagination:
                 return_value=_Snapshot([_Repo(), _Repo("2", "acme-security/old", writable=False, archived=True)])
             )
         )
-        body = {"value": "", "view": {"private_metadata": _github_metadata()}}
+        body = _picker_body("")
 
         handler.handle_repository_options(ack, body, _deps=deps)
 
@@ -942,7 +1210,7 @@ class TestRepositorySearchAndPagination:
         ack = MagicMock()
         repos = [_Repo(str(index), f"acme-security/repo-{index}") for index in range(150)]
         deps = _Deps(read_catalog=MagicMock(return_value=_Snapshot(repos)))
-        body = {"value": "", "view": {"private_metadata": _github_metadata()}}
+        body = _picker_body("")
 
         handler.handle_repository_options(ack, body, _deps=deps)
 
@@ -952,7 +1220,7 @@ class TestRepositorySearchAndPagination:
         """Slack shows "no results"; a raise would leave the picker spinning."""
         ack = MagicMock()
         deps = _Deps(read_catalog=MagicMock(side_effect=LookupError("no catalog snapshot has been published")))
-        body = {"value": "", "view": {"private_metadata": _github_metadata()}}
+        body = _picker_body("")
 
         handler.handle_repository_options(ack, body, _deps=deps)
 
@@ -1329,8 +1597,9 @@ class TestTheProductionWiringIsReal:
         authority seam unbound, whatever the feature's overall state. The
         submission is created by the boundary's own bundle instead.
         """
-        for name in ("GITHUB_CATALOG_TABLE", "GITHUB_ENTITLEMENTS_TABLE", "GITHUB_ORGANIZATION_ID"):
+        for name in ("GITHUB_CATALOG_TABLE", "GITHUB_ENTITLEMENTS_TABLE"):
             monkeypatch.setenv(name, "x")
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", "4242:acmesecurity")
 
         deps = handler.default_deps()
 
@@ -1356,12 +1625,12 @@ class TestTheProductionWiringIsReal:
         for name in (
             "GITHUB_CATALOG_TABLE",
             "GITHUB_ENTITLEMENTS_TABLE",
-            "GITHUB_ORGANIZATION_ID",
             "GITHUB_AUTHORITY_TABLE",
             "GITHUB_AUTHORITY_AUDIT_TABLE",
             "EVIDENCE_REPLAY_TABLE",
         ):
             monkeypatch.setenv(name, "x")
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", "4242:acmesecurity")
 
         deps = handler.boundary_deps()
 
@@ -1531,7 +1800,7 @@ class TestThePolicyEvaluationReceivesTheCorporateEmailNotTheEvidenceRef:
     """PRODUCTION BUG, live 2026-09-27: every GitHub request was refused
     ``requester_inactive`` even for an ACTIVE SCIM row.
 
-    ``_create_and_confirm`` (the Slack path) and ``create_from_web_boundary``
+    ``_create_and_confirm`` (the Slack path) and ``create_from_email_boundary``
     (the web path) both called ``deps.load_inputs(requester_email=identity.
     evidence_ref)``. ``evidence_ref`` is ``f"saml:{email}"``, never a bare
     email (see ``VerifiedGitHubIdentity``'s own field and
@@ -1605,7 +1874,7 @@ class TestThePolicyEvaluationReceivesTheCorporateEmailNotTheEvidenceRef:
         """RED on master: ``load_inputs`` receives ``"saml:dana@acme.example"``,
         not ``"dana@acme.example"`` -- ``identity.evidence_ref`` verbatim."""
         client = self._wire_real_slack_resolver(monkeypatch)
-        deps = _Deps(resolve_identity=handler._production_identity_resolver(MagicMock(), ORG_ID))
+        deps = _Deps(resolve_identity=handler._production_identity_resolver(MagicMock()))
         # Route the resolver's Slack client through our fake rather than the
         # real factory: the resolver's default path calls
         # ``src.services.slack_client.get_slack_client()``, which needs a live
@@ -1630,7 +1899,7 @@ class TestThePolicyEvaluationReceivesTheCorporateEmailNotTheEvidenceRef:
         the evaluation row -- the bug that survives past CREATE and fails at
         SUBMIT re-evaluation instead."""
         client = self._wire_real_slack_resolver(monkeypatch)
-        deps = _Deps(resolve_identity=handler._production_identity_resolver(MagicMock(), ORG_ID))
+        deps = _Deps(resolve_identity=handler._production_identity_resolver(MagicMock()))
         monkeypatch.setattr("src.services.slack_client.get_slack_client", lambda: client)
 
         modals.handle_details_submission(MagicMock(), _github_view_body(), _deps=deps)
@@ -1662,7 +1931,7 @@ class TestThePolicyEvaluationReceivesTheCorporateEmailNotTheEvidenceRef:
         """
         corporate_identity_seen: dict = {}
         client = self._wire_real_slack_resolver(monkeypatch, corporate_identity_seen=corporate_identity_seen)
-        deps = _Deps(resolve_identity=handler._production_identity_resolver(MagicMock(), ORG_ID))
+        deps = _Deps(resolve_identity=handler._production_identity_resolver(MagicMock()))
         monkeypatch.setattr("src.services.slack_client.get_slack_client", lambda: client)
 
         modals.handle_details_submission(MagicMock(), _github_view_body(), _deps=deps)
@@ -1690,9 +1959,7 @@ class TestThePolicyEvaluationReceivesTheCorporateEmailNotTheEvidenceRef:
         """
         client = self._wire_real_slack_resolver(monkeypatch)
         deps = _Deps(
-            resolve_identity=handler._production_identity_resolver(
-                MagicMock(), ORG_ID, slack_client_factory=lambda: client
-            )
+            resolve_identity=handler._production_identity_resolver(MagicMock(), slack_client_factory=lambda: client)
         )
         fields = handler.parse_submission(_github_view_body())
 
@@ -1713,7 +1980,7 @@ class TestThePolicyEvaluationReceivesTheCorporateEmailNotTheEvidenceRef:
         own ack/lazy pair -- so it needs the same pin ``submit`` already has,
         driven through the SAME real resolver."""
         client = self._wire_real_slack_resolver(monkeypatch)
-        deps = _Deps(resolve_identity=handler._production_identity_resolver(MagicMock(), ORG_ID))
+        deps = _Deps(resolve_identity=handler._production_identity_resolver(MagicMock()))
         monkeypatch.setattr("src.services.slack_client.get_slack_client", lambda: client)
 
         handler.submit_lazy(_github_view_body(), client=MagicMock(), _deps=deps)
@@ -1722,7 +1989,7 @@ class TestThePolicyEvaluationReceivesTheCorporateEmailNotTheEvidenceRef:
         assert deps.create_request.call_args.kwargs.get("requester_email") == self.PLAIN_EMAIL
 
     def test_the_web_submission_path_passes_the_plain_email_to_load_inputs_and_create_request(self):
-        """The web sibling of the two tests above. ``create_from_web_boundary``
+        """The web sibling of the two tests above. ``create_from_email_boundary``
         already has the verified email as a local variable (``email``,
         stripped from ``verified_email``) -- it must be what travels to both
         seams, never ``identity.evidence_ref``."""
@@ -1731,9 +1998,9 @@ class TestThePolicyEvaluationReceivesTheCorporateEmailNotTheEvidenceRef:
         # ("the two resolvers are not interchangeable"). ``_Deps()``'s
         # default now matches the SLACK contract, so it is overridden here.
         deps = _Deps(resolve_identity=MagicMock(return_value=_identity()))
-        verified_email = "alice@acme.example"
+        verified_email = "alice@example.test"
 
-        handler.create_from_web_boundary(
+        handler.create_from_email_boundary(
             fields={
                 "organization_id": ORG_ID,
                 "repository_id": REPO_ID,
@@ -1742,7 +2009,12 @@ class TestThePolicyEvaluationReceivesTheCorporateEmailNotTheEvidenceRef:
                 "requested_duration_hours": 4,
             },
             verified_email=verified_email,
+            surface="web",
+            shown_subject=None,
+            requester_slack_user_id=None,
             deps=deps,
+            now=deps.now,
+            deadline=None,
         )
 
         assert deps.load_inputs.call_args.kwargs["requester_email"] == verified_email
@@ -1818,12 +2090,12 @@ class TestTheBoundaryResolvesIdentityWithItsOwnClient:
         for name in (
             "GITHUB_CATALOG_TABLE",
             "GITHUB_ENTITLEMENTS_TABLE",
-            "GITHUB_ORGANIZATION_ID",
             "GITHUB_AUTHORITY_TABLE",
             "GITHUB_AUTHORITY_AUDIT_TABLE",
             "EVIDENCE_REPLAY_TABLE",
         ):
             monkeypatch.setenv(name, "x")
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", "4242:acmesecurity")
         monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "cloud-access-bot-slack-boundary")
         monkeypatch.delenv("SLACK_GATEWAY_FUNCTION_NAME", raising=False)
 
@@ -1849,7 +2121,7 @@ class TestTheBoundaryResolvesIdentityWithItsOwnClient:
 
         # IdentityUnresolved is the HONEST refusal; a KeyError is the defect.
         with pytest.raises(handler.IdentityUnresolved):
-            deps.resolve_identity(slack_user_id="U_BOUNDARY")
+            deps.resolve_identity(slack_user_id="U_BOUNDARY", organization_id=ORG_ID)
 
         assert captured.get("reached"), (
             "the resolver never reached the identity snapshot -- it failed earlier, "
@@ -1873,8 +2145,9 @@ class TestTheBoundaryResolvesIdentityWithItsOwnClient:
         """
         from unittest.mock import MagicMock
 
-        for name in ("GITHUB_CATALOG_TABLE", "GITHUB_ENTITLEMENTS_TABLE", "GITHUB_ORGANIZATION_ID"):
+        for name in ("GITHUB_CATALOG_TABLE", "GITHUB_ENTITLEMENTS_TABLE"):
             monkeypatch.setenv(name, "x")
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", "4242:acmesecurity")
 
         factory_client = MagicMock()
         factory_client.users_info.return_value = {
@@ -1900,7 +2173,7 @@ class TestTheBoundaryResolvesIdentityWithItsOwnClient:
 
         deps = handler.default_deps()
         with pytest.raises(handler.IdentityUnresolved):
-            deps.resolve_identity(slack_user_id="U_GENERAL")
+            deps.resolve_identity(slack_user_id="U_GENERAL", organization_id=ORG_ID)
 
         assert factory_client.users_info.called, (
             "default_deps must keep resolving through src.services.slack_client, whose "
@@ -2272,7 +2545,7 @@ class TestTheDetailsModalMintsTheMetadataMac:
     def test_default_deps_cannot_mint_so_the_general_lambda_renders_no_form(self, monkeypatch, caplog):
         import logging
 
-        monkeypatch.setenv("GITHUB_ORGANIZATION_ID", ORG_ID)
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", "4242:acmesecurity")
         monkeypatch.setenv("GITHUB_CATALOG_TABLE", "catalog")
         deps = handler.default_deps()
         assert deps.mint_modal_metadata is None
@@ -2302,7 +2575,7 @@ class TestTheDetailsModalMintsTheMetadataMac:
     def test_boundary_deps_binds_the_minter_and_default_deps_does_not(self, monkeypatch):
         import src.app_identity_boundary as boundary
 
-        monkeypatch.setenv("GITHUB_ORGANIZATION_ID", ORG_ID)
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", "4242:acmesecurity")
         monkeypatch.setenv("GITHUB_CATALOG_TABLE", "catalog")
         monkeypatch.setenv("GITHUB_AUTHORITY_TABLE", "authority")
         monkeypatch.setenv("GITHUB_AUTHORITY_AUDIT_TABLE", "audit")
@@ -2321,6 +2594,38 @@ class TestTheDetailsModalMintsTheMetadataMac:
         )
         verified = verify_metadata(minted, key=TEST_KEY, actor_id=SLACK_USER, view_id="V1", now_epoch=1000)
         assert verified.shown_subject == SUBJECT
+
+    def test_boundary_deps_verifies_what_it_mints_and_default_deps_cannot_verify(self, monkeypatch):
+        """THE PRODUCTION WIRING of the picker: the real bundle's verifier accepts its own
+        minter's blob for the same actor and view, and refuses another actor or view."""
+        import src.app_identity_boundary as boundary
+        from src.security.modal_metadata import MetadataRejected
+
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", "4242:acmesecurity")
+        monkeypatch.setenv("GITHUB_CATALOG_TABLE", "catalog")
+        monkeypatch.setenv("GITHUB_AUTHORITY_TABLE", "authority")
+        monkeypatch.setenv("GITHUB_AUTHORITY_AUDIT_TABLE", "audit")
+        monkeypatch.setenv("EVIDENCE_REPLAY_TABLE", "replay")
+        monkeypatch.setattr(handler, "_boundary_stores", lambda *a, **k: (MagicMock(), MagicMock(), MagicMock()))
+        deps = handler.boundary_deps()
+        monkeypatch.setattr(boundary, "_github_modal_metadata_key", lambda: TEST_KEY)
+
+        assert callable(deps.verify_modal_metadata)
+        assert handler.default_deps().verify_modal_metadata is None
+        assert handler.web_boundary_deps().verify_modal_metadata is None
+        blob = deps.mint_modal_metadata(
+            organization_id="4242",
+            shown_subject=SUBJECT,
+            actor_id=SLACK_USER,
+            view_id="V1",
+            issued_at=int(deps.now.timestamp()),
+        )
+        verified = deps.verify_modal_metadata(blob, actor_id=SLACK_USER, view_id="V1")
+        assert (verified.organization_id, verified.shown_subject) == ("4242", SUBJECT)
+        with pytest.raises(MetadataRejected):
+            deps.verify_modal_metadata(blob, actor_id="U_OTHER", view_id="V1")
+        with pytest.raises(MetadataRejected):
+            deps.verify_modal_metadata(blob, actor_id=SLACK_USER, view_id="V2")
 
     def test_the_minted_metadata_fits_slacks_3000_character_limit(self):
         ack = MagicMock()
@@ -2374,7 +2679,7 @@ class TestTheDetailsModalMintsTheMetadataMac:
 
 _BOUNDED_ENV = {
     "AWS_REGION": "us-east-1",
-    "GITHUB_ORGANIZATION_ID": ORG_ID,
+    "GITHUB_ORGANIZATIONS": "4242:acmesecurity",
     "GITHUB_CATALOG_TABLE": "gh-catalog",
     "GITHUB_AUTHORITY_TABLE": "gh-authority",
     "GITHUB_AUTHORITY_AUDIT_TABLE": "gh-authority-audit",
@@ -2440,7 +2745,7 @@ class TestBoundedSubmitDeps:
         import src.services.dynamo as dynamo_module
 
         catalog_stores: list = []
-        monkeypatch.setattr(catalog_module, "read_catalog_snapshot", lambda store: catalog_stores.append(store))
+        monkeypatch.setattr(catalog_module, "read_catalog_snapshot", lambda store, **_kw: catalog_stores.append(store))
         config_resources: list = []
         monkeypatch.setattr(
             dynamo_module,
@@ -2458,11 +2763,21 @@ class TestBoundedSubmitDeps:
         monkeypatch.setattr(handler, "_bounded_entitlement_store", _spy_entitlement)
 
         deps = handler.boundary_deps(deadline=_deadline())
-        deps.read_catalog()
+        deps.read_catalog(organization_id="4242")
+        # The submit-time membership check reads through the SAME bounded catalog store.
+        pointer_stores: list = []
+
+        def _spy_pointer(store, kind, *, organization_id):
+            pointer_stores.append(store)
+            raise SnapshotNotPublished(organization_id)
+
+        monkeypatch.setattr("src.github_jit.catalog.read_current_pointer", _spy_pointer)
+        assert deps.repository_in_catalog(organization_id="4242", repository_id="1") is False
         deps.read_approval_channel()
         deps.read_entitlement(organization_id=ORG_ID, repository_id=REPO_ID, github_user_id=GITHUB_USER_ID)
 
         (catalog_store,) = catalog_stores
+        assert pointer_stores == [catalog_store], "repository_in_catalog must use the bounded catalog store"
         _assert_ack_config(catalog_store.table.meta.client)
         (config_resource,) = config_resources
         _assert_ack_config(config_resource.meta.client)
@@ -2532,13 +2847,13 @@ class TestBoundedSubmitDeps:
         import src.github_jit.identity as identity_module
 
         monkeypatch.setattr(
-            identity_module, "read_identity_snapshot", lambda store: (_ for _ in ()).throw(LookupError("none"))
+            identity_module, "read_identity_snapshot", lambda store, **_kw: (_ for _ in ()).throw(LookupError("none"))
         )
         deadline = _deadline(elapsed=0.4)
-        resolve = handler._production_identity_resolver(MagicMock(), ORG_ID, deadline=deadline)
+        resolve = handler._production_identity_resolver(MagicMock(), deadline=deadline)
 
         with pytest.raises(handler.IdentityUnresolved) as excinfo:
-            resolve(slack_user_id=SLACK_USER)
+            resolve(slack_user_id=SLACK_USER, organization_id=ORG_ID)
 
         assert excinfo.value.reason == "identity_snapshot_unavailable"
         (client,) = fake_web_client.instances
@@ -2548,10 +2863,10 @@ class TestBoundedSubmitDeps:
         assert client.kwargs["token"] == "xoxb-test"
 
     def test_no_slack_budget_raises_submit_busy_before_any_slack_call(self, bounded_env, fake_web_client):
-        resolve = handler._production_identity_resolver(MagicMock(), ORG_ID, deadline=_deadline(elapsed=2.4))
+        resolve = handler._production_identity_resolver(MagicMock(), deadline=_deadline(elapsed=2.4))
 
         with pytest.raises(handler.SubmitBusy) as excinfo:
-            resolve(slack_user_id=SLACK_USER)
+            resolve(slack_user_id=SLACK_USER, organization_id=ORG_ID)
 
         assert excinfo.value.reason == "no_budget"
         assert fake_web_client.instances == []
@@ -2559,21 +2874,21 @@ class TestBoundedSubmitDeps:
     def test_a_users_info_failure_is_submit_busy_not_identity_unresolved(
         self, bounded_env, fake_web_client, monkeypatch
     ):
-        resolve = handler._production_identity_resolver(MagicMock(), ORG_ID, deadline=_deadline())
+        resolve = handler._production_identity_resolver(MagicMock(), deadline=_deadline())
         monkeypatch.setattr(fake_web_client, "response", TimeoutError("read timed out"))
 
         with pytest.raises(handler.SubmitBusy) as excinfo:
-            resolve(slack_user_id=SLACK_USER)
+            resolve(slack_user_id=SLACK_USER, organization_id=ORG_ID)
 
         assert excinfo.value.reason == "users_info_failed"
         assert isinstance(excinfo.value.__cause__, TimeoutError)
 
     def test_a_profile_without_email_is_still_identity_unresolved(self, bounded_env, fake_web_client, monkeypatch):
-        resolve = handler._production_identity_resolver(MagicMock(), ORG_ID, deadline=_deadline())
+        resolve = handler._production_identity_resolver(MagicMock(), deadline=_deadline())
         monkeypatch.setattr(fake_web_client, "response", {"user": {"profile": {}}})
 
         with pytest.raises(handler.IdentityUnresolved) as excinfo:
-            resolve(slack_user_id=SLACK_USER)
+            resolve(slack_user_id=SLACK_USER, organization_id=ORG_ID)
 
         assert excinfo.value.reason == "corporate_identity_unavailable"
         assert len(fake_web_client.instances[0].users_info_calls) == 1
@@ -2646,3 +2961,125 @@ def _identity_with_id(github_user_id: str) -> VerifiedGitHubIdentity:
         github_login=GITHUB_LOGIN,
         evidence_ref=f"saml:{EMAIL}",
     )
+
+
+class TestTheOrganizationReachesEverySnapshotReader:
+    """The organization is a per-call input to every snapshot reader, not a
+    value the reader recovers on its own. Each fake RECORDS what it received
+    and the test body asserts it, so a seam that dropped or hardcoded the
+    organization fails here."""
+
+    @staticmethod
+    def _record_identity_reads(monkeypatch):
+        seen: list = []
+
+        def _read(store, **kwargs):
+            seen.append(kwargs)
+            return object()
+
+        def _resolve(snapshot, *, corporate_identity, now, config):
+            del snapshot, corporate_identity, now, config
+            return type(
+                "Resolved",
+                (),
+                {"blocked_reason": None, "github_user_id": GITHUB_USER_ID, "github_login": GITHUB_LOGIN},
+            )()
+
+        monkeypatch.setattr("src.github_jit.identity.read_identity_snapshot", _read)
+        monkeypatch.setattr("src.github_jit.identity.resolve_identity_from_snapshot", _resolve)
+        return seen
+
+    def test_the_slack_resolver_reads_the_identity_snapshot_of_its_organization(self, monkeypatch):
+        seen = self._record_identity_reads(monkeypatch)
+        client = MagicMock()
+        client.users_info.return_value = {"ok": True, "user": {"profile": {"email": "dana@acme.example"}}}
+
+        resolve = handler._production_identity_resolver(MagicMock(), slack_client_factory=lambda: client)
+        resolve(slack_user_id="U1", organization_id="ORG-SLACK")
+
+        assert seen == [{"organization_id": "ORG-SLACK"}]
+
+    def test_the_web_resolver_reads_the_identity_snapshot_of_its_organization(self, monkeypatch):
+        seen = self._record_identity_reads(monkeypatch)
+
+        handler._web_identity_resolver(MagicMock())(
+            corporate_identity="dana@example.test", organization_id="ORG-WEB", surface="web"
+        )
+
+        assert seen == [{"organization_id": "ORG-WEB"}]
+
+    def test_display_context_asks_for_the_name_in_the_intents_organization(self):
+        deps = _Deps(read_repository_name=MagicMock(return_value="repo"))
+        record = MagicMock()
+        record.intent.repository_id = "R1"
+        record.intent.organization_id = "ORG-INTENT"
+        record.evaluation = {}
+
+        handler.display_context(record, deps)
+
+        deps.read_repository_name.assert_called_once_with("R1", organization_id="ORG-INTENT")
+
+    def test_the_default_bundle_passes_the_callers_organization_to_every_reader(self, monkeypatch):
+        calls: list = []
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", "4242:acmesecurity,5151:acme-playground")
+        monkeypatch.setenv("GITHUB_CATALOG_TABLE", "T")
+        monkeypatch.setattr(
+            "src.github_jit.catalog.read_catalog_snapshot", lambda store, **kw: calls.append(("catalog", kw))
+        )
+
+        bundle = handler.default_deps()
+        bundle.read_catalog(organization_id="5151")
+
+        assert (bundle.organization_id, bundle.organizations.ids) == ("4242", ("4242", "5151"))
+        assert calls == [("catalog", {"organization_id": "5151"})]
+
+
+class TestTheWebBoundaryBundleTakesTheOrganizationPerCall:
+    def test_web_boundary_deps_reads_the_catalog_of_the_requested_organization(self, monkeypatch):
+        calls: list = []
+        for name in (
+            "GITHUB_CATALOG_TABLE",
+            "GITHUB_AUTHORITY_TABLE",
+            "GITHUB_AUTHORITY_AUDIT_TABLE",
+            "EVIDENCE_REPLAY_TABLE",
+        ):
+            monkeypatch.setenv(name, "T")
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", "4242:acmesecurity,5151:acme-playground")
+        monkeypatch.setattr(handler, "_email_surface_stores", lambda *a, **k: (MagicMock(), MagicMock(), MagicMock()))
+        monkeypatch.setattr(handler, "_production_entitlement_reader", lambda region, **kw: None)
+        monkeypatch.setattr("src.github_jit.catalog.read_catalog_snapshot", lambda store, **kw: calls.append(kw))
+
+        bundle = handler.web_boundary_deps()
+        bundle.read_catalog(organization_id="5151")
+
+        assert bundle.organization_id == "4242"
+        assert bundle.repository_in_catalog is not None, "bound on the web bundle too (the web routes need it)"
+        assert bundle.repository_record is not None, "the email create refuses without the record seam"
+        assert calls == [{"organization_id": "5151"}]
+
+
+class TestRepositoryRecordReaderCatalogGate:
+    """Review A11: the email surfaces must tell "not published" (503) from "not in the catalog" (400)."""
+
+    def test_an_unpublished_catalog_raises_for_the_record_reader_only(self, monkeypatch):
+        def not_published(store, kind, *, organization_id):
+            raise SnapshotNotPublished(organization_id)
+
+        monkeypatch.setattr("src.github_jit.catalog.read_current_pointer", not_published)
+        store = MagicMock()
+        record = handler._catalog_record_reader(store)
+        with pytest.raises(SnapshotNotPublished):
+            record(organization_id="4242", repository_id="1")
+        assert handler.is_catalog_not_published(SnapshotNotPublished("4242"))
+
+        # The Slack path's membership reader keeps answering False for the same state.
+        assert handler._catalog_membership_reader(store)(organization_id="4242", repository_id="1") is False
+
+    def test_a_pointer_naming_another_organization_is_still_none(self, monkeypatch):
+        from src.github_jit.catalog import SnapshotOrganizationMismatch
+
+        def mismatch(store, kind, *, organization_id):
+            raise SnapshotOrganizationMismatch("other")
+
+        monkeypatch.setattr("src.github_jit.catalog.read_current_pointer", mismatch)
+        assert handler._catalog_record_reader(MagicMock())(organization_id="4242", repository_id="1") is None

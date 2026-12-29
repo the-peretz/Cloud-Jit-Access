@@ -68,9 +68,13 @@ pushes the row out with `last_reason="authority_error"`
 (`pending.AUTHORITY_ERROR_BACKOFF`), and RE-RAISES -- the error stays
 visible, but the row is never left both unmoved and unmarked.
 
-Everything of substance lives in ``src/github_jit/authority.py`` and
-``src/github_jit/policy.py``. This module only assembles the policy inputs
-from storage and hands them over -- the same shape every other handler in this
+TEAM REQUESTS take the same lease, the same approval and self-approval checks
+and the same order of gates; the STORED request's type picks the path (see
+``_dispatch_team``). Their envelope goes to the team grant queue.
+
+Everything of substance lives in ``src/github_jit/authority.py``,
+``src/github_jit/team_authority.py`` and ``src/github_jit/policy.py``. This
+module only assembles the policy inputs from storage and hands them over -- the same shape every other handler in this
 codebase has, and the reason the authority takes an explicit input bundle
 rather than reading storage itself (see that module's docstring).
 """
@@ -103,7 +107,26 @@ def _authority_store():
         table_name=get_table_name("github_authority"),
         audit_table_name=get_table_name("github_authority_audit"),
         region_name=os.environ.get("AWS_REGION"),
+        accept_teams=True,
     )
+
+
+def _team_store():
+    """Read only here (``read_grant``): the team workers write these rows."""
+    from src.config import get_table_name
+    from src.github_jit.team_entitlement_store import TeamEntitlementStore
+
+    return TeamEntitlementStore(
+        table_name=get_table_name("github_team_entitlements"), region_name=os.environ.get("AWS_REGION")
+    )
+
+
+def _catalog_store():
+    """The published team list's store (read only here)."""
+    from src.config import get_table_name
+    from src.github_jit.catalog import CatalogStore
+
+    return CatalogStore(table_name=get_table_name("github_catalog"), region_name=os.environ.get("AWS_REGION"))
 
 
 def _policy_store():
@@ -289,57 +312,16 @@ def _dispatch(intent_id, *, store, pending_store, owner, now):
         raise
 
 
-def _dispatch_body(intent_id, *, store, pending_store, owner, now):
-    """Steps 1-9 of the gate order -- see `lambda_handler`'s docstring."""
-    from src.core.flags import is_enabled
-    from src.github_jit import pending as pending_mod
-    from src.github_jit.authority import (
-        AUTHORITY_APPROVER,
-        AUTHORIZATION_EVIDENCE_ID,
-        AuthorityRefused,
-        authorize_execution,
-        record_cancellation,
-        reevaluate_before_execution,
-        resolve_installation,
-    )
-    from src.github_jit.authority_store import IntentCancelled
-    from src.github_jit.decision_status import classify_operation, operation_belongs_to_intent
-    from src.github_jit.inputs import load_policy_inputs
-    from src.github_jit.self_approval import is_web_actor, norm_email, requester_emails
-    from src.github_jit.signing import GRANT_ACTION, GRANT_AUDIENCE
+def _refuse_unapproved(intent_id, *, stored, store, pending_store, evaluation, decision, now) -> dict | None:
+    """The approval and self-approval gates, for both kinds of request.
 
-    # -- STEP 1: unknown intent. ------------------------------------------
-    stored = store.read_intent_for_action(intent_id)
-    if stored is None:
-        logger.warning("github_jit.authority.unknown_intent intent_id=%s", intent_id)
-        pending_store.close(intent_id, reason="unknown_intent", now=now)
-        return {"outcome": "deny", "reason": "unknown_intent"}
+    Closes the row and returns the answer, or ``None`` when a decision row
+    approves this request and its approver is not the requester.
+    """
+    from src.github_jit.authority import AUTHORITY_APPROVER
+    from src.github_jit.requester_ids import is_email_actor
+    from src.github_jit.self_approval import norm_email, requester_emails
 
-    # -- STEP 2: not_submitted. --------------------------------------------
-    submission = store.read_evidence(intent_id, "submission")
-    if submission is None:
-        logger.error("github_jit.authority.not_submitted intent_id=%s", intent_id)
-        pending_store.close(intent_id, reason="not_submitted", now=now)
-        return {"outcome": "deny", "reason": "not_submitted"}
-
-    evaluation = store.read_evidence(intent_id, "evaluation") or {}
-
-    # -- STEP 3: not_approved. ----------------------------------------------
-    #
-    # AN APPROVAL IS A DECISION ROW, AND NOTHING ELSE COUNTS.
-    #
-    # ``_evaluate`` computes ``approved_duration_hours`` for EVERY request,
-    # including one routed to manual approval -- it is "what would be
-    # granted if this were approved", not "what was approved". Falling
-    # back to it would let a pending, never-approved manual request
-    # re-evaluate clean, claim, and execute: an authorization hole, and a
-    # silent one, because the log line would read execution_authorized.
-    #
-    # So the ONE representation of "approved" is a decision evidence row
-    # whose decision is "approve". Automatic approval writes that row at
-    # creation for exactly this reason, rather than being inferred from
-    # the mode.
-    decision = store.read_evidence(intent_id, "decision") or {}
     if decision.get("decision") != "approve":
         logger.warning(
             "github_jit.authority.not_approved intent_id=%s decision=%s",
@@ -406,7 +388,7 @@ def _dispatch_body(intent_id, *, store, pending_store, owner, now):
             _log_dispatch_failed(intent_id, "self_approval")
             pending_store.close(intent_id, reason="self_approval", now=now)
             return {"outcome": "deny", "reason": "self_approval"}
-        if is_web_actor(stored.intent.actor_id):
+        if is_email_actor(stored.intent.actor_id):
             # Opus review I2: an UNVERIFIABLE requester. `requester_emails`
             # can legitimately return an EMPTY frozenset (a `web:` actor
             # whose email is blank after stripping, paired with a
@@ -438,6 +420,373 @@ def _dispatch_body(intent_id, *, store, pending_store, owner, now):
                 _log_dispatch_failed(intent_id, "self_approval")
                 pending_store.close(intent_id, reason="self_approval", now=now)
                 return {"outcome": "deny", "reason": "self_approval"}
+
+    return None
+
+
+def _refuse_undue(intent_id, *, authorization, pending_store, store, now) -> dict | None:
+    """Steps 5 and 6, for both kinds of request."""
+    from src.github_jit import pending as pending_mod
+    from src.github_jit.authority import record_cancellation
+
+    # -- STEP 5: already sent this generation and not yet expired. ---------
+    row = pending_store.read(intent_id)
+    sent_generation = row.get("sent_generation") if row else None
+    sent_expires_at = row.get("sent_expires_at") if row else None
+    if (
+        sent_generation is not None
+        and authorization is not None
+        and int(sent_generation) == int(authorization.get("generation", -1))
+        and sent_expires_at is not None
+        and str(sent_expires_at) > pending_mod.iso(now)
+    ):
+        pending_store.push_due(
+            intent_id,
+            datetime.fromisoformat(str(sent_expires_at)) + timedelta(seconds=60),
+            last_reason="already_sent",
+        )
+        return {"outcome": "skip", "reason": "already_sent"}
+
+    # -- STEP 6: dispatch window elapsed since approval. --------------------
+    approved_at_raw = row.get("approved_at") if row else None
+    if approved_at_raw is not None:
+        approved_at = datetime.fromisoformat(str(approved_at_raw))
+        if now - approved_at > pending_mod.DISPATCH_WINDOW:
+            record_cancellation(
+                store=store, intent_id=intent_id, reason="dispatch_expired", actor_id="authority", now=now
+            )
+            pending_store.close(intent_id, reason="dispatch_expired", now=now)
+            _log_dispatch_failed(intent_id, "dispatch_expired")
+            return {"outcome": "deny", "reason": "dispatch_expired"}
+
+    return None
+
+
+def _refuse_exhausted(intent_id, *, pending_store, store, now) -> dict | None:
+    """Step 8, for both kinds of request."""
+    from src.github_jit import pending as pending_mod
+    from src.github_jit.authority import record_cancellation
+
+    # -- STEP 8: attempts, incremented BEFORE minting. ----------------------
+    attempts = pending_store.increment_attempts(intent_id)
+    if attempts > pending_mod.MAX_DISPATCH_ATTEMPTS:
+        record_cancellation(
+            store=store, intent_id=intent_id, reason="dispatch_exhausted", actor_id="authority", now=now
+        )
+        pending_store.close(intent_id, reason="dispatch_exhausted", now=now)
+        _log_dispatch_failed(intent_id, "dispatch_exhausted")
+        return {"outcome": "deny", "reason": "dispatch_exhausted"}
+
+    return None
+
+
+def _installation_refused(intent_id, reason, *, pending_store, now) -> dict:
+    """Keep the request: the installation document is configuration."""
+    # .reason, never str(exc): an authorization refusal's message may
+    # quote caller-influenced identifiers, and this module's logs are
+    # the audit surface.
+    logger.warning(
+        "github_jit.authority.installation_refused intent_id=%s reason=%s",
+        intent_id,
+        reason,
+    )
+    # A CONFIGURATION STATE, not a terminal one: an administrator may
+    # seed the installation document at any time, so the row is
+    # pushed out rather than closed. `should_invoke_authority` (F's
+    # own PF3 guard) will not re-invoke this handler before the due
+    # time arrives, so this no longer burns an attempt every pass.
+    pending_store.push_due(intent_id, now + timedelta(minutes=10), last_reason=reason)
+    return {"outcome": "deny", "reason": reason}
+
+
+def _keep_for_later(intent_id, reason, *, pending_store, now) -> dict:
+    """Leave the request open and look again in ten minutes."""
+    pending_store.push_due(intent_id, now + timedelta(minutes=10), last_reason=reason)
+    return {"outcome": "deny", "reason": reason}
+
+
+def _send_authorization(intent_id, issued, *, queue_url, message, ttl_seconds, pending_store, now) -> None:
+    """Send one signed envelope to its worker queue and record that it went."""
+    # TASK 20: HAND THE SIGNED ENVELOPE TO THE WORKER, and record ONLY AFTER
+    # the send succeeds.
+    #
+    # THE ORDER IS THE SAFETY PROPERTY. A send that raises must leave
+    # `sent_generation` UNSET -- never set alongside or before the send --
+    # because `_dispatch`'s exception wrapper (module docstring, fix round
+    # 1) catches whatever propagates from here, pushes the row out with
+    # `last_reason="authority_error"`, and RE-RAISES so Lambda's async retry
+    # re-enters this handler. That retry must see no `sent_generation`, so
+    # it mints a FRESH generation (superseding this one) rather than
+    # believing generation `issued.generation` already went out when it
+    # never left this process. Deliberately NOT wrapped in try/except here:
+    # a caught-and-swallowed send failure would be indistinguishable from a
+    # send that actually happened.
+    #
+    # THE EXPIRY GUARDING THE SEND is THE SAME `ttl_seconds` THE ENVELOPE
+    # WAS SIGNED FOR (hoisted above) -- a `sent_expires_at` that outlived the
+    # envelope would make step 5's already-sent gate shield a token that can
+    # no longer verify.
+    sent_expires_at = now + timedelta(seconds=ttl_seconds)
+    _sqs_client().send_message(QueueUrl=queue_url, MessageBody=json.dumps(message))
+    logger.info(
+        "github_jit.authority.authorization_sent intent_id=%s generation=%s",
+        intent_id,
+        issued.generation,
+    )
+    pending_store.record_sent_generation(intent_id, issued.generation, expires_at=sent_expires_at)
+    pending_store.push_due(intent_id, sent_expires_at + timedelta(seconds=60), last_reason="sent")
+
+
+def _dispatch_team(intent_id, *, stored, store, pending_store, evaluation, decision, owner, now) -> dict:
+    """``_dispatch_body`` from step 3 on, for a team request.
+
+    What differs from a repository request: a permanent one has no hours and
+    never proceeds on an automatic decision; "already done" is read from the
+    team grant row; the team switch also stops it; and a team list that cannot
+    be read or does not offer the team keeps the request for later.
+    """
+    from src.core.flags import is_enabled
+    from src.core.provider_catalog import GITHUB_TEAM_RULE_PROVIDER
+    from src.github_jit.authority import (
+        AUTHORITY_APPROVER,
+        AUTHORIZATION_EVIDENCE_ID,
+        AuthorityRefused,
+        record_cancellation,
+        resolve_installation,
+    )
+    from src.github_jit.authority_store import IntentCancelled
+    from src.github_jit.inputs import load_policy_inputs
+    from src.github_jit.org_config import parse_organizations
+    from src.github_jit.policy import TEAM_ROLE
+    from src.github_jit.team_authority import authorize_team_execution, reevaluate_team
+    from src.github_jit.team_catalog import read_team_snapshot
+    from src.github_jit.team_models import PERMANENT, team_grant_id
+    from src.github_jit.team_signing import ADD_TEAM_MEMBER_ACTION
+
+    intent = stored.intent
+    approved_hours = decision.get("approved_duration_hours")
+    permanent = intent.grant_mode == PERMANENT
+    if permanent and decision.get("approver_id") == AUTHORITY_APPROVER:
+        # Creation and re-evaluation both require a human for this. A row that
+        # says otherwise is not an approval.
+        logger.warning("github_jit.authority.permanent_without_human intent_id=%s", intent_id)
+        _log_dispatch_failed(intent_id, "not_approved")
+        pending_store.close(intent_id, reason="not_approved", now=now)
+        return {"outcome": "deny", "reason": "not_approved"}
+    # Hours must be absent for a permanent request and present for any other.
+    if (approved_hours is None) != permanent:
+        logger.warning("github_jit.authority.no_approved_duration intent_id=%s", intent_id)
+        # A malformed decision leaves the person on "applying": page.
+        _log_dispatch_failed(intent_id, "no_approved_duration")
+        pending_store.close(intent_id, reason="no_approved_duration", now=now)
+        return {"outcome": "deny", "reason": "no_approved_duration"}
+
+    # -- the grant row is this request's own: its id comes from the intent.
+    authorization = store.read_evidence(intent_id, AUTHORIZATION_EVIDENCE_ID)
+    if authorization is not None:
+        grant = _team_store().read_grant(intent.entitlement_key(), team_grant_id(intent_id))
+        if grant is not None and grant.state == "failed":
+            record_cancellation(store=store, intent_id=intent_id, reason="grant_failed", actor_id="authority", now=now)
+            pending_store.close(intent_id, reason="grant_failed", now=now)
+            return {"outcome": "deny", "reason": "grant_failed"}
+        # ``reserved`` is a delivery that stopped before anything reached GitHub.
+        if grant is not None and grant.state != "reserved":
+            pending_store.close(intent_id, reason="handed_to_reconcile", now=now)
+            return {"outcome": "skip", "reason": "handed_to_reconcile"}
+
+    refused = _refuse_undue(intent_id, authorization=authorization, pending_store=pending_store, store=store, now=now)
+    if refused is not None:
+        return refused
+
+    if not is_enabled("github_jit.grant_enabled") or not is_enabled("github_jit.team_requests"):
+        record_cancellation(store=store, intent_id=intent_id, reason="granting_paused", actor_id="authority", now=now)
+        pending_store.close(intent_id, reason="granting_paused", now=now)
+        return {"outcome": "deny", "reason": "granting_paused"}
+
+    refused = _refuse_exhausted(intent_id, pending_store=pending_store, store=store, now=now)
+    if refused is not None:
+        return refused
+
+    inputs = load_policy_inputs(
+        role=TEAM_ROLE,
+        requester_email=evaluation.get("requester_email") or "",
+        provider=GITHUB_TEAM_RULE_PROVIDER,
+    )
+    try:
+        snapshot = read_team_snapshot(_catalog_store())
+    except LookupError as error:
+        logger.warning(
+            "github_jit.authority.team_list_unreadable intent_id=%s exception_class=%s",
+            intent_id,
+            type(error).__name__,
+        )
+        return _keep_for_later(intent_id, "team_unavailable", pending_store=pending_store, now=now)
+    verdict = reevaluate_team(
+        store=store,
+        intent=intent,
+        # A stored number is a ``Decimal``, which signing refuses.
+        approved_duration_hours=None if permanent else int(approved_hours),
+        stored_evaluation=evaluation,
+        inputs=inputs,
+        snapshot=snapshot,
+        config=_config(),
+        now=now,
+    )
+    if verdict.outcome != "proceed":
+        logger.warning(
+            "github_jit.authority.execution_refused intent_id=%s outcome=%s reason=%s",
+            intent_id,
+            verdict.outcome,
+            verdict.reason,
+        )
+        # The list is at fault, not the request: not cancelled, so not closed.
+        if verdict.reason == "team_unavailable":
+            return _keep_for_later(intent_id, verdict.reason, pending_store=pending_store, now=now)
+        pending_store.close(intent_id, reason=verdict.reason, now=now)
+        return {"outcome": verdict.outcome, "reason": verdict.reason}
+
+    try:
+        store.claim_intent_for_execution(intent_id, worker_id=owner, now=now)
+    except IntentCancelled:
+        logger.warning("github_jit.authority.claim_cancelled intent_id=%s", intent_id)
+        pending_store.close(intent_id, reason="cancelled", now=now)
+        return {"outcome": "deny", "reason": "cancelled"}
+
+    try:
+        installation_id = resolve_installation(
+            _policy_store(),
+            organization_id=intent.organization_id,
+            configured_organizations=parse_organizations(os.environ["GITHUB_ORGANIZATIONS"]).ids,
+        )
+    except AuthorityRefused as refused:
+        return _installation_refused(intent_id, refused.reason, pending_store=pending_store, now=now)
+
+    # The version the approver decided under, with no fallback, as for repositories.
+    policy_version = decision.get("policy_version")
+    if not policy_version:
+        logger.warning("github_jit.authority.no_policy_version intent_id=%s", intent_id)
+        _log_dispatch_failed(intent_id, "no_policy_version")
+        pending_store.close(intent_id, reason="no_policy_version", now=now)
+        return {"outcome": "deny", "reason": "no_policy_version"}
+
+    ttl_seconds = _config().execution_authorization_ttl_seconds
+    try:
+        issued = authorize_team_execution(
+            store=store,
+            signer=_signer(),
+            intent=intent,
+            # The verdict's hours, never the decision's: signing has no limit of its own.
+            approved_duration_hours=verdict.approved_duration_hours,
+            policy_version=str(policy_version),
+            installation_id=installation_id,
+            ttl_seconds=ttl_seconds,
+            now=now,
+        )
+    except IntentCancelled:
+        logger.warning("github_jit.authority.authorization_cancelled intent_id=%s", intent_id)
+        pending_store.close(intent_id, reason="cancelled", now=now)
+        return {"outcome": "deny", "reason": "cancelled"}
+
+    logger.info(
+        "github_jit.authority.execution_authorized intent_id=%s hours=%s generation=%s",
+        intent_id,
+        verdict.approved_duration_hours,
+        issued.generation,
+    )
+    _send_authorization(
+        intent_id,
+        issued,
+        queue_url=os.environ["GITHUB_TEAM_GRANT_QUEUE_URL"],
+        message={"action": ADD_TEAM_MEMBER_ACTION, "authorization": issued.token},
+        ttl_seconds=ttl_seconds,
+        pending_store=pending_store,
+        now=now,
+    )
+    # No token in the answer, for the reason ``_dispatch_body`` gives.
+    return {
+        "outcome": "proceed",
+        "approved_duration_hours": verdict.approved_duration_hours,
+        "operation_generation": issued.generation,
+        "grant_deadline": issued.grant_deadline.isoformat(),
+    }
+
+
+def _dispatch_body(intent_id, *, store, pending_store, owner, now):
+    """Steps 1-9 of the gate order -- see `lambda_handler`'s docstring."""
+    from src.core.flags import is_enabled
+    from src.github_jit.authority import (
+        AUTHORIZATION_EVIDENCE_ID,
+        AuthorityRefused,
+        authorize_execution,
+        record_cancellation,
+        reevaluate_before_execution,
+        resolve_installation,
+    )
+    from src.github_jit.authority_store import IntentCancelled
+    from src.github_jit.decision_status import classify_operation, operation_belongs_to_intent
+    from src.github_jit.inputs import load_policy_inputs
+    from src.github_jit.org_config import parse_organizations
+    from src.github_jit.signing import GRANT_ACTION, GRANT_AUDIENCE
+    from src.github_jit.target_kinds import TEAM
+    from src.github_jit.team_models import kind_of_intent
+
+    # -- STEP 1: unknown intent. ------------------------------------------
+    stored = store.read_intent_for_action(intent_id)
+    if stored is None:
+        logger.warning("github_jit.authority.unknown_intent intent_id=%s", intent_id)
+        pending_store.close(intent_id, reason="unknown_intent", now=now)
+        return {"outcome": "deny", "reason": "unknown_intent"}
+
+    # -- STEP 2: not_submitted. --------------------------------------------
+    submission = store.read_evidence(intent_id, "submission")
+    if submission is None:
+        logger.error("github_jit.authority.not_submitted intent_id=%s", intent_id)
+        pending_store.close(intent_id, reason="not_submitted", now=now)
+        return {"outcome": "deny", "reason": "not_submitted"}
+
+    evaluation = store.read_evidence(intent_id, "evaluation") or {}
+
+    # -- STEP 3: not_approved. ----------------------------------------------
+    #
+    # AN APPROVAL IS A DECISION ROW, AND NOTHING ELSE COUNTS.
+    #
+    # ``_evaluate`` computes ``approved_duration_hours`` for EVERY request,
+    # including one routed to manual approval -- it is "what would be
+    # granted if this were approved", not "what was approved". Falling
+    # back to it would let a pending, never-approved manual request
+    # re-evaluate clean, claim, and execute: an authorization hole, and a
+    # silent one, because the log line would read execution_authorized.
+    #
+    # So the ONE representation of "approved" is a decision evidence row
+    # whose decision is "approve". Automatic approval writes that row at
+    # creation for exactly this reason, rather than being inferred from
+    # the mode.
+    decision = store.read_evidence(intent_id, "decision") or {}
+    refused = _refuse_unapproved(
+        intent_id,
+        stored=stored,
+        store=store,
+        pending_store=pending_store,
+        evaluation=evaluation,
+        decision=decision,
+        now=now,
+    )
+    if refused is not None:
+        return refused
+
+    # THE STORED REQUEST'S TYPE PICKS THE PATH, never anything in the event,
+    # and before anything that claims or signs: those writes do not check it.
+    if kind_of_intent(stored.intent) == TEAM:
+        return _dispatch_team(
+            intent_id,
+            stored=stored,
+            store=store,
+            pending_store=pending_store,
+            evaluation=evaluation,
+            decision=decision,
+            owner=owner,
+            now=now,
+        )
 
     approved_hours = decision.get("approved_duration_hours")
     if approved_hours is None:
@@ -471,35 +820,10 @@ def _dispatch_body(intent_id, *, store, pending_store, owner, now):
             # classification == "not_this_grant": falls through -- no
             # operation for THIS dispatch, proceed as if none existed.
 
-    # -- STEP 5: already sent this generation and not yet expired. ---------
-    row = pending_store.read(intent_id)
-    sent_generation = row.get("sent_generation") if row else None
-    sent_expires_at = row.get("sent_expires_at") if row else None
-    if (
-        sent_generation is not None
-        and authorization is not None
-        and int(sent_generation) == int(authorization.get("generation", -1))
-        and sent_expires_at is not None
-        and str(sent_expires_at) > pending_mod.iso(now)
-    ):
-        pending_store.push_due(
-            intent_id,
-            datetime.fromisoformat(str(sent_expires_at)) + timedelta(seconds=60),
-            last_reason="already_sent",
-        )
-        return {"outcome": "skip", "reason": "already_sent"}
-
-    # -- STEP 6: dispatch window elapsed since approval. --------------------
-    approved_at_raw = row.get("approved_at") if row else None
-    if approved_at_raw is not None:
-        approved_at = datetime.fromisoformat(str(approved_at_raw))
-        if now - approved_at > pending_mod.DISPATCH_WINDOW:
-            record_cancellation(
-                store=store, intent_id=intent_id, reason="dispatch_expired", actor_id="authority", now=now
-            )
-            pending_store.close(intent_id, reason="dispatch_expired", now=now)
-            _log_dispatch_failed(intent_id, "dispatch_expired")
-            return {"outcome": "deny", "reason": "dispatch_expired"}
+    # -- STEPS 5 and 6: already sent, and the dispatch window. ---------------
+    refused = _refuse_undue(intent_id, authorization=authorization, pending_store=pending_store, store=store, now=now)
+    if refused is not None:
+        return refused
 
     # -- STEP 7: grant_enabled read at RUNTIME (I5/Q7). ----------------------
     if not is_enabled("github_jit.grant_enabled"):
@@ -507,15 +831,27 @@ def _dispatch_body(intent_id, *, store, pending_store, owner, now):
         pending_store.close(intent_id, reason="granting_paused", now=now)
         return {"outcome": "deny", "reason": "granting_paused"}
 
-    # -- STEP 8: attempts, incremented BEFORE minting. ----------------------
-    attempts = pending_store.increment_attempts(intent_id)
-    if attempts > pending_mod.MAX_DISPATCH_ATTEMPTS:
-        record_cancellation(
-            store=store, intent_id=intent_id, reason="dispatch_exhausted", actor_id="authority", now=now
-        )
-        pending_store.close(intent_id, reason="dispatch_exhausted", now=now)
-        _log_dispatch_failed(intent_id, "dispatch_exhausted")
-        return {"outcome": "deny", "reason": "dispatch_exhausted"}
+    # -- STEP 7b: a NON-PRIMARY org is refused while multi_org_picker is off. --
+    # granting_paused is reused: CANCELLATION_REASONS is an exact pinned set.
+    # The primary org is the first GITHUB_ORGANIZATIONS entry. An org that is
+    # not configured at all is left to resolve_installation, which refuses it
+    # as organization_not_configured whatever the flag says.
+    configured = parse_organizations(os.environ["GITHUB_ORGANIZATIONS"])
+    intent_org = stored.intent.organization_id
+    if (
+        intent_org in configured
+        and intent_org != configured.primary.organization_id
+        and not is_enabled("github_jit.multi_org_picker")
+    ):
+        logger.warning("github_jit.authority.organization_paused organization=%s", stored.intent.organization_id)
+        record_cancellation(store=store, intent_id=intent_id, reason="granting_paused", actor_id="authority", now=now)
+        pending_store.close(intent_id, reason="granting_paused", now=now)
+        return {"outcome": "deny", "reason": "granting_paused"}
+
+    # -- STEP 8: attempts. ----------------------------------------------------
+    refused = _refuse_exhausted(intent_id, pending_store=pending_store, store=store, now=now)
+    if refused is not None:
+        return refused
 
     # -- STEP 9: the pre-existing flow: re-evaluate, claim, resolve, sign. --
     inputs = load_policy_inputs(
@@ -561,23 +897,13 @@ def _dispatch_body(intent_id, *, store, pending_store, owner, now):
     # administrator who moves the installation must see the next grant
     # use the new one.
     try:
-        installation_id = resolve_installation(_policy_store(), organization_id=stored.intent.organization_id)
-    except AuthorityRefused as refused:
-        # .reason, never str(exc): an authorization refusal's message may
-        # quote caller-influenced identifiers, and this module's logs are
-        # the audit surface.
-        logger.warning(
-            "github_jit.authority.installation_refused intent_id=%s reason=%s",
-            intent_id,
-            refused.reason,
+        installation_id = resolve_installation(
+            _policy_store(),
+            organization_id=stored.intent.organization_id,
+            configured_organizations=parse_organizations(os.environ["GITHUB_ORGANIZATIONS"]).ids,
         )
-        # A CONFIGURATION STATE, not a terminal one: an administrator may
-        # seed the installation document at any time, so the row is
-        # pushed out rather than closed. `should_invoke_authority` (F's
-        # own PF3 guard) will not re-invoke this handler before the due
-        # time arrives, so this no longer burns an attempt every pass.
-        pending_store.push_due(intent_id, now + timedelta(minutes=10), last_reason=refused.reason)
-        return {"outcome": "deny", "reason": refused.reason}
+    except AuthorityRefused as refused:
+        return _installation_refused(intent_id, refused.reason, pending_store=pending_store, now=now)
 
     # POLICY VERSION FROM THE DECISION ROW, not from the fresh
     # re-evaluation. The envelope must say which policy AUTHORIZED this,
@@ -638,39 +964,15 @@ def _dispatch_body(intent_id, *, store, pending_store, owner, now):
         issued.generation,
     )
 
-    # TASK 20: HAND THE SIGNED ENVELOPE TO THE WORKER, and record ONLY AFTER
-    # the send succeeds.
-    #
-    # THE ORDER IS THE SAFETY PROPERTY. A send that raises must leave
-    # `sent_generation` UNSET -- never set alongside or before the send --
-    # because `_dispatch`'s exception wrapper (module docstring, fix round
-    # 1) catches whatever propagates from here, pushes the row out with
-    # `last_reason="authority_error"`, and RE-RAISES so Lambda's async retry
-    # re-enters this handler. That retry must see no `sent_generation`, so
-    # it mints a FRESH generation (superseding this one) rather than
-    # believing generation `issued.generation` already went out when it
-    # never left this process. Deliberately NOT wrapped in try/except here:
-    # a caught-and-swallowed send failure would be indistinguishable from a
-    # send that actually happened.
-    #
-    # THE EXPIRY GUARDING THE SEND is THE SAME `ttl_seconds` THE ENVELOPE
-    # WAS SIGNED FOR (hoisted above) -- a `sent_expires_at` that outlived the
-    # envelope would make step 5's already-sent gate shield a token that can
-    # no longer verify.
-    sent_expires_at = now + timedelta(seconds=ttl_seconds)
-    _sqs_client().send_message(
-        QueueUrl=os.environ["GITHUB_GRANT_QUEUE_URL"],
-        MessageBody=json.dumps(
-            {"authorization": issued.token, "intent_id": intent_id, "generation": issued.generation}
-        ),
-    )
-    logger.info(
-        "github_jit.authority.authorization_sent intent_id=%s generation=%s",
+    _send_authorization(
         intent_id,
-        issued.generation,
+        issued,
+        queue_url=os.environ["GITHUB_GRANT_QUEUE_URL"],
+        message={"authorization": issued.token, "intent_id": intent_id, "generation": issued.generation},
+        ttl_seconds=ttl_seconds,
+        pending_store=pending_store,
+        now=now,
     )
-    pending_store.record_sent_generation(intent_id, issued.generation, expires_at=sent_expires_at)
-    pending_store.push_due(intent_id, sent_expires_at + timedelta(seconds=60), last_reason="sent")
 
     return {
         "outcome": "proceed",

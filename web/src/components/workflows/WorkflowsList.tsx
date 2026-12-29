@@ -47,6 +47,8 @@ import {
 } from "../../api/workflows";
 import { useAdminPermissions, useScimGroups } from "../../api/directory";
 import { useAccounts } from "../../hooks/useAccounts";
+import { useMe } from "../../api/ApiProvider";
+import { canEdit, canView } from "../../lib/consolePermissions";
 import { useProviders } from "../../hooks/useProviders";
 import type { Workflow, WorkflowConditions, WorkflowWrite } from "../../api/types";
 import { LEGACY_PROVIDER_IDS, orderProviderIds } from "../../lib/searchParams";
@@ -94,20 +96,26 @@ function actionSummary(workflow: Workflow): string {
 }
 
 export function WorkflowsList() {
-  const query = useWorkflows();
   const createWorkflow = useCreateWorkflow();
   const updateWorkflow = useUpdateWorkflow();
   const deleteWorkflow = useDeleteWorkflow();
   const reorderWorkflows = useReorderWorkflows();
-  // The builder dialog's own option lists — same admin-only reads
-  // the ordered access-rules console already uses for the identical reason:
-  // an admin must be able to author the FIRST rule naming a group nobody has
-  // referenced yet, and a permission the admin catalog carries even when the
-  // admin themselves is ineligible for it.
-  const groups = useScimGroups();
-  const permissions = useAdminPermissions();
+  // Seeing the rules and changing them are separate: a console `workflows`
+  // viewer gets the list with no control that writes.
+  const me = useMe();
+  const mayEdit = canEdit(me.data, "workflows");
+  const canRead = canView(me.data, "workflows");
+  const query = useWorkflows({ enabled: canRead });
+  // The builder dialog's own option lists — same reads the ordered access-rules
+  // console already uses for the identical reason: an admin must be able to
+  // author the FIRST rule naming a group nobody has referenced yet, and a
+  // permission the admin catalog carries even when the admin themselves is
+  // ineligible for it. The server refuses them to anyone without the area, so
+  // they are not asked for.
+  const groups = useScimGroups({ enabled: canRead });
+  const permissions = useAdminPermissions({ enabled: canRead });
   const accounts = useAccounts();
-  const providers = useProviders("all");
+  const providers = useProviders(canRead ? "all" : undefined);
   const workflowProviders = orderProviderIds([...(providers.data?.items.map((item) => item.id) ?? LEGACY_PROVIDER_IDS), "github"]);
 
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -219,31 +227,51 @@ export function WorkflowsList() {
     label: a.label,
   }));
 
+  // After every hook. A failed `/v1/me`
+  // is not a refusal, and a failed REFETCH keeps the last answer so an open
+  // form survives it. While it is pending the disabled list query stays
+  // `isPending`, so the skeleton below shows.
+  if (me.isError && !me.data) {
+    return <ErrorState error={me.error} onRetry={() => void me.refetch()} />;
+  }
+  if (me.data && !canRead) {
+    return (
+      <div data-testid="workflows-refused">
+        <EmptyState
+          title="Workflow view access is required"
+          description="You need the Workflows view to see these rules; an administrator can grant it."
+        />
+      </div>
+    );
+  }
+
   return (
     <section aria-labelledby="workflows-heading">
-      <div className="mb-4 flex justify-end">
-        <Button
-          variant="outline"
-          onClick={() => {
-            setEditTarget(null);
-            setDialogOpen(true);
-          }}
-          disabled={
-            permissions.isPending ||
-            permissions.isError ||
-            accounts.isPending ||
-            accounts.isError
-          }
-        >
-          New workflow
-        </Button>
-        {accounts.isError && (
-          <p role="status" className="mt-2 text-xs text-danger">
-            The account list could not be loaded, so a rule cannot be scoped to
-            accounts right now. Retry in a moment.
-          </p>
-        )}
-      </div>
+      {mayEdit && (
+        <div className="mb-4 flex justify-end">
+          <Button
+            variant="outline"
+            onClick={() => {
+              setEditTarget(null);
+              setDialogOpen(true);
+            }}
+            disabled={
+              permissions.isPending ||
+              permissions.isError ||
+              accounts.isPending ||
+              accounts.isError
+            }
+          >
+            New workflow
+          </Button>
+          {accounts.isError && (
+            <p role="status" className="mt-2 text-xs text-danger">
+              The account list could not be loaded, so a rule cannot be scoped to
+              accounts right now. Retry in a moment.
+            </p>
+          )}
+        </div>
+      )}
       {query.isError ? (
         <ErrorState error={query.error} onRetry={() => void query.refetch()} />
       ) : query.isPending ? (
@@ -255,7 +283,11 @@ export function WorkflowsList() {
       ) : workflows.length === 0 ? (
         <EmptyState
           title="No approval workflows"
-          description="Every request currently goes through manual approval. Add a workflow to auto-approve requests matching specific conditions."
+          description={
+            mayEdit
+              ? "Every request currently goes through manual approval. Add a workflow to auto-approve requests matching specific conditions."
+              : "Every request currently goes through manual approval."
+          }
         />
       ) : (
         <div className="overflow-hidden rounded-lg border border-border-subtle bg-surface">
@@ -263,16 +295,20 @@ export function WorkflowsList() {
             <caption className="sr-only">Workflows</caption>
             <TableHeader>
               <TableRow>
-                <TableHead>
-                  <span className="sr-only">Reorder</span>
-                </TableHead>
+                {mayEdit && (
+                  <TableHead>
+                    <span className="sr-only">Reorder</span>
+                  </TableHead>
+                )}
                 <TableHead>Name</TableHead>
                 <TableHead>Conditions</TableHead>
                 <TableHead>Action</TableHead>
                 <TableHead>Enabled</TableHead>
-                <TableHead>
-                  <span className="sr-only">Actions</span>
-                </TableHead>
+                {mayEdit && (
+                  <TableHead>
+                    <span className="sr-only">Actions</span>
+                  </TableHead>
+                )}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -280,6 +316,7 @@ export function WorkflowsList() {
                 <WorkflowRow
                   key={workflow.workflow_id}
                   workflow={workflow}
+                  canEdit={mayEdit}
                   enabled={
                     pendingEnabled?.workflowId === workflow.workflow_id
                       ? pendingEnabled.enabled
@@ -374,6 +411,7 @@ export function WorkflowsList() {
 
 function WorkflowRow({
   workflow,
+  canEdit,
   enabled,
   isFirst,
   isLast,
@@ -386,6 +424,7 @@ function WorkflowRow({
   onDelete,
 }: {
   workflow: Workflow;
+  canEdit: boolean;
   enabled: boolean;
   isFirst: boolean;
   isLast: boolean;
@@ -401,28 +440,30 @@ function WorkflowRow({
 
   return (
     <TableRow className={enabled ? undefined : "opacity-50"}>
-      <TableCell>
-        <div className="flex flex-col gap-1">
-          <button
-            type="button"
-            aria-label="Move up"
-            onClick={onMoveUp}
-            disabled={isFirst || reorderPending}
-            className="rounded border border-border-subtle px-1.5 py-0.5 text-xs text-ink-muted disabled:opacity-40"
-          >
-            ↑
-          </button>
-          <button
-            type="button"
-            aria-label="Move down"
-            onClick={onMoveDown}
-            disabled={isLast || reorderPending}
-            className="rounded border border-border-subtle px-1.5 py-0.5 text-xs text-ink-muted disabled:opacity-40"
-          >
-            ↓
-          </button>
-        </div>
-      </TableCell>
+      {canEdit && (
+        <TableCell>
+          <div className="flex flex-col gap-1">
+            <button
+              type="button"
+              aria-label="Move up"
+              onClick={onMoveUp}
+              disabled={isFirst || reorderPending}
+              className="rounded border border-border-subtle px-1.5 py-0.5 text-xs text-ink-muted disabled:opacity-40"
+            >
+              ↑
+            </button>
+            <button
+              type="button"
+              aria-label="Move down"
+              onClick={onMoveDown}
+              disabled={isLast || reorderPending}
+              className="rounded border border-border-subtle px-1.5 py-0.5 text-xs text-ink-muted disabled:opacity-40"
+            >
+              ↓
+            </button>
+          </div>
+        </TableCell>
+      )}
       <TableCell>
         <div className="font-medium text-ink">{workflow.name}</div>
         {workflow.description && (
@@ -444,36 +485,42 @@ function WorkflowRow({
       </TableCell>
       <TableCell>{actionSummary(workflow)}</TableCell>
       <TableCell>
-        <button
-          id={`workflow-enabled-${workflow.workflow_id}`}
-          type="button"
-          role="switch"
-          aria-checked={enabled}
-          aria-label="Enabled"
-          onClick={onToggle}
-          disabled={togglePending}
-          aria-busy={togglePending}
-          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:pointer-events-none disabled:opacity-50 ${
-            enabled ? "bg-accent" : "bg-border-subtle"
-          }`}
-        >
-          <span
-            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
-              enabled ? "translate-x-4.5" : "translate-x-1"
+        {canEdit ? (
+          <button
+            id={`workflow-enabled-${workflow.workflow_id}`}
+            type="button"
+            role="switch"
+            aria-checked={enabled}
+            aria-label="Enabled"
+            onClick={onToggle}
+            disabled={togglePending}
+            aria-busy={togglePending}
+            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:pointer-events-none disabled:opacity-50 ${
+              enabled ? "bg-accent" : "bg-border-subtle"
             }`}
-          />
-        </button>
+          >
+            <span
+              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                enabled ? "translate-x-4.5" : "translate-x-1"
+              }`}
+            />
+          </button>
+        ) : (
+          <span className="text-ink-muted">{enabled ? "On" : "Off"}</span>
+        )}
       </TableCell>
-      <TableCell>
-        <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={onEdit}>
-            Edit
-          </Button>
-          <Button variant="outline" size="sm" onClick={onDelete}>
-            Delete
-          </Button>
-        </div>
-      </TableCell>
+      {canEdit && (
+        <TableCell>
+          <div className="flex gap-2">
+            <Button variant="outline" size="sm" onClick={onEdit}>
+              Edit
+            </Button>
+            <Button variant="outline" size="sm" onClick={onDelete}>
+              Delete
+            </Button>
+          </div>
+        </TableCell>
+      )}
     </TableRow>
   );
 }

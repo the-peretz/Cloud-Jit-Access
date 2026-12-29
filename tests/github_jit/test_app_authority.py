@@ -46,7 +46,7 @@ NOW = datetime(2026, 9, 6, 12, 0, tzinfo=UTC)
 INTENT_ID = "gh_exec_0001"
 ACTOR = "U0REQUESTER"
 REPO_ID = "R_kgDOAbCdEf"
-ORG_ID = "O_kgDOAcmeSec"
+ORG_ID = "10000001"
 #: TASK 10: the GitHub App installation the protected document names.
 INSTALLATION_ID = "82000002"
 
@@ -201,6 +201,7 @@ def env(monkeypatch):
         monkeypatch.setenv("GITHUB_AUTHORITY_TABLE", AUTHORITY_TABLE)
         monkeypatch.setenv("GITHUB_AUTHORITY_AUDIT_TABLE", AUDIT_TABLE)
         monkeypatch.setenv("POLICY_AUTHORITY_TABLE", POLICY_TABLE)
+        monkeypatch.setenv("GITHUB_ORGANIZATIONS", f"{ORG_ID}:acmesecurity")
         monkeypatch.setenv("GITHUB_ENTITLEMENTS_TABLE", ENTITLEMENTS_TABLE)
         monkeypatch.setenv("FLAG_GITHUB_JIT_GRANT_ENABLED", "true")
         monkeypatch.setenv("AWS_REGION", "us-east-1")
@@ -250,7 +251,7 @@ def env(monkeypatch):
             kms.create_key(KeyUsage="SIGN_VERIFY", KeySpec="RSA_4096")["KeyMetadata"]["KeyId"],
         )
         policy_store.put(
-            "github_installation",
+            f"github_installation#{ORG_ID}",
             {"organization_id": ORG_ID, "installation_id": INSTALLATION_ID},
             expected_version=None,
             updated_by="admin",
@@ -262,7 +263,7 @@ def env(monkeypatch):
         yield store, inputs, monkeypatch
 
 
-def _create(store, inputs, *, hours=4, replay_store=None):
+def _create(store, inputs, *, hours=4, replay_store=None, organization_id=ORG_ID):
     from src.github_jit.authority import create_request
     from src.github_jit.models import VerifiedGitHubIdentity
 
@@ -275,7 +276,7 @@ def _create(store, inputs, *, hours=4, replay_store=None):
             github_login="dana",
             evidence_ref="saml:dana@acme.example",
         ),
-        organization_id=ORG_ID,
+        organization_id=organization_id,
         repository_id=REPO_ID,
         role="write",
         requested_duration_hours=hours,
@@ -504,11 +505,11 @@ def test_a_denied_decision_never_executes(env):
 # ---------------------------------------------------------------------------
 
 
-def _create_web_origin(store, inputs, *, hours=4, requester_email="dana@acme.example"):
+def _create_web_origin(store, inputs, *, hours=4, requester_email="dana@acme.example", actor_prefix="web:"):
     from src.github_jit.authority import create_request
     from src.github_jit.models import VerifiedGitHubIdentity
 
-    web_actor_id = f"web:{requester_email}"
+    web_actor_id = f"{actor_prefix}{requester_email}"
     return create_request(
         store=store,
         verified_actor_id=web_actor_id,
@@ -616,6 +617,27 @@ def test_a_web_origin_human_decision_missing_approver_email_is_refused(env, capl
     assert f"github_jit.authority.dispatch_failed reason=approver_unverified intent_id={INTENT_ID}" in [
         record.getMessage() for record in caplog.records
     ]
+
+
+def test_execution_refuses_an_mcp_intent_approved_without_approver_email(env, caplog):
+    """An MCP-origin intent is an email actor too: a human decision row with
+    no `approver_email` fails closed."""
+    from src.app_github_authority import lambda_handler
+
+    store, inputs, _ = env
+    _create_web_origin(store, inputs, requester_email="dana@acme.example", actor_prefix="mcp:")
+    store.save_evidence(
+        INTENT_ID,
+        evidence_id="decision",
+        payload={"decision": "approve", "approver_id": "U0ADMIN", "approved_duration_hours": 4, "policy_version": "8"},
+        now=NOW,
+    )
+    _dispatchable(store)
+
+    with caplog.at_level("ERROR"):
+        result = lambda_handler({"intent_id": INTENT_ID}, _Context())
+
+    assert result == {"outcome": "deny", "reason": "approver_unverified"}
 
 
 def test_a_web_origin_decision_with_a_different_approver_email_proceeds(env):
@@ -1298,10 +1320,12 @@ def test_an_unconfigured_installation_blocks_signing_rather_than_guessing(env):
 
     store, inputs, _ = env
     boto3.resource("dynamodb", region_name="us-east-1").Table(POLICY_TABLE).delete_item(
-        Key={"authority_key": "github_installation"}
+        Key={"authority_key": f"github_installation#{ORG_ID}"}
     )
     assert (
-        PolicyAuthorityStore(table_name=POLICY_TABLE, region_name="us-east-1").read_optional("github_installation")
+        PolicyAuthorityStore(table_name=POLICY_TABLE, region_name="us-east-1").read_optional(
+            f"github_installation#{ORG_ID}"
+        )
         is None
     ), "the unconfigured state this test is about must actually be unconfigured"
     _create(store, inputs)
@@ -1323,9 +1347,9 @@ def test_an_installation_document_for_a_DIFFERENT_organization_blocks_signing(en
     policy_store = PolicyAuthorityStore(table_name=POLICY_TABLE, region_name="us-east-1")
     # REPLACE the fixture's document with one naming a different org.
     policy_store.put(
-        "github_installation",
+        f"github_installation#{ORG_ID}",
         {"organization_id": "O_kgDOSomeoneElse", "installation_id": "77777"},
-        expected_version=policy_store.read("github_installation").version,
+        expected_version=policy_store.read(f"github_installation#{ORG_ID}").version,
         updated_by="admin",
         now=NOW,
     )
@@ -1783,7 +1807,8 @@ def test_a_superseded_token_that_reached_the_queue_is_refused_by_the_real_grant_
         scheduler_client=None,
         lambda_client=None,
         broker_function_name="unused",
-        organization_login="unused",
+        organization_logins={},
+        admit_organization=lambda _org: None,
         revoke_queue_arn="unused",
         scheduler_role_arn="unused",
         worker_id="worker-1",
@@ -1833,7 +1858,7 @@ def _delete_installation_document():
     """Undo what ``env`` seeded: the UNCONFIGURED state (Task 19b's
     ``installation_unconfigured`` configuration-refusal exit)."""
     boto3.resource("dynamodb", region_name="us-east-1").Table(POLICY_TABLE).delete_item(
-        Key={"authority_key": "github_installation"}
+        Key={"authority_key": f"github_installation#{ORG_ID}"}
     )
 
 
@@ -1863,7 +1888,7 @@ def _followup_deps(store, *, invoke_authority, now=None):
         gateway=_RecordingGateway(),
         read_operation=lambda entitlement_key: _entitlement_store().read_operation_for_action(entitlement_key),
         read_config=lambda key: None,
-        repository_name=lambda repository_id: None,
+        repository_name=lambda repository_id, *, organization_id: None,
         invoke_authority=invoke_authority,
         now=now if now is not None else datetime.now(UTC),
     )
@@ -1894,6 +1919,73 @@ def test_grant_enabled_proceeds(signing_env):
     _create(store, inputs)
     _approve(store)
     assert lambda_handler({"intent_id": INTENT_ID}, _Context())["outcome"] == "proceed"
+
+
+PLAY_ORG_ID = "100000002"
+
+
+def _second_org_intent(signing_env, monkeypatch, *, rollout, killed=False):
+    """A configured, installed, approved NON-primary intent, with the
+    multi-org flag in the requested state. The kill goes through the same
+    ``_killed`` seam ``make kill`` feeds, never a patched ``is_enabled``."""
+    from src.core import flags
+    from src.security.policy_authority import PolicyAuthorityStore
+
+    store, inputs, mp, *_ = signing_env
+    mp.setenv("GITHUB_ORGANIZATIONS", f"{ORG_ID}:acmesecurity,{PLAY_ORG_ID}:acme-playground")
+    mp.setenv("FLAG_GITHUB_JIT_MULTI_ORG_PICKER", rollout)
+    monkeypatch.setattr(flags, "_killed", lambda name: killed and name == "github_jit.multi_org_picker")
+    PolicyAuthorityStore(table_name=POLICY_TABLE, region_name="us-east-1").put(
+        f"github_installation#{PLAY_ORG_ID}",
+        {"organization_id": PLAY_ORG_ID, "installation_id": "70000001"},
+        expected_version=None,
+        updated_by="admin",
+        now=NOW,
+    )
+    _create(store, inputs, organization_id=PLAY_ORG_ID)
+    _approve(store)
+    return store
+
+
+@pytest.mark.parametrize(("rollout", "killed"), [("false", False), ("true", True)], ids=["never_enabled", "killed"])
+def test_flag_off_a_non_primary_intent_is_cancelled_granting_paused_and_nothing_is_signed(
+    signing_env, monkeypatch, caplog, rollout, killed
+):
+    from src.app_github_authority import lambda_handler
+
+    store = _second_org_intent(signing_env, monkeypatch, rollout=rollout, killed=killed)
+
+    with caplog.at_level("INFO"):
+        result = lambda_handler({"intent_id": INTENT_ID}, _Context())
+
+    assert result == {"outcome": "deny", "reason": "granting_paused"}
+    assert store.read_evidence(INTENT_ID, "cancellation")["reason"] == "granting_paused"
+    assert store.read_evidence(INTENT_ID, "authorization") is None
+    assert _pending(store)["phase"] == "closed"
+    assert _drain_grant_queue() == []
+    assert f"github_jit.authority.organization_paused organization={PLAY_ORG_ID}" in caplog.text
+
+
+def test_flag_off_a_primary_intent_is_authorized_as_today(signing_env, monkeypatch):
+    from src.app_github_authority import lambda_handler
+
+    store, inputs, mp, *_ = signing_env
+    mp.setenv("GITHUB_ORGANIZATIONS", f"{ORG_ID}:acmesecurity,{PLAY_ORG_ID}:acme-playground")
+    mp.setenv("FLAG_GITHUB_JIT_MULTI_ORG_PICKER", "false")
+    _create(store, inputs)
+    _approve(store)
+
+    assert lambda_handler({"intent_id": INTENT_ID}, _Context())["outcome"] == "proceed"
+
+
+def test_flag_on_a_non_primary_intent_is_authorized(signing_env, monkeypatch):
+    from src.app_github_authority import lambda_handler
+
+    _second_org_intent(signing_env, monkeypatch, rollout="true")
+
+    assert lambda_handler({"intent_id": INTENT_ID}, _Context())["outcome"] == "proceed"
+    (message,) = _drain_grant_queue()
+    assert message["Body"]
 
 
 def test_two_concurrent_invocations_mint_one_generation(signing_env):
@@ -2369,3 +2461,44 @@ def test_an_unexpected_exception_pushes_the_row_before_reraising_so_the_loop_is_
     row = _pending(store)
     assert row["last_reason"] == "authority_error"
     assert row["phase"] == "dispatch", "an error must push the row out, never close it"
+
+
+def test_a_legacy_document_naming_another_org_is_unconfigured_for_this_org(env):
+    """Controller ruling F2: only a PER-ORG document naming another org is a
+    mismatch. A legacy one naming another org is treated as absent."""
+    from src.app_github_authority import lambda_handler
+    from src.security.policy_authority import PolicyAuthorityStore
+
+    store, inputs, _ = env
+    _delete_installation_document()
+    PolicyAuthorityStore(table_name=POLICY_TABLE, region_name="us-east-1").put(
+        "github_installation",
+        {"organization_id": "100000002", "installation_id": "77777"},
+        expected_version=None,
+        updated_by="admin",
+        now=NOW,
+    )
+    _create(store, inputs)
+    _approve(store)
+
+    assert lambda_handler({"intent_id": INTENT_ID}, _Context()) == {
+        "outcome": "deny",
+        "reason": "installation_unconfigured",
+    }
+
+
+def test_an_unconfigured_org_pushes_the_row_out_with_the_new_reason(env):
+    """An intent whose org is not in GITHUB_ORGANIZATIONS refuses with
+    organization_not_configured and is pushed out, not closed."""
+    from src.app_github_authority import lambda_handler
+
+    store, inputs, monkeypatch = env
+    monkeypatch.setenv("GITHUB_ORGANIZATIONS", "999:elsewhere")
+    _create(store, inputs)
+    _approve(store)
+
+    result = lambda_handler({"intent_id": INTENT_ID}, _Context())
+
+    assert result == {"outcome": "deny", "reason": "organization_not_configured"}
+    row = _pending(store)
+    assert row["last_reason"] == "organization_not_configured"

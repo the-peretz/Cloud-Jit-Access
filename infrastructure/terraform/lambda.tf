@@ -111,10 +111,16 @@ resource "aws_lambda_function" "main" {
       OCI_TEST_LABEL                              = var.oci_tenancy_labels.TEST
       FLAG_PROVIDER_OCI                           = tostring(var.flag_provider_oci)
       FLAG_PROVIDER_GCP                           = tostring(var.flag_provider_gcp)
+      AZURE_TENANT_IDS                            = local.azure_tenant_ids
+      AZURE_SOURCE_DOMAINS                        = join(",", sort(tolist(var.azure_source_domains)))
+      FLAG_PROVIDER_AZURE_PRIMARY                 = tostring(var.flag_provider_azure_primary)
+      FLAG_PROVIDER_AZURE_DEV                     = tostring(var.flag_provider_azure_dev)
+      FLAG_PROVIDER_AZURE_RESEARCH                = tostring(var.flag_provider_azure_research)
       FLAG_REQUESTS_REPLACE_AUTOMATED_PENDING     = tostring(var.flag_requests_replace_automated_pending)
       FLAG_REQUESTS_REFUSE_RECENT_IDENTICAL_GRANT = tostring(var.flag_requests_refuse_recent_identical_grant)
       FLAG_REVOKE_TENCENT_ABSENT_CODES            = tostring(var.flag_revoke_tencent_absent_codes)
       FLAG_REVOKE_ALICLOUD_EXACT_ABSENT_CODES     = tostring(var.flag_revoke_alicloud_exact_absent_codes)
+      FLAG_REVOKE_AWS_CONFIRM_DELETION            = tostring(var.flag_revoke_aws_confirm_deletion)
       FLAG_GRANTS_KEEP_SCHEDULE_ON_DECLINE        = tostring(var.flag_grants_keep_schedule_on_decline)
       FLAG_GRANTS_CREATE_CONFLICT_RETRY           = tostring(var.flag_grants_create_conflict_retry)
       FLAG_GRANTS_REFUSE_PERMANENT_ROLES          = tostring(var.flag_grants_refuse_permanent_roles)
@@ -237,7 +243,8 @@ resource "aws_lambda_function" "revoke" {
   timeout     = 300
   memory_size = 256
   # The guarantee that matters: revocation can never be starved by public traffic (edge spec 2.3).
-  reserved_concurrent_executions = 13
+  # 10 for its own work plus GCP (10) and Azure (5) lane bulkheads.
+  reserved_concurrent_executions = 25
 
   image_config {
     command = ["src.app_revoke.lambda_handler"]
@@ -259,6 +266,8 @@ resource "aws_lambda_function" "revoke" {
   # core.requests.create_request's Slack-identity resolution.
   environment {
     variables = {
+      GITHUB_TEAM_ORGANIZATION_ID = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS     = join(",", sort(tolist(var.github_blocked_team_ids)))
       # AWS sandbox lease table (src/services/sandbox_lease_store.py). Declared here
       # and in this entrypoint's MANIFEST; its IAM is a standalone policy resource
       # (see the sandbox_leases policy for this role), never a widened statement.
@@ -270,8 +279,9 @@ resource "aws_lambda_function" "revoke" {
       # Oracle Cloud identity-domain users cache (src/services/oci_identity.py).
       OCI_USERS_TABLE = aws_dynamodb_table.oci_users.name
       # Keep aliases available for cleanup after disabling new requests.
-      OCI_LANE_FUNCTION_NAME = var.provision_oci_lane ? aws_lambda_alias.oci_lane_live[0].arn : ""
-      GCP_LANE_FUNCTION_NAME = var.provision_gcp_lane ? aws_lambda_alias.gcp_lane_live[0].arn : ""
+      OCI_LANE_FUNCTION_NAME   = var.provision_oci_lane ? aws_lambda_alias.oci_lane_live[0].arn : ""
+      GCP_LANE_FUNCTION_NAME   = var.provision_gcp_lane ? aws_lambda_alias.gcp_lane_live[0].arn : ""
+      AZURE_LANE_FUNCTION_NAME = var.provision_azure_lane ? aws_lambda_alias.azure_lane_live[0].arn : ""
       # AWS sandbox work queue (src/core/sandbox/work.py; sandbox_work_queue.tf). This
       # function enqueues sandbox work. The switch stays false until the SECOND release
       # flips var.sandbox_work_queue_enabled; while false every producer runs inline.
@@ -290,10 +300,20 @@ resource "aws_lambda_function" "revoke" {
       OCI_TEST_LABEL                          = var.oci_tenancy_labels.TEST
       FLAG_PROVIDER_OCI                       = tostring(var.flag_provider_oci)
       FLAG_PROVIDER_GCP                       = tostring(var.flag_provider_gcp)
+      AZURE_TENANT_IDS                        = local.azure_tenant_ids
+      AZURE_SOURCE_DOMAINS                    = join(",", sort(tolist(var.azure_source_domains)))
+      FLAG_PROVIDER_AZURE_PRIMARY             = tostring(var.flag_provider_azure_primary)
+      FLAG_PROVIDER_AZURE_DEV                 = tostring(var.flag_provider_azure_dev)
+      FLAG_PROVIDER_AZURE_RESEARCH            = tostring(var.flag_provider_azure_research)
+      FLAG_REVOKE_EXPIRY_SWEEP                = tostring(var.flag_revoke_expiry_sweep)
+      FLAG_REVOKE_EXPIRY_SWEEP_AUTO_REVOKE    = tostring(var.flag_revoke_expiry_sweep_auto_revoke)
+      FLAG_REVOKE_COVERAGE_TRUNCATION_HOLDS   = tostring(var.flag_revoke_coverage_truncation_holds)
+      FLAG_AGENT_SESSIONS_CLOSE_EXPIRED       = tostring(var.flag_agent_sessions_close_expired)
       FLAG_REVOKE_EXPIRY_VERIFY_CLOSE         = tostring(var.flag_revoke_expiry_verify_close)
       FLAG_REVOKE_EXPIRY_RETRY                = tostring(var.flag_revoke_expiry_retry)
       FLAG_REVOKE_TENCENT_ABSENT_CODES        = tostring(var.flag_revoke_tencent_absent_codes)
       FLAG_REVOKE_ALICLOUD_EXACT_ABSENT_CODES = tostring(var.flag_revoke_alicloud_exact_absent_codes)
+      FLAG_REVOKE_AWS_CONFIRM_DELETION        = tostring(var.flag_revoke_aws_confirm_deletion)
       FLAG_SLACK_ACCOUNT_SEARCH_PROJECTION    = tostring(var.flag_slack_account_search_projection)
       FLAG_SYNC_PROVIDER_ROLE_CATALOGS        = tostring(var.flag_sync_provider_role_catalogs)
       # Task 6: was SSM_SLACK_BOT_TOKEN. This function DMs the requester on
@@ -371,6 +391,13 @@ resource "aws_lambda_function" "revoke" {
       GITHUB_REVOKE_QUEUE_URL   = local.github_revoke_queue_url
       GITHUB_ENTITLEMENTS_TABLE = local.github_entitlements_table_nm
       GITHUB_CATALOG_TABLE      = local.github_catalog_table_nm
+      # Team requests: the sweep also reads a leaver's temporary team grants and
+      # asks the team revoke worker to end them. It raises when the URL is unset.
+      GITHUB_TEAM_ENTITLEMENTS_TABLE = local.github_team_entitlements_table_nm
+      GITHUB_TEAM_REVOKE_QUEUE_URL   = local.github_team_revoke_queue_url
+      # THE CONFIGURED ORGANIZATIONS: the SCIM sweep enumerates leases in each
+      # one (a person has a separate GitHub identity per organization).
+      GITHUB_ORGANIZATIONS = local.github_organizations_env
       # NO REVOKE_LAMBDA_NAME HERE: terraform forbids a resource referring to
       # itself (aws_lambda_function.revoke.function_name from within
       # aws_lambda_function.revoke's own config is a self-reference error),
@@ -390,7 +417,7 @@ resource "aws_lambda_function" "revoke" {
       # not itself, so every SCIM deprovision revoke would AccessDenied the
       # moment an operator flips this variable to true, expecting it to arm
       # main/api only. Do not add a self-invoke grant instead: this function
-      # carries reserved_concurrent_executions = 13 as its floor guarantee
+      # carries reserved_concurrent_executions = 25 as its floor guarantee
       # (see above, "revocation can never be starved by public traffic") --
       # a synchronous self-invoke competing for that same reserved pool is a
       # reserved-concurrency deadlock hazard, not a fix.

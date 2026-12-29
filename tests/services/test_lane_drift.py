@@ -97,14 +97,23 @@ def test_lanes_are_discovered_from_the_catalog(two_lanes):
     _, _, adapters = two_lanes
     adapters["gcp-test"] = FakeAdapter([])
     adapters["oci"] = FakeAdapter([])
-    assert lane_drift.lane_provider_ids() == ("oci", "gcp", "gcp-test")
+    assert lane_drift.lane_provider_ids() == ("oci", "gcp", "azure-primary", "azure-dev", "azure-research", "gcp-test")
 
 
 def test_lane_without_adapter_is_incomplete_and_does_not_block_others(two_lanes):
     config, _, adapters = two_lanes
     adapters["oci"] = FakeAdapter([])
+    for provider in ("azure-primary", "azure-dev", "azure-research"):
+        adapters[provider] = FakeAdapter([])
     results = lane_drift.run_all_lanes(client=object(), now=datetime.now(timezone.utc))
-    assert [(r["provider"], r["complete"]) for r in results] == [("oci", True), ("gcp", False), ("gcp-test", False)]
+    assert [(r["provider"], r["complete"]) for r in results] == [
+        ("oci", True),
+        ("gcp", False),
+        ("azure-primary", True),
+        ("azure-dev", True),
+        ("azure-research", True),
+        ("gcp-test", False),
+    ]
 
 
 def test_non_lane_provider_is_rejected(two_lanes):

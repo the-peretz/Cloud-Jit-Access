@@ -420,3 +420,124 @@ def test_a_provider_that_cannot_be_built_makes_the_run_incomplete(drift, monkeyp
 
     monkeypatch.setattr(gcp_drift, "get_provider", boom)
     assert drift.run()["complete"] is False
+
+
+def _logged_run(drift):
+    return lane_drift.run_drift_report(client=object(), now=drift.now, provider_id="gcp")
+
+
+def test_gcp_open_counts_confirmed_and_alerted_keys(drift, alerts, caplog):
+    drift.rows(live("proj-a"))
+    drift.policy("proj-a", [])
+    assert _logged_run(drift)["open"] == 0
+    for _ in range(3):
+        assert _logged_run(drift)["open"] == 1
+    assert caplog.text.count("cloud_access.lane_drift.open provider=gcp count=1") == 3
+    drift.policy("proj-a", [tagged()])
+    assert _logged_run(drift)["open"] == 0
+
+
+def test_gcp_unread_project_keeps_its_alerted_key_open(drift, alerts):
+    drift.rows(live("proj-a"))
+    drift.policy("proj-a", [])
+    drift.run()
+    drift.run()
+    drift.fail_read("proj-a")
+    assert drift.run()["open"] == 1
+
+
+def test_gcp_not_running_is_reported_in_the_result(drift, alerts, caplog):
+    drift.rows(live("proj-a"))
+    drift.fail_read("proj-a")
+    assert [_logged_run(drift)["not_running"] for _ in range(3)] == [False, False, True]
+    assert caplog.text.count("cloud_access.lane_drift.not_running provider=gcp") == 1
+
+
+GCP_TOKEN = "cloud_access.lane_drift.not_running provider=gcp"
+
+
+def test_a_state_read_or_rows_failure_reports_not_running(drift, monkeypatch, caplog):
+    def boom(*a, **kw):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(gcp_drift.lane_drift, "load_state", boom)
+    assert _logged_run(drift)["not_running"] is True
+    monkeypatch.undo()
+    drift2 = type(drift)(monkeypatch)
+    monkeypatch.setattr(gcp_drift.lane_cleanup, "iter_lane_live_rows", boom)
+    assert _logged_run(drift2)["not_running"] is True
+    assert caplog.text.count(GCP_TOKEN) == 2
+
+
+def test_a_state_write_failure_or_refusal_reports_not_running_and_zero_open(drift, monkeypatch, caplog):
+    drift.rows(live("proj-a"))
+    drift.policy("proj-a", [])
+    monkeypatch.setattr(gcp_drift.lane_drift, "save_state", lambda *a, **kw: False)
+    result = _logged_run(drift)
+    assert result["not_running"] is True and result["complete"] is False
+
+    def boom(*a, **kw):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(gcp_drift.lane_drift, "save_state", boom)
+    assert _logged_run(drift)["not_running"] is True
+    assert caplog.text.count(GCP_TOKEN) == 2
+
+
+def test_a_pruned_leftover_never_becomes_grant_without_binding(drift, alerts):
+    # LIFE-12: the lane prunes only bindings expired more than 24 h ago; _expects_binding needs expires_at > now.
+    row = live("proj-a")
+    row.expires_at = (NOW - timedelta(hours=25)).isoformat()
+    drift.rows(row)
+    drift.policy("proj-a", [])
+    drift.run()
+    drift.run()
+    assert alerts.reasons == []
+
+
+def test_pruning_an_ended_rows_leftover_clears_binding_without_grant(drift, alerts):
+    drift.rows(ended("proj-a", days_ago=2, request_id=RID))
+    drift.policy("proj-a", [tagged(RID)])
+    drift.run()
+    drift.run()
+    assert gcp_drift.BINDING_WITHOUT_GRANT in alerts.one("lane_drift_found").keys[0]
+    drift.policy("proj-a", [])
+    result = drift.run()
+    assert alerts.reasons == ["lane_drift_found", "lane_drift_resolved"]
+    assert result["resolved"] == 1
+
+
+def test_a_run_that_reads_every_project_is_not_budget_exhausted(drift, caplog):
+    drift.rows(live("proj-a"), live("proj-b", request_id=RID2))
+    with caplog.at_level("INFO"):
+        result = drift.run()
+    assert result["budget_exhausted"] is False
+    assert "gcp_drift.coverage scope=2 read=2 attempted=2 budget_exhausted=false stalest_age_s=0" in caplog.text
+
+
+def test_a_run_cut_by_the_deadline_reports_budget_exhausted(drift, monkeypatch, caplog):
+    drift.rows(*(live(f"proj-{i}", request_id=f"r-{i}") for i in range(5)))
+    monkeypatch.setattr(gcp_drift, "_expired", lambda deadline: len(drift.projects_read) >= 2)
+    with caplog.at_level("INFO"):
+        result = drift.run()
+    assert result["budget_exhausted"] is True and result["read"] == 2
+    assert "gcp_drift.coverage scope=5 read=2 attempted=2 budget_exhausted=true" in caplog.text
+
+
+def test_a_cut_short_walk_is_not_budget_exhausted(drift, caplog):
+    drift.rows(live("proj-a"))
+    _cut_short(drift)
+    with caplog.at_level("INFO"):
+        result = drift.run()
+    assert result["budget_exhausted"] is False
+    assert "budget_exhausted=false" in caplog.text
+
+
+def test_the_stalest_age_is_the_oldest_unread_project(drift, caplog):
+    drift.rows(live("proj-a"))
+    drift.run()
+    drift.fail_read("proj-a")
+    drift.now = NOW + timedelta(minutes=7)
+    with caplog.at_level("INFO"):
+        drift.run()
+    assert "stalest_age_s=420" in caplog.text

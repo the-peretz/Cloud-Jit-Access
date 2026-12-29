@@ -9,7 +9,7 @@ No decision symbols are imported (tests/api/test_api_layering.py)."""
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictInt, field_validator
 
 from src.api.auth import Principal, admin_or_role, require_principal
 from src.api.deps import AdminPrincipal
@@ -70,6 +70,7 @@ class RuleWrite(BaseModel):
     # version of this model omitted the field entirely, so every console PUT
     # silently stripped it from whatever the document already had.
     agent_initiated: Optional[bool] = None
+    azure_max_hours: Optional[StrictInt] = None
 
     @field_validator("providers")
     @classmethod
@@ -128,6 +129,7 @@ class RuleRead(BaseModel):
     # Same tri-state contract as RuleWrite.agent_initiated: None means absent
     # in the stored document (matches both human and agent), not False.
     agent_initiated: Optional[bool] = None
+    azure_max_hours: Optional[int] = None
 
 
 class RulesetRead(BaseModel):
@@ -165,6 +167,7 @@ def _read_model(document: dict, live: dict[str, Optional[str]]) -> RulesetRead:
                 # Bare .get, NOT `is True` -- absent must surface as None,
                 # never collapsed to False (see RuleRead.agent_initiated).
                 agent_initiated=rule.get("agent_initiated"),
+                azure_max_hours=rule.get("azure_max_hours"),
             )
         )
     return RulesetRead(

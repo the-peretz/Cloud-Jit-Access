@@ -66,13 +66,15 @@ from src.api.schemas import (
     SandboxAccountLabel,
 )
 from src.core.config import configured_permission_names
+from src.core.azure import AZURE_PROVIDERS, RULE_TIMED_ROLES, clamp_azure_role
+from src.core.azure_config import azure_role_config
 from src.core.gcp import clamp_gcp_role
 from src.core.gcp_config import gcp_role_config
 from src.core.oci import clamp_oci_role
 from src.core.policies import eligible_permissions
-from src.core.requestable import requestable_permissions
+from src.core.requestable import azure_picker_hours, requestable_permissions
 from src.core.sandbox import leases
-from src.core.provider_registry import enabled_ids, registered_ids
+from src.core.provider_registry import enabled_ids, get as get_provider_entry, registered_ids
 from src.services.dynamo import get_accounts_by_provider
 from src.services.notifications import format_account_label, resolve_account_name
 
@@ -232,6 +234,9 @@ def _role_catalog(provider_name: str) -> dict[str, RoleSummary]:
     to pass a flag.
     """
     by_name: dict[str, RoleSummary] = {}
+    # GitHub is a valid filter but has no cloud catalog entry.
+    entry = get_provider_entry(provider_name) if provider_name in registered_ids() else None
+    azure_config = azure_role_config(entry) if entry and entry.family == "azure" else None
     gcp_ids, gcp_limits = gcp_role_config() if provider_name == "gcp" else ({}, {})
     for acct in get_accounts_by_provider(provider_name):
         roles = acct.get("available_roles")
@@ -264,6 +269,13 @@ def _role_catalog(provider_name: str) -> dict[str, RoleSummary]:
                 duration_hours = clamped["duration_hours"]
                 if name in by_name:
                     continue
+            elif azure_config is not None:
+                if name in by_name or role.get("time_limited") is not True or not duration_hours or duration_hours < 0:
+                    continue
+                clamped = clamp_azure_role({**role, "duration_hours": duration_hours}, *azure_config)
+                if clamped is None:
+                    continue
+                duration_hours = clamped["duration_hours"]
             elif name in by_name:
                 continue
             by_name[name] = RoleSummary(
@@ -429,5 +441,15 @@ def list_roles(principal: CurrentPrincipal, provider: str, account: Optional[str
     else:
         survivors = eligible_permissions(principal.email, provider_name, account, sorted(by_name))
         items = [by_name[name] for name in survivors]
+    if provider_name in AZURE_PROVIDERS and any(role.name in RULE_TIMED_ROLES for role in items):
+        hours = azure_picker_hours(principal.email, provider_name, account, [role.name for role in items])
+        visible = []
+        for role in items:
+            if role.name in RULE_TIMED_ROLES:
+                if role.name not in hours:
+                    continue
+                role = role.model_copy(update={"duration_hours": min(role.duration_hours, hours[role.name])})
+            visible.append(role)
+        items = visible
     items.sort(key=lambda r: r.name.casefold())
     return RoleListResponse(items=items, next_token=None)

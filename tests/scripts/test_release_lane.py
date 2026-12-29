@@ -19,6 +19,7 @@ import scripts.release as release
 from src.core import provider_catalog
 
 OCI_LANE = "cloud-access-bot-oci-lane"
+AZURE_LANE = "cloud-access-bot-azure-lane"
 GCP_LANE = "cloud-access-bot-gcp-lane"
 SHA = "a" * 40
 OLD_SHA = "1" * 40
@@ -57,27 +58,27 @@ def _hook_names(spec: dict) -> set[str]:
 
 def test_the_exemption_set_is_derived_from_the_catalog_lanes():
     lanes = {e.lane for e in provider_catalog.all_providers() if e.lane}
-    assert lanes == {"oci", "gcp"}
+    assert lanes == {"oci", "gcp", "azure"}
     assert release.HOOK_EXEMPT_FUNCTIONS == {f"cloud-access-bot-{lane}-lane" for lane in lanes}
     assert release.LAST_FUNCTIONS == tuple(sorted(release.HOOK_EXEMPT_FUNCTIONS))
 
 
 def test_only_lane_is_hook_exempt():
-    assert release.HOOK_EXEMPT_FUNCTIONS == {OCI_LANE, GCP_LANE}
-    assert {OCI_LANE, GCP_LANE} <= set(release.ALL_FUNCTIONS)
+    assert release.HOOK_EXEMPT_FUNCTIONS == {OCI_LANE, GCP_LANE, AZURE_LANE}
+    assert {OCI_LANE, GCP_LANE, AZURE_LANE} <= set(release.ALL_FUNCTIONS)
     for function in release.ALL_FUNCTIONS:
         spec = json.loads(
             release.build_appspec(
                 function=function, alias="live", current_version="1", target_version="2", hook_function="h"
             )
         )
-        if function in (OCI_LANE, GCP_LANE):
+        if function in (OCI_LANE, GCP_LANE, AZURE_LANE):
             assert "Hooks" not in spec
         else:
             assert _hook_names(spec) == {"BeforeAllowTraffic", "AfterAllowTraffic"}, function
 
 
-@pytest.mark.parametrize("function", [f for f in release.ALL_FUNCTIONS if f not in (OCI_LANE, GCP_LANE)])
+@pytest.mark.parametrize("function", [f for f in release.ALL_FUNCTIONS if f not in (OCI_LANE, GCP_LANE, AZURE_LANE)])
 def test_rollback_keeps_hooks_for_every_other_function(function, codedeploy, lambda_client):
     cd_client, _ = codedeploy
     lam_client, _ = lambda_client

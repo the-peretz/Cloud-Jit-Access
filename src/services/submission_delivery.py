@@ -5,9 +5,11 @@ import logging
 import os
 import re
 import uuid
+from decimal import Decimal
 
 import boto3
 
+from src.core.azure import AZURE_PROVIDERS, RULE_TIMED_ROLES
 from src.core import audit
 from src.core import config as core_config
 from src.core.errors import PolicyViolation
@@ -35,6 +37,10 @@ from src.services.dynamo import (
     update_approval_message_coordinates,
 )
 from src.services.revocation import validate_role_policy
+from src.services.slack_profile_email import (  # noqa: F401  (re-exported)
+    SUBMISSION_EMAIL_LOOKUP_ATTEMPTS,
+    _resolve_requester_email,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,67 +90,6 @@ class _SubmissionInitializationTransient(RuntimeError):
     def __init__(self, reason_code: str):
         super().__init__("submission initialization hit a transient failure")
         self.reason_code = reason_code
-
-
-# How many times to attempt the Slack profile-email lookup before giving up on
-# this invocation. A transient empty/failed response is common and usually
-# resolves on retry, so we retry in-process first, then leave the request
-# retryable for the redrive path.
-SUBMISSION_EMAIL_LOOKUP_ATTEMPTS = 3
-
-
-def _resolve_requester_email(
-    client,
-    slack_user_id: str,
-    *,
-    attempts: int = SUBMISSION_EMAIL_LOOKUP_ATTEMPTS,
-    reraise: bool = False,
-) -> str | None:
-    """Return the requester's Slack profile email, retrying transient misses.
-
-    Returns the trimmed email on success, or None if every attempt produced a
-    response without a usable email (caller decides transient vs terminal).
-
-    ``reraise=True`` lets a failed ``users_info`` call propagate instead of
-    being folded into the same ``None`` as "the profile has no email": the
-    time-boxed submit path must tell a transient Slack failure (retry) from a
-    genuinely unresolvable identity (an operator problem).
-    """
-    for attempt in range(attempts):
-        try:
-            user_info = client.users_info(user=slack_user_id)
-        except Exception:
-            if reraise:
-                raise
-            logger.warning(
-                "Slack users_info lookup failed (attempt=%d/%d)",
-                attempt + 1,
-                attempts,
-                exc_info=True,
-            )
-            continue
-        # client.users_info(...) normally returns a slack_sdk.web.SlackResponse,
-        # which is NOT a dict but exposes the payload via a `.data` dict
-        # attribute. Normalize to that dict first so the extraction below
-        # works for both the real SlackResponse and plain-dict test doubles.
-        payload = (
-            user_info.data if hasattr(user_info, "data") and isinstance(getattr(user_info, "data"), dict) else user_info
-        )
-        email = (
-            payload.get("user", {}).get("profile", {}).get("email")
-            if isinstance(payload, dict)
-            and isinstance(payload.get("user"), dict)
-            and isinstance(payload["user"].get("profile"), dict)
-            else None
-        )
-        if isinstance(email, str) and email.strip():
-            return email.strip()
-        logger.warning(
-            "Slack profile email missing in users_info response (attempt=%d/%d)",
-            attempt + 1,
-            attempts,
-        )
-    return None
 
 
 def _validate_request_id(request_id) -> str:
@@ -328,6 +273,17 @@ def normalize_submission_delivery_targets(
     return normalized_channel, normalized_admins
 
 
+def _azure_workflow_values(value):
+    """Restore whole numbers read from DynamoDB before the strict workflow evaluator."""
+    if isinstance(value, dict):
+        return {key: _azure_workflow_values(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_azure_workflow_values(item) for item in value]
+    if isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value():
+        return int(value)
+    return value
+
+
 def _workflow_decision(request: AccessRequest, requester_email: str):
     """The first matching workflow, or None -- never a raise.
 
@@ -358,6 +314,8 @@ def _workflow_decision(request: AccessRequest, requester_email: str):
         )
         group_ids = None
     try:
+        if request.cloud_provider in AZURE_PROVIDERS and request.permission in RULE_TIMED_ROLES:
+            workflows = _azure_workflow_values(workflows)
         return evaluate(
             workflows,
             EvaluationContext(
@@ -718,6 +676,9 @@ def _resolve_submission_snapshot(client, request: AccessRequest) -> dict:
     # requested_duration_hours.
     if approval_mode != "manual":
         approved_hours = _approved_duration(request, role_entry, decision)
+        rule_hours = getattr(rule_decision, "azure_max_hours", None)
+        if isinstance(rule_hours, int) and not isinstance(rule_hours, bool) and rule_hours > 0:
+            approved_hours = min(approved_hours or rule_hours, rule_hours, int(role_entry["duration_hours"]))
         if approved_hours is not None:
             snapshot["approved_duration_hours"] = approved_hours
     # M1 step 2: the replacement write is the FINAL act. Every deterministic

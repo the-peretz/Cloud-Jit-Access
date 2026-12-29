@@ -199,6 +199,7 @@ export function ScimProvisioningSection({ readOnly = false }: { readOnly?: boole
                   <TableHead>Token ID</TableHead>
                   <TableHead>Created</TableHead>
                   <TableHead>Created by</TableHead>
+                  <TableHead>Last used</TableHead>
                   <TableHead>Status</TableHead>
                   {!readOnly && (
                     <TableHead>
@@ -216,6 +217,9 @@ export function ScimProvisioningSection({ readOnly = false }: { readOnly?: boole
                     <TableCell className="font-mono text-xs">{token.token_id}</TableCell>
                     <TableCell>{formatDateTime(token.created_at)}</TableCell>
                     <TableCell>{token.created_by}</TableCell>
+                    <TableCell>
+                      {token.last_used == null ? "Never" : formatRelative(token.last_used)}
+                    </TableCell>
                     <TableCell>
                       {token.revoked ? (
                         <Badge tone="ended">Revoked</Badge>

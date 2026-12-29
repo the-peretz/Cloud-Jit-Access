@@ -17,6 +17,24 @@ def schedule_group() -> str:
 
 MIN_SCHEDULE_DELAY_SECONDS = 60
 
+
+def revocation_schedule_exists(schedule_name: str) -> bool | None:
+    """Return presence, absence, or uncertainty for one revoke schedule."""
+    try:
+        boto3.client("scheduler", region_name=os.environ.get("AWS_REGION", "us-east-1")).get_schedule(
+            Name=schedule_name, GroupName=SCHEDULE_GROUP
+        )
+        return True
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
+            return False
+        logger.warning("cloud_access.scheduler.schedule_exists_unknown exception_class=%s", type(error).__name__)
+        return None
+    except Exception as error:
+        logger.warning("cloud_access.scheduler.schedule_exists_unknown exception_class=%s", type(error).__name__)
+        return None
+
+
 #: ``validate_recovered_schedule`` below has an EXTERNAL CONSUMER: it is
 #: imported and called by ``src.github_jit.scheduling`` across a package
 #: boundary. It is public for that reason -- changing its signature, its

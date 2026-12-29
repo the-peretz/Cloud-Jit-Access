@@ -85,17 +85,17 @@ export default function App({ config }: { config: AppConfig }) {
                             */}
                             <Route path="mcp" element={<McpPage />} />
                             {/*
-                              The route exists for every user, admin or not. The
-                              sidebar hides the LINK from non-admins, but a
-                              direct visit still renders the API's own 403 —
-                              authorization is the API's job, not the router's.
+                              The route exists for every user. The sidebar shows
+                              the LINK to admins and `audit` viewers only, and the
+                              page refuses anyone else — authorization is the
+                              API's job, not the router's.
                             */}
                             <Route path="audit" element={<AuditPage />} />
                             {/*
                               Same posture as /audit: the route exists for
-                              every user, admin or not. The sidebar hides the
-                              LINK from non-admins, and SettingsPage itself
-                              renders nothing for a resolved non-admin — but
+                              every user. The sidebar shows the LINK to admins
+                              and Settings area holders only, and SettingsPage
+                              renders nothing for anyone else — but
                               GET /v1/api-keys is the actual authorization
                               boundary (403 not_authorized), not this route.
                             */}
@@ -104,8 +104,8 @@ export default function App({ config }: { config: AppConfig }) {
                             <Route path="settings" element={<SettingsPage />} />
                             {/*
                               Same posture as /audit and /settings: the route
-                              exists for every user, admin or not. The sidebar
-                              hides the LINK from non-admins, but
+                              exists for every user. The sidebar shows the LINK
+                              to admins and `workflows` viewers only, but
                               GET /v1/workflows is the actual authorization
                               boundary (403 not_authorized), not this route.
                             */}
@@ -123,9 +123,9 @@ export default function App({ config }: { config: AppConfig }) {
                             {/* Same posture as /sandbox. */}
                             <Route path="sandbox/request" element={<RequestSandboxPage />} />
                             {/*
-                              Same gate as /sandbox, plus an admin-only link.
-                              GET /v1/admin/sandbox/leases is the actual authorization
-                              boundary (403 for a non-admin), not this route.
+                              Same gate as /sandbox, plus a link for admins and
+                              `sandboxes` viewers. GET /v1/admin/sandbox/leases is the
+                              actual authorization boundary, not this route.
                             */}
                             <Route path="sandbox/admin" element={<AdminSandboxesPage />} />
                             <Route path="*" element={<Navigate to="/" replace />} />

@@ -10,8 +10,16 @@ import type {
   AuditEvent,
   ConsoleRole,
   ConsoleRolesDocument,
+  CreateGitHubRequestBody,
+  CreateGitHubTeamRequestBody,
+  GitHubIdentity,
+  GitHubRepositories,
+  GitHubRequestCreated,
+  GitHubTeamCatalog,
+  GitHubTeams,
   Grant,
   Me,
+  MyGitHubRequestsPage,
   Page,
   Provider,
   ProviderInfo,
@@ -105,8 +113,9 @@ export function isRevokeQueued(result: MutationResult | RevokeQueuedResult): res
  * `created_at[:10] > to_date`), so pass the chosen end day verbatim; do not
  * add a day to make it half-open.
  *
- * `requester` is honored for admins only — a non-admin's scope is forced to
- * their own address and this value is discarded server-side.
+ * `requester` is honored for admins and console `requests` viewers only —
+ * anyone else's scope is forced to their own address and this value is
+ * discarded server-side.
  */
 export interface RequestFilters {
   status?: RequestStatus | "";
@@ -115,6 +124,8 @@ export interface RequestFilters {
   account?: string;
   from_date?: string;
   to_date?: string;
+  /** Page size (router MAX_LIMIT 100). Not part of the cursor fingerprint. */
+  limit?: number;
 }
 
 /**
@@ -131,7 +142,8 @@ export interface GrantFilters {
 }
 
 /**
- * `GET /v1/audit` parameters. Admin-only (403 `not_authorized` otherwise).
+ * `GET /v1/audit` parameters. Admins and console `audit` viewers only (403
+ * `not_authorized` otherwise).
  *
  * `from_date` and `to_date` are REQUIRED, inclusive `YYYY-MM-DD` day strings
  * spanning at most 31 days — a wider or inverted range is
@@ -163,12 +175,12 @@ export interface AccountFilters {
  * the server's `active=true` default.
  */
 export function buildQuery(
-  params: Record<string, string | boolean | undefined | null>,
+  params: Record<string, string | number | boolean | undefined | null>,
 ): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (value === undefined || value === null || value === "") continue;
-    search.set(key, typeof value === "boolean" ? String(value) : value);
+    search.set(key, typeof value === "string" ? value : String(value));
   }
   const encoded = search.toString();
   return encoded ? `?${encoded}` : "";
@@ -600,6 +612,49 @@ export class ApiClient {
     });
   }
 
+  /**
+   * `GET /v1/github/identity`. The GitHub login each organization resolves for
+   * the signed-in person. With the web flag off the server answers 409
+   * `github_confirm_in_slack` (or 503 `github_intake_paused`); callers treat any
+   * failure as "not available".
+   */
+  getGitHubIdentity(): Promise<GitHubIdentity> {
+    return this.get<GitHubIdentity>("/v1/github/identity");
+  }
+
+  /** `GET /v1/github/repositories`. The published catalog; `writable`/`archived` are carried, not filtered. */
+  listGitHubRepositories(): Promise<GitHubRepositories> {
+    return this.get<GitHubRepositories>("/v1/github/repositories");
+  }
+
+  /** `GET /v1/github/teams`. The teams the signed-in person may ask for; served only while team requests are on. */
+  getGitHubTeams(): Promise<GitHubTeams> {
+    return this.get<GitHubTeams>("/v1/github/teams");
+  }
+
+  /** `GET /v1/github/team-catalog`. Every published team, for whoever may read the access rules. */
+  getGitHubTeamCatalog(): Promise<GitHubTeamCatalog> {
+    return this.get<GitHubTeamCatalog>("/v1/github/team-catalog");
+  }
+
+  /**
+   * `POST /v1/github/requests`. `Idempotency-Key` must match
+   * `^[A-Za-z0-9_-]{16,128}$`; the caller mints it once per submission attempt
+   * and reuses it across retries. 201 new, 200 replay.
+   */
+  createGitHubRequest(
+    body: CreateGitHubRequestBody | CreateGitHubTeamRequestBody,
+    idempotencyKey: string): Promise<GitHubRequestCreated> {
+    return this.post<GitHubRequestCreated>("/v1/github/requests", body, {
+      "Idempotency-Key": idempotencyKey,
+    });
+  }
+
+  /** `GET /v1/github/requests?limit=N`, the signed-in person's own requests, newest first. */
+  listMyGitHubRequests(limit = 20): Promise<MyGitHubRequestsPage> {
+    return this.get<MyGitHubRequestsPage>(`/v1/github/requests${buildQuery({ limit })}`);
+  }
+
   /** `POST /v1/requests/{id}/approve`. No body. 200; 403/404/409/503 map to ApiError. */
   approveRequest(requestId: string): Promise<MutationResult> {
     return this.post<MutationResult>(`/v1/requests/${encodeURIComponent(requestId)}/approve`, {});
@@ -766,7 +821,8 @@ export class ApiClient {
   }
 
   /**
-   * `GET /v1/scim/groups` (Task 16b). Admin-only, read-only.
+   * `GET /v1/scim/groups` (Task 16b). Read-only; admins and console `rules` or
+   * `workflows` readers.
    *
    * THE POINT: a policy stores `scim_id`s and displays NAMES. Without this
    * route the SPA could only learn a name from a policy that already
@@ -783,8 +839,8 @@ export class ApiClient {
   }
 
   /**
-   * `GET /v1/admin/permissions` (Task 16b). Admin-only. The UNFILTERED
-   * policy-authoring catalog, across EVERY provider in one call.
+   * `GET /v1/admin/permissions` (Task 16b). Admins and console `rules` or
+   * `workflows` readers. The UNFILTERED policy-authoring catalog, across EVERY provider in one call.
    *
    * NOT `listRoles`. That reads `GET /v1/roles`, which is eligibility-filtered
    * (Task 11) against the caller and, once chosen, the target account —
@@ -799,7 +855,8 @@ export class ApiClient {
   }
 
   /**
-   * `GET /v1/workflows` (Task 11). Admin-only. Returns the standard
+   * `GET /v1/workflows` (Task 11). Admins and console `workflows` viewers.
+   * Returns the standard
    * `{items, next_token}` envelope, but `next_token` is ALWAYS null —
    * `list_workflows()` is a full, unpaginated scan (the table holds ordered
    * rules, tens of rows, not pages), and the router says so explicitly. The
@@ -968,7 +1025,8 @@ export class ApiClient {
 
   /**
    * `GET /v1/admin/sandbox/leases`: every lease, newest first, plus pool health.
-   * Admin-only (`403 not_authorized`). `next_token` is opaque; a token the
+   * Admins and console `sandboxes` viewers only (`403 not_authorized`).
+   * `next_token` is opaque; a token the
    * server cannot decode is `400 invalid_next_token`.
    */
   listSandboxLeases(nextToken?: string): Promise<AdminSandboxPage> {

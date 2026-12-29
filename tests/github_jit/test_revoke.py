@@ -807,7 +807,7 @@ def _run(env, opener, *, grant_id="g-1", now, **overrides):
         "entitlement_store": env.entitlements,
         "lambda_client": env.lambda_client,
         "broker_function_name": "cloud-access-bot-github-broker-revoke",
-        "organization_login": ORG_LOGIN,
+        "organization_logins": {ORG_ID: ORG_LOGIN},
         "config": _config(),
         "worker_id": "worker-1",
         "invocation_deadline": now + timedelta(seconds=30),
@@ -2476,7 +2476,7 @@ def _handler_env(monkeypatch):
     for name, value in {
         "AWS_REGION": "us-east-1",
         "GITHUB_REVOKE_BROKER_FUNCTION_NAME": "cloud-access-bot-github-broker-revoke",
-        "GITHUB_ORGANIZATION_LOGIN": ORG_LOGIN,
+        "GITHUB_ORGANIZATIONS": f"{ORG_ID}:{ORG_LOGIN}",
     }.items():
         monkeypatch.setenv(name, value)
 
@@ -2677,6 +2677,84 @@ def test_the_owner_login_comparison_is_case_insensitive(revoke_env):
     assert result.outcome == "revoked"
 
 
+# -- THE ORG LOGIN COMES FROM CONFIG, PER KEY ---------------------------------
+
+PLAY_ORG_ID = "100000002"
+PLAY_ORG_LOGIN = "acme-playground"
+BOTH_ORGS = {ORG_ID: ORG_LOGIN, PLAY_ORG_ID: PLAY_ORG_LOGIN}
+
+
+@pytest.fixture
+def playground_key(monkeypatch):
+    """Re-point the module's org constants at the playground, so the shared
+    helpers (_land, _user_route, the route builders) address its key."""
+    import sys
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "ORG_ID", PLAY_ORG_ID)
+    monkeypatch.setattr(module, "ORG_LOGIN", PLAY_ORG_LOGIN)
+    monkeypatch.setattr(module, "RKEY", f"{PLAY_ORG_ID}/{REPO_ID}/{GH_USER_ID}")
+
+
+def test_the_revoke_uses_the_keys_org_login(revoke_env, playground_key):
+    env = revoke_env
+    _save_baseline(env.entitlements, state=DirectBaseline.State.ABSENT)
+    _land(env.entitlements, grant_id="g-1", role="write", expires_in_hours=2, nonce="n1")
+    opener = _RouteOpener(
+        {**_user_route(), _delete_route(): (204, b"")},
+        graphql=[_collaborators_page("write"), _collaborators_page(None)],
+    )
+
+    result = _run(env, opener, now=_aware(3), organization_logins=BOTH_ORGS)
+
+    assert result.outcome == "revoked"
+    assert f"DELETE /repos/{PLAY_ORG_LOGIN}/{REPO_NAME}/collaborators/{GH_LOGIN}" in opener.calls
+    assert not any("/repos/acme/" in call for call in opener.calls)
+
+
+def test_a_revoke_for_an_unconfigured_org_stays_pending(revoke_env, playground_key):
+    env = revoke_env
+    _save_baseline(env.entitlements, state=DirectBaseline.State.ABSENT)
+    _land(env.entitlements, grant_id="g-1", role="write", expires_in_hours=2, nonce="n1")
+    opener = _RouteOpener({}, graphql=[])
+
+    result = _run(env, opener, now=_aware(3), organization_logins={"5550001": "acme"})
+
+    assert result.outcome == "pending"
+    assert result.reason == "organization_not_configured"
+    operation = env.entitlements.read_operation_for_action(RKEY)
+    assert operation.state is OperationLifecycleState.REVOCATION_PENDING
+    assert operation.manual_review is True
+    assert env.lambda_client.invocations == [], "no token may be minted for an unconfigured org"
+    assert opener.calls == []
+    assert env.alerts
+
+
+def test_the_revoke_owner_login_check_is_per_org(revoke_env, playground_key, caplog):
+    env = revoke_env
+    _save_baseline(env.entitlements, state=DirectBaseline.State.ABSENT)
+    _land(env.entitlements, grant_id="g-1", role="write", expires_in_hours=2, nonce="n1")
+    opener = _RouteOpener(
+        {
+            **_user_route(),
+            _repo_by_id_route(): _repo_by_id_payload(owner={"id": int(PLAY_ORG_ID), "login": "acmesecurity"}),
+        },
+        graphql=[],
+    )
+
+    with caplog.at_level(logging.ERROR, logger="src.github_jit.revoke"):
+        result = _run(env, opener, now=_aware(3), organization_logins=BOTH_ORGS)
+
+    assert result.reason == "repository_unresolvable"
+    lines = [r.getMessage() for r in caplog.records if "repository_binding_failed" in r.getMessage()]
+    assert lines == [f"github_jit.revoke.repository_binding_failed check=owner_login entitlement_key={RKEY}"]
+
+
+# -- DIAGNOSTICS: WHY an unreadable state refused ---------------------------
+#
+# 2026-10-08: every live revoke returned ``pre_write_state_unknown`` with no
+# log naming the cause (an empty ``permissionSources`` from an under-scoped
+# token). The reason code is now on the line; reason only, no payloads.
 
 
 def _empty_sources_page():

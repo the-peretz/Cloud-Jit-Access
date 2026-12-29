@@ -234,7 +234,7 @@ def test_list_active_grants_requester_filter_matches_partial_email(mock_list):
     from src.core.grants import list_active_grants
 
     wanted = _active(request_id="req-wanted")
-    wanted.user_email = "alexm.smith@acme.example"
+    wanted.user_email = "alice@example.test"
     other = _active(request_id="req-other")
     other.user_email = "someone-else@acme.example"
 
@@ -243,7 +243,7 @@ def test_list_active_grants_requester_filter_matches_partial_email(mock_list):
         None,
     )
 
-    grants, _ = list_active_grants(requester_filter="alexm")
+    grants, _ = list_active_grants(requester_filter="alice")
 
     assert [g.request_id for g in grants] == ["req-wanted"]
 
@@ -253,14 +253,14 @@ def test_list_active_grants_requester_filter_is_case_insensitive_and_trims(mock_
     from src.core.grants import list_active_grants
 
     wanted = _active(request_id="req-wanted")
-    wanted.user_email = "Alexm.Smith@Acme.Example"
+    wanted.user_email = "Alice@Example.Test"
 
     mock_list.side_effect = lambda status, **kwargs: (
         ([wanted] if status == "granted" else []),
         None,
     )
 
-    grants, _ = list_active_grants(requester_filter="  ALEXM  ")
+    grants, _ = list_active_grants(requester_filter="  ALICE  ")
 
     assert [g.request_id for g in grants] == ["req-wanted"]
 
@@ -276,9 +276,9 @@ def test_list_active_grants_requester_scope_and_filter_both_apply(mock_list):
     from src.core.grants import list_active_grants
 
     wanted = _active(request_id="req-wanted")
-    wanted.user_email = "alexm.smith@acme.example"
+    wanted.user_email = "alice@example.test"
     same_scope_no_filter_match = _active(request_id="req-scope-only")
-    same_scope_no_filter_match.user_email = "alexm.smith@acme.example"
+    same_scope_no_filter_match.user_email = "alice@example.test"
 
     mock_list.side_effect = lambda status, **kwargs: (
         ([wanted, same_scope_no_filter_match] if status == "granted" else []),
@@ -286,8 +286,8 @@ def test_list_active_grants_requester_scope_and_filter_both_apply(mock_list):
     )
 
     grants, _ = list_active_grants(
-        requester_scope="alexm.smith@acme.example",
-        requester_filter="alexm",
+        requester_scope="alice@example.test",
+        requester_filter="alice",
     )
 
     assert {g.request_id for g in grants} == {"req-wanted", "req-scope-only"}
@@ -598,7 +598,7 @@ def test_revoke_appends_a_caller_supplied_reason(mock_get, mock_get_provider, mo
     [
         ("U01ABCDEF", "<@U01ABCDEF>"),
         ("W01ABCDEF", "<@W01ABCDEF>"),
-        ("alexm.smith@acme.example", "alexm.smith@acme.example"),
+        ("alice@example.test", "alice@example.test"),
         ("scim-deprovision", "scim-deprovision"),
         ("U-ADMIN", "U-ADMIN"),
         ("u01abcdef", "u01abcdef"),
@@ -626,11 +626,11 @@ def test_console_revoke_by_email_is_plain_text_and_keeps_the_stored_actor(
     mock_get_provider.return_value = provider
     mock_write.return_value = True
 
-    result = revoke("req-active", "alexm.smith@acme.example", "web", client=MagicMock(), reason="incident 42")
+    result = revoke("req-active", "alice@example.test", "web", client=MagicMock(), reason="incident 42")
 
-    assert mock_emit.call_args[1]["revoked_by"] == "alexm.smith@acme.example"
+    assert mock_emit.call_args[1]["revoked_by"] == "alice@example.test"
     assert mock_emit.call_args[1]["reason"] == "incident 42"
-    assert result.revoked_by == "alexm.smith@acme.example"
+    assert result.revoked_by == "alice@example.test"
 
 
 @patch("src.core.grants.emit_access_ended")
@@ -1292,8 +1292,8 @@ def test_block_mentions_a_slack_id_revoker_unescaped():
 
 
 def test_block_shows_an_email_revoker_as_plain_text():
-    text = _ended_text(reason=None, revoked_by="alexm.smith@acme.example")
-    assert "revoked by alexm.smith@acme.example." in text
+    text = _ended_text(reason=None, revoked_by="alice@example.test")
+    assert "revoked by alice@example.test." in text
     assert "<@" not in text and "&lt;@" not in text
 
 

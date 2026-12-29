@@ -398,3 +398,26 @@ class TestRuledDivergenceUnderOpenVsDenyPosture:
         result = replay(rows, "open", rs, [("ghost@acme.example", None)], LIVE, [("aws", "111", "ReadOnly")])
         assert isinstance(result, list)
         assert result == []  # the ruled divergence is filtered out, not surfaced, by default
+
+
+class TestScimSubjectsPassesTheNamedGroups:
+    def test_the_live_lookup_is_given_the_ids_the_script_validates(self):
+        from unittest.mock import patch
+
+        from scripts import migrate_policies_to_ruleset as script
+
+        with (
+            patch.object(script.dynamo, "scan_scim_user_items", return_value=[]),
+            patch.object(
+                script.policy_store,
+                "get_scim_group_ids",
+                autospec=True,
+                return_value={"11111111-1111-1111-1111-111111111111"},
+            ) as lookup,
+        ):
+            _subjects, live = script._scim_subjects(
+                {"11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"}
+            )
+
+        lookup.assert_called_once_with({"11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"})
+        assert live == {"11111111-1111-1111-1111-111111111111"}

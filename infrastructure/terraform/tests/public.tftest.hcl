@@ -37,6 +37,17 @@ variables {
 run "private_defaults" {
   command = plan
   assert {
+    condition = alltrue([for policy in [
+      length(aws_iam_role_policy.github_broker_grant_exec),
+      length(aws_iam_role_policy.github_broker_revoke_exec),
+      length(aws_iam_role_policy.github_broker_sync_exec),
+      length(aws_iam_role_policy.github_team_broker_grant_exec),
+      length(aws_iam_role_policy.github_team_broker_revoke_exec),
+      length(aws_iam_role_policy.grant_worker_azure_recheck)
+    ] : policy == 0])
+    error_message = "Optional brokers must never install an empty secret resource list, and Azure checks require opt-in."
+  }
+  assert {
     condition     = length(aws_iam_role_policy.console_identity) == 0
     error_message = "Terraform-managed deployments must not grant console credential writes."
   }
@@ -49,7 +60,7 @@ run "private_defaults" {
     error_message = "Initial access must require explicit policy and approval."
   }
   assert {
-    condition     = length(aws_lambda_function.github_authority) == 0 && length(aws_iam_role.cab_ci_plan) == 0 && length(var.jit_providers) == 0
+    condition     = length(aws_lambda_function.github_authority) == 0 && length(aws_iam_role.cab_ci_plan) == 0 && length(var.jit_providers) == 0 && length(aws_lambda_function.azure_lane) == 0
     error_message = "Fresh installations must exclude optional integrations."
   }
 }
@@ -75,23 +86,43 @@ run "all_vendors" {
       accounts    = ["123456789012", "R_example"]
       max_hours   = 4
     }
-    route53_zone_id                   = null
-    jit_providers                     = ["aws", "tencent", "alicloud"]
-    flag_provider_grant_via_worker    = true
-    flag_provider_revoke_via_worker   = true
-    flag_provider_aws_gov             = true
-    provision_oci_lane                = true
-    provision_gcp_lane                = true
-    flag_provider_oci                 = true
-    flag_provider_gcp                 = true
-    github_app_id                     = "1234567"
-    github_organization_id            = "87654321"
-    github_organization_login         = "example-org"
-    github_installation_id            = "12345678"
-    github_app_private_key_secret_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:github-app-key-AbCdEf"
-    flag_github_jit_workers_enabled   = true
-    flag_github_jit_accept_requests   = true
-    flag_github_jit_grant_enabled     = true
+    route53_zone_id                 = null
+    jit_providers                   = ["aws", "tencent", "alicloud"]
+    flag_provider_grant_via_worker  = true
+    flag_provider_revoke_via_worker = true
+    flag_provider_aws_gov           = true
+    provision_oci_lane              = true
+    provision_gcp_lane              = true
+    flag_provider_oci               = true
+    flag_provider_gcp               = true
+    github_organizations = [for i in ["1", "2"] : {
+      organization_id        = "8765432${i}"
+      login                  = "example-org${i}"
+      installation_id        = "1234567${i}"
+      app_id                 = "123456${i}"
+      private_key_secret_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:github-app-key-${i}AbCdEf"
+    }]
+    github_team_organization_id   = "87654321"
+    github_blocked_team_ids       = ["2345"]
+    github_blocked_team_names     = { "2345" = "Protected" }
+    flag_github_jit_team_requests = true
+    provision_azure_lane          = true
+    flag_provider_azure_primary   = true
+    azure_source_domains          = ["users.example.com"]
+    azure_tenants = {
+      azure-primary = {
+        tenant_id   = "11111111-1111-1111-1111-111111111111"
+        client_id   = "22222222-2222-2222-2222-222222222222"
+        user_domain = "tenant.example.com"
+      }
+    }
+    provider_settings = {
+      azure_primary_role_ids    = jsonencode({ Reader = "acdd72a7-3385-48ef-bd42-f606fba81ae7" })
+      azure_primary_role_limits = jsonencode({ Reader = { max_hours = 1 } })
+    }
+    flag_github_jit_workers_enabled = true
+    flag_github_jit_accept_requests = true
+    flag_github_jit_grant_enabled   = true
     identity = {
       mode                   = "jumpcloud"
       issuer                 = "https://id.example.com"
@@ -100,6 +131,21 @@ run "all_vendors" {
       token_endpoint         = "https://id.example.com/token"
       jwks_uri               = "https://id.example.com/keys"
     }
+  }
+  assert {
+    condition = alltrue([for org in var.github_organizations :
+      local.initial_documents["github_installation#${org.organization_id}"].M.installation_id.S == org.installation_id &&
+      contains(keys(local.initial_hashes), "github_installation#${org.organization_id}")
+    ])
+    error_message = "Each installation needs its own protected seed and provenance."
+  }
+  assert {
+    condition = alltrue([for env in [
+      aws_lambda_function.azure_lane[0].environment[0].variables,
+      aws_lambda_function.grant_worker.environment[0].variables,
+      aws_lambda_function.revoke.environment[0].variables
+    ] : env.AZURE_SOURCE_DOMAINS == "users.example.com" && jsondecode(env.AZURE_TENANT_IDS)["azure-primary"] == var.azure_tenants["azure-primary"].tenant_id])
+    error_message = "Use the same Azure caller and lane settings."
   }
   assert {
     condition = alltrue([
@@ -117,7 +163,7 @@ run "all_vendors" {
     error_message = "External DNS and all configured workers must coexist."
   }
   assert {
-    condition     = length(local.initial_documents) == 7 && contains(keys(local.operator_settings), "jumpcloud_issuer") && !contains(keys(local.operator_settings), "oidc_broker")
+    condition     = length(local.initial_documents) == 9 && local.initial_documents["duration_catalog#github-team"].M.member.M.maximum_hours.N == "1" && contains(keys(local.operator_settings), "jumpcloud_issuer") && !contains(keys(local.operator_settings), "oidc_broker")
     error_message = "Use the selected identity provider and initialize GitHub authority."
   }
 }
@@ -184,4 +230,20 @@ run "risk_oversized" {
     risk_approvals = { accounts = [join("", [for i in range(400) : "a"])] }
   }
   expect_failures = [var.risk_approvals]
+}
+
+run "reject_missing_azure_settings" {
+  command = plan
+  variables {
+    flag_provider_azure_dev = true
+  }
+  expect_failures = [var.provision_azure_lane]
+}
+
+run "reject_missing_team_policy" {
+  command = plan
+  variables {
+    flag_github_jit_team_requests = true
+  }
+  expect_failures = [var.github_team_organization_id, var.github_blocked_team_ids]
 }

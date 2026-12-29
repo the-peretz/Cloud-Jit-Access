@@ -95,7 +95,7 @@ def protected_store():
         store.put("admin_users", ["U0EXAMPLE01"], expected_version=None, updated_by="seed", now=datetime.now(UTC))
         store.put(
             "admin_emails",
-            ["alexm.smith@acme.example"],
+            ["alice@example.test"],
             expected_version=None,
             updated_by="seed",
             now=datetime.now(UTC),
@@ -470,14 +470,18 @@ class TestApprovalRoutingParity:
     def test_an_allow_rule_with_no_workflow_and_the_toggle_off_is_manual(self):
         from src.github_jit.policy import resolve_approval_mode
 
-        mode = resolve_approval_mode(rule_action="allow", workflow_decision=None, auto_approve_enabled=False)
+        mode = resolve_approval_mode(
+            rule_action="allow", workflow_decision=None, auto_approve_enabled=False, manual_floor=False
+        )
         assert mode.approval_mode == "manual"
         assert mode.requires_human is True
 
     def test_an_allow_rule_with_the_toggle_on_is_global(self):
         from src.github_jit.policy import resolve_approval_mode
 
-        mode = resolve_approval_mode(rule_action="allow", workflow_decision=None, auto_approve_enabled=True)
+        mode = resolve_approval_mode(
+            rule_action="allow", workflow_decision=None, auto_approve_enabled=True, manual_floor=False
+        )
         assert mode.approval_mode == "global"
         assert mode.requires_human is False
 
@@ -487,7 +491,9 @@ class TestApprovalRoutingParity:
         from src.core.workflows import WorkflowDecision
 
         decision = WorkflowDecision(workflow_id="wf_1", name="gh", duration_hours=4)
-        mode = resolve_approval_mode(rule_action="allow", workflow_decision=decision, auto_approve_enabled=False)
+        mode = resolve_approval_mode(
+            rule_action="allow", workflow_decision=decision, auto_approve_enabled=False, manual_floor=False
+        )
         assert mode.approval_mode == "workflow:wf_1"
         assert mode.requires_human is False
 
@@ -501,7 +507,7 @@ class TestApprovalRoutingParity:
 
         decision = WorkflowDecision(workflow_id="wf_1", name="gh", duration_hours=4)
         mode = resolve_approval_mode(
-            rule_action="require_approval", workflow_decision=decision, auto_approve_enabled=True
+            rule_action="require_approval", workflow_decision=decision, auto_approve_enabled=True, manual_floor=False
         )
         assert mode.approval_mode == "manual"
         assert mode.requires_human is True
@@ -511,9 +517,43 @@ class TestApprovalRoutingParity:
         landing after the eligibility check must not be auto-approved."""
         from src.github_jit.policy import resolve_approval_mode
 
-        mode = resolve_approval_mode(rule_action="deny", workflow_decision=None, auto_approve_enabled=True)
+        mode = resolve_approval_mode(
+            rule_action="deny", workflow_decision=None, auto_approve_enabled=True, manual_floor=False
+        )
         assert mode.approval_mode == "manual"
         assert mode.requires_human is True
+
+    def test_the_manual_floor_beats_a_matching_workflow(self):
+        from src.core.workflows import WorkflowDecision
+        from src.github_jit.policy import ApprovalMode, resolve_approval_mode
+
+        decision = WorkflowDecision(workflow_id="wf_1", name="gh", duration_hours=4)
+        mode = resolve_approval_mode(
+            rule_action="allow", workflow_decision=decision, auto_approve_enabled=True, manual_floor=True
+        )
+        assert mode == ApprovalMode(approval_mode="manual", requires_human=True)
+
+    def test_the_manual_floor_beats_auto_approve(self):
+        from src.github_jit.policy import resolve_approval_mode
+
+        mode = resolve_approval_mode(
+            rule_action="allow", workflow_decision=None, auto_approve_enabled=True, manual_floor=True
+        )
+        assert (mode.approval_mode, mode.requires_human) == ("manual", True)
+
+    def test_the_rule_floor_still_wins(self):
+        from src.github_jit.policy import resolve_approval_mode
+
+        mode = resolve_approval_mode(
+            rule_action="require_approval", workflow_decision=None, auto_approve_enabled=True, manual_floor=False
+        )
+        assert (mode.approval_mode, mode.requires_human) == ("manual", True)
+
+    def test_manual_floor_is_keyword_required(self):
+        from src.github_jit.policy import resolve_approval_mode
+
+        with pytest.raises(TypeError):
+            resolve_approval_mode(rule_action="allow", workflow_decision=None, auto_approve_enabled=True)
 
     def test_routing_uses_the_real_workflow_evaluator_on_a_github_context(self):
         """End to end through ``core.workflows.evaluate`` with real rows: a

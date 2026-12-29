@@ -238,6 +238,20 @@ def test_api_version_does_not_drift_from_the_task_1_probe():
     assert GITHUB_API_VERSION == PROBE_VERSION
 
 
+def test_api_version_is_the_current_github_rest_version():
+    assert GITHUB_API_VERSION == "2026-03-10"
+
+
+@pytest.mark.parametrize("call", ["delete_collaborator", "get_collaborator_permission"])
+def test_gone_410_is_unknown_not_rejected(config, call):
+    # A retired API version answers 410 Gone (GitHub api-versions doc, read 2026-12-08).
+    client = make_client(config, FakeOpener(http_error(410, {"message": "Gone"})))
+    result = getattr(client, call)(owner="acme", repo="widgets", username="dana")
+    assert result.outcome is CallOutcome.UNKNOWN
+    assert result.reason == "unexpected_status"
+    assert provider_outcome_for(result.outcome) is ProviderOutcome.UNKNOWN
+
+
 @pytest.mark.parametrize(
     ("role", "permission"),
     [
@@ -1813,3 +1827,57 @@ def test_a_graphql_throttle_without_retry_after_is_not_retried(config):
 
     assert len(opener.requests) == 1
     assert result.outcome is not CallOutcome.SUCCESS
+
+
+# ---------------------------------------------------------------------------
+# 7c. A walk reports its cost
+# ---------------------------------------------------------------------------
+
+
+class _TickingOpener(FakeOpener):
+    """A FakeOpener whose every call advances the injected clock."""
+
+    def __init__(self, clock, tick, *script):
+        super().__init__(*script)
+        self._clock, self._tick = clock, tick
+
+    def __call__(self, request, timeout):
+        self._clock.now += self._tick
+        return super().__call__(request, timeout)
+
+
+def test_a_walk_reports_pages_bytes_and_seconds(config):
+    clock = FakeClock()
+    next_link = {"Link": f'<{GITHUB_REST_BASE}/orgs/acme/repos?page=%d>; rel="next"'}
+    page1 = json_response(200, [{"id": 1}], {"Link": next_link["Link"] % 2})
+    page2 = json_response(200, [{"id": 2}, {"id": 3}, {"id": 4}], {"Link": next_link["Link"] % 3})
+    page3 = json_response(200, [{"id": 5}])
+    opener = _TickingOpener(clock, 2.0, page1, page2, page3)
+    client = make_client(config, opener, clock)
+
+    result = client.list_paginated(path="/orgs/acme/repos")
+
+    assert result.complete is True
+    assert result.pages == 3
+    assert result.max_page_bytes == len(page2.getvalue())
+    assert result.max_page_bytes > len(page1.getvalue())
+    assert result.elapsed_seconds == pytest.approx(6.0)
+
+
+def test_an_incomplete_walk_still_reports_its_cost(config):
+    clock = FakeClock()
+    page1 = json_response(200, [{"id": 1}], {"Link": '<https://evil.example.com/x>; rel="next"'})
+    client = make_client(config, _TickingOpener(clock, 1.5, page1), clock)
+
+    result = client.list_paginated(path="/orgs/acme/repos")
+
+    assert result.complete is False
+    assert result.pages == 1
+    assert result.max_page_bytes == len(page1.getvalue())
+    assert result.elapsed_seconds == pytest.approx(1.5)
+
+
+def test_the_client_exposes_its_budget(config):
+    assert make_client(config, FakeOpener(json_response(200, []))).budget_seconds == float(
+        config.worker_timeout_seconds
+    )

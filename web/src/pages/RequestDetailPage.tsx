@@ -159,7 +159,7 @@ export function RequestDetailPage() {
             {record.denial_reason && (
               <div className="col-span-3 rounded-lg border border-status-fail-bd bg-status-fail-bg px-3 py-2.5">
                 <dt className="font-eyebrow text-[10px] font-bold tracking-[0.1em] uppercase text-status-fail">
-                  Denial reason
+                  {record.status === "failed" ? "Why it failed" : "Denial reason"}
                 </dt>
                 <dd className="mt-1.5 break-words text-ink">{record.denial_reason}</dd>
               </div>

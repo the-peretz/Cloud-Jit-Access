@@ -16,7 +16,7 @@ from src.handlers import github_jit
 
 _ENV = {
     "AWS_REGION": "us-east-1",
-    "GITHUB_ORGANIZATION_ID": "4242",
+    "GITHUB_ORGANIZATIONS": "4242:acmesecurity",
     "GITHUB_CATALOG_TABLE": "gh-catalog",
     "GITHUB_AUTHORITY_TABLE": "gh-authority",
     "GITHUB_AUTHORITY_AUDIT_TABLE": "gh-authority-audit",
@@ -51,7 +51,10 @@ def _count_aws_construction(monkeypatch) -> dict:
 
 
 def test_a_second_bundle_in_the_same_environment_builds_no_aws_clients(boundary_env, monkeypatch):
+    # Both bundles warmed first: the email-surface pair behind web_boundary_deps is built on its first
+    # use, and only leaked across tests (a pre-existing order dependence) when it was not warmed here.
     github_jit.boundary_deps()
+    github_jit.web_boundary_deps()
     counts = _count_aws_construction(monkeypatch)
 
     github_jit.boundary_deps()

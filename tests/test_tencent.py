@@ -1,4 +1,7 @@
+import pytest
 from unittest.mock import patch, MagicMock
+
+from src.services.providers.errors import ProviderOperationFailed
 
 
 def _make_provider():
@@ -76,7 +79,7 @@ class TestListUsers:
         assert users[1] == {"email": "bob@company.com", "user_id": "u-002"}
 
     @patch("src.services.providers.tencent._get_ssm_secret")
-    def test_list_users_returns_empty_on_exception(self, mock_ssm):
+    def test_list_users_raises_on_exception(self, mock_ssm):
         mock_ssm.return_value = "test-val"
         provider = _make_provider()
         mock_client = MagicMock()
@@ -85,9 +88,8 @@ class TestListUsers:
         mock_client.ListUsers.side_effect = TencentCloudSDKException("code", "msg")
 
         with patch.object(provider, "_get_org_client", return_value=mock_client):
-            users = provider.list_users()
-
-        assert users == []
+            with pytest.raises(ProviderOperationFailed):
+                provider.list_users()
 
 
 class TestAssignRole:

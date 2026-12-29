@@ -24,6 +24,7 @@ from decimal import Decimal
 #: default) and a document naming another is refused.
 PROVIDER_ROLES: dict[str, tuple[str, ...]] = {
     "github": ("read", "triage", "write", "maintain", "admin"),
+    "github-team": ("member",),
 }
 
 _ENTRY_FIELDS = ("maximum_hours", "default_hours")

@@ -1,5 +1,7 @@
 import logging
 from unittest.mock import patch, MagicMock
+import pytest
+from src.services.providers.errors import ProviderOperationFailed
 
 
 def _make_provider():
@@ -79,7 +81,7 @@ class TestListUsers:
         assert users[1] == {"email": "bob@company.com", "user_id": "u-002"}
 
     @patch("src.services.providers.alicloud._get_ssm_secret")
-    def test_list_users_returns_empty_on_exception(self, mock_ssm):
+    def test_list_users_raises_on_exception(self, mock_ssm):
         mock_ssm.side_effect = lambda ssm_key, direct_key: "test-val"
         provider = _make_provider()
         mock_client = MagicMock()
@@ -87,9 +89,8 @@ class TestListUsers:
 
         with patch.object(provider, "_get_client", return_value=mock_client):
             with patch.object(provider, "_get_directory_id", return_value="d-001"):
-                users = provider.list_users()
-
-        assert users == []
+                with pytest.raises(ProviderOperationFailed):
+                    provider.list_users()
 
 
 class TestAssignRole:
@@ -478,8 +479,8 @@ class TestListAccounts:
         assert accounts[0] == {"account_id": "111111111111", "account_name": "Prod-Account"}
         assert accounts[2] == {"account_id": "333333333333", "account_name": "Staging-Account"}
 
-    def test_list_accounts_returns_empty_on_exception(self):
-        """list_accounts() returns [] if API raises."""
+    def test_list_accounts_raises_on_exception(self):
+        """list_accounts() raises ProviderOperationFailed if API raises."""
         from src.services.providers.alicloud import AlicloudProvider
 
         mock_client = MagicMock()
@@ -487,6 +488,5 @@ class TestListAccounts:
 
         provider = AlicloudProvider()
         with patch.object(provider, "_get_rm_client", return_value=mock_client):
-            accounts = provider.list_accounts()
-
-        assert accounts == []
+            with pytest.raises(ProviderOperationFailed):
+                provider.list_accounts()

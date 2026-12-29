@@ -1,8 +1,10 @@
 import logging
+from typing import Any
+
 from tencentcloud.common import credential
 from tencentcloud.common.exception.tencent_cloud_sdk_exception import TencentCloudSDKException
 from tencentcloud.organization.v20210331 import organization_client, models as org_models
-from src.config import get_config, _get_ssm_secret, get_table_name  # noqa: F401  # get_config has no call site in this module but is patched by tests via "src.services.providers.tencent.get_config"
+from src.config import get_config, _get_ssm_secret, get_table_name, invalidate_ssm_secrets  # noqa: F401  # get_config has no call site in this module but is patched by tests via "src.services.providers.tencent.get_config"
 from src.services.dynamo import get_config_value, get_user_id
 from src.services.providers.base import _notify_user_not_found
 from src.services.providers.errors import ProviderOperationFailed
@@ -11,6 +13,8 @@ from src.core.flags import is_enabled
 logger = logging.getLogger(__name__)
 
 _ROLE_CATALOG_MAX_PAGES = 50
+# 200 pages x 50 accounts = 10,000; 200 x 100 users = 20,000 (orgs today: low hundreds).
+_LIST_MAX_PAGES = 200
 
 TENCENT_ABSENT_CODES_FLAG = "revoke.tencent_absent_codes"
 # RoleConfigurationAuthorizationNotFound is documented for DeleteRoleAssignment
@@ -23,14 +27,32 @@ TENCENT_ABSENT_CODES: dict[str, str] = {
     "ResourceNotFound.UserNotExist": "principal_gone",
 }
 
+# CreateUserSyncProvisioning refused because the CIC user-sync quota is full. Provisionings
+# are never deleted (DeletionStrategy="Keep"), so the quota only fills. Step 2 never ran,
+# so a refusal here means no access exists.
+TENCENT_USER_SYNC_LIMIT_CODES: frozenset[str] = frozenset(
+    {"FailedOperation.UserProvisioningOverLimit", "LimitExceeded.CreateUserSyncProvisioningLimitExceeded"}
+)
+
 # Module-level cache — preserved across calls within a single Lambda invocation.
 # Must NOT be an instance attribute because the factory creates new instances.
 _org_client_cache = None
+# The (secret_id, secret_key) the cached client was built with, so a rotated pair rebuilds it.
+_org_client_pair: tuple[str, str] | None = None
+
+# Exact codes meaning Tencent rejected the credentials before applying anything
+# (so one retry cannot double-apply). Deliberately excluded: UnauthorizedOperation
+# (CAM denial), SignatureExpire (clock skew), MFAFailure, TokenFailure, InvalidAuthorization.
+TENCENT_CREDENTIAL_FAILURE_CODES: frozenset[str] = frozenset(
+    {"AuthFailure.SecretIdNotFound", "AuthFailure.SignatureFailure", "AuthFailure.InvalidSecretId"}
+)
+_CREDENTIAL_GATE_KEY = "tencent"
 
 
 def _reset_org_client():
-    global _org_client_cache
+    global _org_client_cache, _org_client_pair
     _org_client_cache = None
+    _org_client_pair = None
 
 
 def _is_definitive_assignment_error(error: TencentCloudSDKException) -> bool:
@@ -62,10 +84,46 @@ class TencentProvider:
         return zone_id if isinstance(zone_id, str) and zone_id else None
 
     def _get_org_client(self):
-        global _org_client_cache
-        if _org_client_cache is None:
-            _org_client_cache = organization_client.OrganizationClient(self._get_credentials(), "")
+        global _org_client_cache, _org_client_pair
+        cred = self._get_credentials()
+        pair = (cred.secret_id, cred.secret_key)
+        if _org_client_cache is None or pair != _org_client_pair:
+            _org_client_cache = organization_client.OrganizationClient(cred, "")
+            _org_client_pair = pair
         return _org_client_cache
+
+    def _call(self, action: str, request) -> Any:
+        """Call an Organization API; on an exact credential-failure code, refresh once and retry once."""
+        client = self._get_org_client()
+        try:
+            return getattr(client, action)(request)
+        except TencentCloudSDKException as e:
+            if e.get_code() not in TENCENT_CREDENTIAL_FAILURE_CODES:
+                raise
+            fresh = self._refresh_org_client(client)
+            if fresh is None:
+                raise
+        return getattr(fresh, action)(request)
+
+    def _refresh_org_client(self, stale) -> Any | None:
+        """Return a client built from freshly read credentials, or None when no retry is warranted."""
+        if self._get_org_client() is not stale:
+            return self._get_org_client()
+        if not invalidate_ssm_secrets(_CREDENTIAL_GATE_KEY, "SSM_TENCENT_SECRET_ID", "SSM_TENCENT_SECRET_KEY"):
+            logger.warning("credential_refresh source=tencent outcome=rate_limited")
+            return None
+        try:
+            fresh = self._get_org_client()
+        except Exception as exc:
+            logger.warning(
+                "credential_refresh source=tencent outcome=read_failed exception_class=%s", type(exc).__name__
+            )
+            return None
+        if fresh is stale:
+            logger.warning("credential_refresh source=tencent outcome=unchanged")
+            return None
+        logger.warning("credential_refresh source=tencent outcome=changed")
+        return fresh
 
     def _get_user_id(self, user_email: str) -> str | None:
         """Look up a user's Identity Center UserId from DynamoDB cache."""
@@ -77,20 +135,23 @@ class TencentProvider:
     def list_users(self) -> list:
         """Return all Identity Center users as [{"email": ..., "user_id": ...}].
 
-        Paginates using NextToken. Returns [] on SDK exception.
+        Paginates using NextToken. Raises ProviderOperationFailed on any error; never returns a partial list.
         """
         try:
             zone_id = _get_ssm_secret("SSM_TENCENT_ZONE_ID", "TENCENT_ZONE_ID")
-            client = self._get_org_client()
             collected = []
             next_token = None
+            pages = 0
             while True:
+                if pages >= _LIST_MAX_PAGES:
+                    raise ProviderOperationFailed("tencent", "list_users", "PaginationLimit", "pagination_limit")
                 req = org_models.ListUsersRequest()
                 req.ZoneId = zone_id
                 req.MaxResults = 100
                 if next_token:
                     req.NextToken = next_token
-                response = client.ListUsers(req)
+                response = self._call("ListUsers", req)
+                pages += 1
                 for user in response.Users or []:
                     email = getattr(user, "Email", None) or user.UserName
                     collected.append({"email": email, "user_id": user.UserId})
@@ -99,9 +160,12 @@ class TencentProvider:
                     break
             logger.info(f"TencentProvider.list_users: fetched {len(collected)} users")
             return collected
-        except TencentCloudSDKException as e:
+        except ProviderOperationFailed:
+            raise
+        except Exception as e:
             logger.error(f"TencentProvider.list_users failed: {e}")
-            return []
+            error_code = e.get_code() if isinstance(e, TencentCloudSDKException) else None
+            raise ProviderOperationFailed("tencent", "list_users", type(e).__name__, error_code) from e
 
     def list_role_catalog(self) -> dict[str, str]:
         """Return the cloud's role configurations as {name: RoleConfigurationId}.
@@ -111,7 +175,6 @@ class TencentProvider:
         """
         try:
             zone_id = self._get_zone_id()
-            client = self._get_org_client()
             catalog: dict[str, str] = {}
             next_token = None
             pages = 0
@@ -123,7 +186,7 @@ class TencentProvider:
                 req.MaxResults = 50
                 if next_token:
                     req.NextToken = next_token
-                response = client.ListRoleConfigurations(req)
+                response = self._call("ListRoleConfigurations", req)
                 pages += 1
                 for config in response.RoleConfigurations or []:
                     catalog[config.RoleConfigurationName] = config.RoleConfigurationId
@@ -202,8 +265,6 @@ class TencentProvider:
                 provider_principal_id = prepared["provider_principal_id"]
                 provider_permission_id = prepared["provider_permission_id"]
 
-            client = self._get_org_client()
-
             # Step 1: Provision user to member account (idempotent)
             try:
                 provisioning = org_models.UserSyncProvisioning()
@@ -216,10 +277,18 @@ class TencentProvider:
                 req = org_models.CreateUserSyncProvisioningRequest()
                 req.ZoneId = zone_id
                 req.UserSyncProvisionings = [provisioning]
-                client.CreateUserSyncProvisioning(req)
+                self._call("CreateUserSyncProvisioning", req)
                 logger.info("Tencent user provisioning completed")
             except TencentCloudSDKException as e:
-                if e.get_code() != "FailedOperation.UserProvisioningAlreadyExists":
+                code = e.get_code()
+                if code in TENCENT_USER_SYNC_LIMIT_CODES:
+                    logger.error("%s code=%s account_id=%s", "cloud_access.tencent.user_sync_limit", code, account_id)
+                    return {
+                        "status": "failure",
+                        "success": False,
+                        "error": "Provider rejected the role assignment.",
+                    }
+                if code != "FailedOperation.UserProvisioningAlreadyExists":
                     raise
 
             # Step 2: Bind specific permission set to user in account
@@ -233,7 +302,7 @@ class TencentProvider:
                 assignment.TargetType = "MemberUin"
                 assignment.RoleConfigurationId = provider_permission_id
                 assign_req.RoleAssignmentInfo = [assignment]
-                client.CreateRoleAssignment(assign_req)
+                self._call("CreateRoleAssignment", assign_req)
                 logger.info("Tencent role assignment completed")
             except TencentCloudSDKException as e:
                 # Both codes mean the user already holds this permission set on the
@@ -308,7 +377,6 @@ class TencentProvider:
                 provider_principal_id = prepared["provider_principal_id"]
                 provider_permission_id = prepared["provider_permission_id"]
 
-            client = self._get_org_client()
             try:
                 revoke_req = org_models.DeleteRoleAssignmentRequest()
                 revoke_req.ZoneId = zone_id
@@ -317,13 +385,22 @@ class TencentProvider:
                 revoke_req.TargetUin = int(account_id)
                 revoke_req.TargetType = "MemberUin"
                 revoke_req.RoleConfigurationId = provider_permission_id
-                client.DeleteRoleAssignment(revoke_req)
+                self._call("DeleteRoleAssignment", revoke_req)
                 logger.info(f"Revoked role {role_name} from {email} in account {account_id}")
             except TencentCloudSDKException as e:
                 code = e.get_code()
+                absent_flag_on = is_enabled(TENCENT_ABSENT_CODES_FLAG)
+                if code in TENCENT_ABSENT_CODES:
+                    # Observation only: evidence for flipping revoke.tencent_absent_codes.
+                    logger.info(
+                        "cloud_access.revoke.absent_observed provider=tencent code=%s account_id=%s flag=%s",
+                        code,
+                        account_id,
+                        "on" if absent_flag_on else "off",
+                    )
                 if code == "FailedOperation.RoleAssignmentNotExists":
                     pass
-                elif is_enabled(TENCENT_ABSENT_CODES_FLAG) and code in TENCENT_ABSENT_CODES:
+                elif absent_flag_on and code in TENCENT_ABSENT_CODES:
                     reason = TENCENT_ABSENT_CODES[code]
                     logger.info(
                         "Tencent revoke treated as absent (reason=%s, account_id=%s, error_code=%s)",
@@ -352,18 +429,29 @@ class TencentProvider:
         """Return all member accounts from Tencent Organization.
 
         Paginates DescribeOrganizationMembers (max Limit=50 per page).
-        Returns [] on any SDK exception to allow the sync to skip this provider gracefully.
+        Raises ProviderOperationFailed on any error; never returns a partial list.
         """
         try:
-            client = self._get_org_client()
             limit = 50
             offset = 0
             collected = []
+            pages = 0
+            pinned_total = None
             while True:
+                if pages >= _LIST_MAX_PAGES:
+                    raise ProviderOperationFailed("tencent", "list_accounts", "PaginationLimit", "pagination_limit")
                 req = org_models.DescribeOrganizationMembersRequest()
                 req.Offset = offset
                 req.Limit = limit
-                response = client.DescribeOrganizationMembers(req)
+                response = self._call("DescribeOrganizationMembers", req)
+                pages += 1
+                total = response.Total
+                if not isinstance(total, int) or isinstance(total, bool):
+                    raise ProviderOperationFailed("tencent", "list_accounts", "MalformedResponse", "malformed_response")
+                if pinned_total is None:
+                    pinned_total = total
+                elif total != pinned_total:
+                    raise ProviderOperationFailed("tencent", "list_accounts", "ListingChanged", "listing_changed")
                 items = response.Items or []
                 for item in items:
                     collected.append(
@@ -372,14 +460,21 @@ class TencentProvider:
                             "account_name": item.Name,
                         }
                     )
-                if len(collected) >= response.Total:
+                if len(collected) > pinned_total:
+                    raise ProviderOperationFailed("tencent", "list_accounts", "ListingChanged", "listing_changed")
+                if len(collected) == pinned_total:
                     break
+                if not items:
+                    raise ProviderOperationFailed("tencent", "list_accounts", "ShortPage", "short_page")
                 offset += limit
             logger.info(f"TencentProvider.list_accounts: fetched {len(collected)} accounts")
             return collected
-        except TencentCloudSDKException as e:
+        except ProviderOperationFailed:
+            raise
+        except Exception as e:
             logger.error(f"TencentProvider.list_accounts failed: {e}")
-            return []
+            error_code = e.get_code() if isinstance(e, TencentCloudSDKException) else None
+            raise ProviderOperationFailed("tencent", "list_accounts", type(e).__name__, error_code) from e
 
     def reset_clients(self):
         _reset_org_client()

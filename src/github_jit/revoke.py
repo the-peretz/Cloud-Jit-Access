@@ -99,6 +99,7 @@ import dataclasses
 import json
 import logging
 import re
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 
 from botocore.exceptions import ClientError
@@ -118,6 +119,7 @@ from src.github_jit.models import (
     ProviderOutcome,
     desired_direct_role,
 )
+from src.github_jit.operation_ids import revoke_operation_nonce
 
 logger = logging.getLogger(__name__)
 
@@ -146,13 +148,6 @@ class RevokeResult:
         return self.outcome in {"revoked", "pending"}
 
 
-def revoke_operation_nonce(grant_id: str) -> str:
-    """DETERMINISTIC, so a redelivery replays rather than starting a second
-    cleanup. One grant is revoked once; the nonce marker is what makes that
-    true across deliveries."""
-    return f"revoke-{grant_id}"
-
-
 def _stronger(left: str | None, right: str | None) -> str | None:
     """The stronger of two roles on the SHARED ordering, ``None`` meaning
     "no direct role". Never a string comparison."""
@@ -170,7 +165,7 @@ def execute_revoke(
     entitlement_store: EntitlementStore,
     lambda_client,
     broker_function_name: str,
-    organization_login: str,
+    organization_logins: Mapping[str, str],
     config: GitHubJitConfig,
     worker_id: str,
     invocation_deadline: datetime,
@@ -470,6 +465,14 @@ def execute_revoke(
     # generation, and fencing later writes on the pre-resume number would lose
     # every conditional write to a StaleGeneration.
     generation = begun.operation.generation
+
+    # THE LOGIN IS THE KEY'S ORG, from config. An org that is no longer
+    # configured STAYS REVOCATION_PENDING (flagged and alerted, due-index entry
+    # intact) so the sweep re-drives it once the org is back. Never dropped,
+    # never marked done, and no token is minted for it.
+    organization_login = organization_logins.get(entitlement_key.split("/")[0])
+    if organization_login is None:
+        return _pending("organization_not_configured")
 
     # -- 3. THE SCOPED TOKEN, AND EXACTLY ONE CLIENT -----------------------
     # THE LANE IS THE ENDPOINT -- fixed by WHICH function is invoked, never by

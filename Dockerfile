@@ -20,6 +20,7 @@ RUN uv pip install --system --no-cache -r requirements.txt \
 # report it (deploy verifies live GIT_SHA == HEAD). Makefile passes --build-arg.
 ARG GIT_SHA=unknown
 ENV GIT_SHA=$GIT_SHA
+ENV AWS_RETRY_MODE=legacy
 
 # Copy application source code.
 # chmod is load-bearing, not cosmetic: git tracks only the executable bit, so a

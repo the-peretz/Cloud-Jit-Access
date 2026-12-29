@@ -287,3 +287,24 @@ def test_saved_image_identity(dist, tmp_path):
     assert dist.image_config(path, SHA) == "sha256:" + hashlib.sha256(config).hexdigest()
     with pytest.raises(ValueError):
         dist.image_config(path, "b" * 40)
+
+
+def test_failed_image_import_blocks_save_and_scan(dist, tmp_path, monkeypatch):
+    runner = Mock(side_effect=[None, subprocess.CalledProcessError(1, "docker")])
+    monkeypatch.setattr(dist, "run", runner)
+    with pytest.raises(subprocess.CalledProcessError):
+        dist.build(tmp_path, SHA)
+    build, smoke = runner.call_args_list
+    assert build.args[-3:] == ("-t", f"lambda:sha-{SHA}", ".")
+    assert smoke.args[1:] == ("-m", "scripts.image_smoke", "run", f"lambda:sha-{SHA}")
+
+
+def test_local_export_never_loads_or_tags_an_image(dist, tmp_path, monkeypatch):
+    runner = Mock()
+    monkeypatch.setattr(dist, "run", runner)
+    monkeypatch.setattr(dist, "image_config", Mock(return_value=CONFIG))
+    dist.build(tmp_path, SHA, export_only=True)
+    build, scan, sbom = runner.call_args_list
+    assert build.args[-3:] == ("--output", f"type=docker,dest={tmp_path}/image.tar", ".")
+    assert "-t" not in build.args
+    assert scan.args[0] == sbom.args[0] == "trivy"

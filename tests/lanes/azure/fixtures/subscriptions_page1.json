@@ -1,0 +1,17 @@
+{
+  "value": [
+    {
+      "subscriptionId": "sub",
+      "displayName": "Dev",
+      "state": "Enabled",
+      "tenantId": "10000000-0000-4000-8000-000000000002"
+    },
+    {
+      "subscriptionId": "closed",
+      "displayName": "Old",
+      "state": "Disabled",
+      "tenantId": "10000000-0000-4000-8000-000000000002"
+    }
+  ],
+  "nextLink": "https://management.azure.com/subscriptions?api-version=2022-12-01&skipToken=next"
+}

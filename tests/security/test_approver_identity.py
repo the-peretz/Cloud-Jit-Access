@@ -33,11 +33,11 @@ class _CountingClient:
 
 
 def test_exactly_one_call_no_retry():
-    client = _CountingClient(_FakeSlackResponse({"user": {"profile": {"email": "alexm.smith@acme.example"}}}))
+    client = _CountingClient(_FakeSlackResponse({"user": {"profile": {"email": "alice@example.test"}}}))
 
     email = lookup_approver_email(client, "U_APPROVER")
 
-    assert email == "alexm.smith@acme.example"
+    assert email == "alice@example.test"
     assert client.calls == ["U_APPROVER"], "must call users_info exactly once"
 
 
@@ -70,9 +70,9 @@ def test_returns_none_for_a_missing_or_blank_email(payload):
 
 
 def test_trims_whitespace_from_the_email():
-    client = _CountingClient(_FakeSlackResponse({"user": {"profile": {"email": "  alexm@acme.example  "}}}))
+    client = _CountingClient(_FakeSlackResponse({"user": {"profile": {"email": "  alice@example.test  "}}}))
 
-    assert lookup_approver_email(client, "U_X") == "alexm@acme.example"
+    assert lookup_approver_email(client, "U_X") == "alice@example.test"
 
 
 def test_propagates_exceptions():

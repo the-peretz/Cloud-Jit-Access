@@ -440,3 +440,13 @@ def test_followup_schedule_name_fits_the_scheduler_limit_for_any_provider_id(cle
     assert len(names) == 4
     assert all(len(name) <= 64 for name in names)
     assert cleanup.followup_schedule_name(long_id, request_id) == cleanup.followup_schedule_name(long_id, request_id)
+
+
+@pytest.mark.parametrize("pid", ["azure-primary", "azure-dev", "azure-research"])
+def test_azure_schedule_names_fit_the_scheduler_limit(pid):
+    from src.services.lane_cleanup import followup_schedule_name
+    from src.services.lane_deprovision import second_pass_schedule_name
+
+    RID = "01234567-1234-1234-1234-123456789abd"
+    assert len(followup_schedule_name(pid, RID)) <= 64
+    assert len(second_pass_schedule_name(pid, "a@acme.example", "2026-12-19T00:00:00+00:00")) <= 64

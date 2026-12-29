@@ -12,6 +12,7 @@ class TestErrorStatusMapping:
             ("idempotency_conflict", 409),
             ("transient", 503),
             ("sync_cooldown", 409),
+            ("self_approval", 403),
             ("core_error", 500),
         ],
     )

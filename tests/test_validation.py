@@ -34,7 +34,7 @@ def test_default_drill_offline(checks, monkeypatch, capsys):
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("worker"))
     assert checks.main([]) == 0
     output = capsys.readouterr().out
-    for name in ("oci", "gcp", "api", "main"):
+    for name in ("oci", "gcp", "azure", "api", "main"):
         assert name in output
 
 
@@ -90,7 +90,16 @@ def test_matrix_runs_all_silently_and_fails_closed(checks, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize(
-    "name,empty", [("oci", "empty"), ("gcp", "empty"), ("alicloud", "inconclusive"), ("tencent", "inconclusive")]
+    "name,empty",
+    [
+        ("oci", "empty"),
+        ("gcp", "empty"),
+        ("azure-primary", "empty"),
+        ("azure-dev", "empty"),
+        ("azure-research", "empty"),
+        ("alicloud", "inconclusive"),
+        ("tencent", "inconclusive"),
+    ],
 )
 def test_cloud_evidence(checks, name, empty, monkeypatch):
     import boto3
@@ -116,12 +125,14 @@ def test_cloud_evidence(checks, name, empty, monkeypatch):
 def test_github_only_resolves_org(checks, monkeypatch):
     from scripts import github_jit_probe as github
 
-    monkeypatch.setattr(github, "_get_credential", lambda: None)
+    monkeypatch.setattr(github, "_get_credential", lambda organization_id: None)
     assert checks.probe("github:1") == "unavailable"
-    monkeypatch.setattr(github, "_get_credential", lambda: "fixture")
+    credential = Mock(return_value="fixture")
+    monkeypatch.setattr(github, "_get_credential", credential)
     lookup = Mock(return_value="example")
     monkeypatch.setattr(github, "resolve_organization_login", lookup)
     assert checks.probe("github:1") == "success"
+    credential.assert_called_once_with(organization_id="1")
     lookup.assert_called_once_with(token="fixture", organization_id="1")
 
 
@@ -173,3 +184,12 @@ def test_capacity_regression_fails_command(checks, monkeypatch):
     reserved = checks._reserved
     monkeypatch.setattr(checks, "_reserved", lambda file, name: 34 if name == "api" else reserved(file, name))
     assert checks.main([]) == 1
+
+
+@pytest.mark.parametrize("slot", ["primary", "dev", "research"])
+def test_azure_targets(checks, monkeypatch, slot):
+    worker = Mock(return_value="success")
+    monkeypatch.setattr(checks, "_worker", worker)
+    target = f"azure-{slot}:000000000000"
+    assert checks.main(["--live", "--confirm", "--target", target]) == 0
+    worker.assert_called_once_with(target, 30)

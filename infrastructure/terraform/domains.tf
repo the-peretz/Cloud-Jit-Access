@@ -15,6 +15,26 @@ resource "aws_acm_certificate" "platform" {
   }
 }
 
+# ACM publishes DaysToExpiry twice a day and stops at expiry, so missing data
+# means "expired, or the certificate is gone": breaching, the inverse of this
+# repo's usual notBreaching. 30 days is 15 days after ACM starts renewing (45
+# days before expiry), so a renewal that is still failing pages with a month
+# left. Managed renewal keeps the ARN, so the dimension does not drift.
+resource "aws_cloudwatch_metric_alarm" "acm_platform_days_to_expiry" {
+  alarm_name          = "${var.project_name}-acm-platform-days-to-expiry"
+  alarm_description   = "The console/API certificate (aws_acm_certificate.platform) has under 30 days left; ACM renews 45 days before expiry, so renewal is failing. Check the DNS validation CNAMEs for ${var.api_domain} and ${var.site_domain} with the DNS zone owner. Runbook: docs/runbooks/alert-delivery.md section 5."
+  namespace           = "AWS/CertificateManager"
+  metric_name         = "DaysToExpiry"
+  dimensions          = { CertificateArn = aws_acm_certificate.platform.arn }
+  statistic           = "Minimum"
+  period              = 86400
+  evaluation_periods  = 1
+  comparison_operator = "LessThanThreshold"
+  threshold           = 30
+  treat_missing_data  = "breaching"
+  alarm_actions       = [aws_sns_topic.ops_email.arn]
+}
+
 # The API's custom domain. REQUIRES an ISSUED certificate -- created in apply
 # #2, after the human has added the validation CNAMEs.
 resource "aws_apigatewayv2_domain_name" "api" {

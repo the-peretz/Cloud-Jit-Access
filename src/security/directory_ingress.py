@@ -61,12 +61,19 @@ from __future__ import annotations
 
 import logging
 
+from src.security.log_token_guard import ALARM_TOKEN_EXTRA
+
 logger = logging.getLogger(__name__)
 
 #: Anchored, with the trailing slash: "/scimulator/..." must not match, and
 #: bare "/scim" is not a resource path. The same constant
 #: ``src/api/scim/auth.py`` uses, imported there rather than re-spelled.
 SCIM_PATH_PREFIX = "/scim/"
+
+#: Logged once per AUTHENTICATED SCIM request without token or user
+#: identifiers. The staged ``scim_liveness`` alarm in alarms.tf counts it; the filter
+#: pattern is pinned to this string by tests/terraform/test_scim_liveness_alarm.py.
+SCIM_REQUEST_AUTHENTICATED_EVENT = "cloud_access.scim.request_authenticated"
 
 
 def create_scim_app():
@@ -93,6 +100,8 @@ def create_scim_app():
 
     # The authentication middleware, before the routers see anything.
     app.middleware("http")(_scim_request)
+
+    app.state.offboard_api_keys = offboard_api_keys
 
     app.include_router(scim_discovery.router)
     app.include_router(scim_users.router)
@@ -126,6 +135,21 @@ async def _scim_request(request, call_next):
     template = getattr(request.scope.get("route"), "path", "")
     log_scim_outcome(request.method, template, response.status_code)
     return response
+
+
+def offboard_api_keys(email: str | None, *, reason: str) -> list[str]:
+    """Revoke the API keys of a SCIM user who was just deactivated or deleted.
+
+    Dark behind ``api_keys.revoke_on_offboarding``: off (or killed) returns
+    ``[]`` without touching key storage. Covers keys the user owns and keys the
+    user created, whoever owns them.
+    """
+    from src.core.flags import is_enabled
+    from src.security.api_key_authority import revoke_keys_for_owner
+
+    if not is_enabled("api_keys.revoke_on_offboarding"):
+        return []
+    return revoke_keys_for_owner(email, reason=reason)
 
 
 async def _authenticate_scim_request(request, call_next):
@@ -162,6 +186,22 @@ async def _authenticate_scim_request(request, call_next):
     # feature has already been bitten by.
     record = api_auth.authenticate_scim_token(token) if token else None
     principal = principal_from_scim_token_record(record) if record else None
+    if record is not None:
+        # Only a verified token counts: a revoked or forged one must leave the
+        # liveness alarm free to fire.
+        # Keep the deployed metric filter's exact prefix without disclosing token IDs.
+        logger.info("%s token_id=[redacted]", SCIM_REQUEST_AUTHENTICATED_EVENT, extra=ALARM_TOKEN_EXTRA)
+        try:
+            from datetime import datetime, timezone
+
+            from src.core import scim_tokens
+
+            scim_tokens.touch_scim_token_record_last_used(
+                record["token_id"], last_used=record.get("last_used"), now=datetime.now(timezone.utc)
+            )
+        except Exception as error:
+            # Usage tracking is best effort: it must never refuse or slow a SCIM request.
+            logger.warning("scim token usage update unavailable (exception_class=%s)", type(error).__name__)
 
     # Set unconditionally -- including to None -- so a principal left behind
     # by a previous request in the same worker cannot authenticate this one.

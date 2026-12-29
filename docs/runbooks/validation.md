@@ -4,7 +4,7 @@
 
 From the project root with Python dependencies installed, run `python -m scripts.validation`. This requires no credentials. Exit 0 means every invariant held. Exit 1 means at least one failed.
 
-* OCI and GCP each have three reserved slots. With all slots modeled as occupied, the production hold path must return false on a synthetic throttle while the other lane still answers. With one slot free, inject a read timeout and then require recovery. Expect four synthetic warning logs and all boolean checks true. The drill checks one synchronous invoke, no retries, a six-second payload deadline with ten seconds remaining and a bounded SDK timeout. It does not measure deployed throughput.
+* OCI reserves three slots, GCP ten and Azure five. With all slots modeled as occupied, the production hold path must return false on a synthetic throttle while the other lane still answers. With one slot free, inject a read timeout and then require recovery. Expect six synthetic warning logs and all boolean checks true. The drill checks one synchronous invoke, no retries, a six-second payload deadline with ten seconds remaining and a bounded SDK timeout. It does not measure deployed throughput.
 * The script reads literal reservations, defaults and upper bounds from Terraform. API defaults to five provisioned slots and main to two. During a version shift, add all old and new allocations for each function. Maximum overlaps of 34 and 48 must stay below reservations of 35 and 50 respectively. Review actual version allocations, extra retained versions, regional quota and concurrent demand separately before a release.
 
 On failure hold rollout. Check lane routing, time limits, throttles, spillover and pending work. Check for stale version allocations and reconcile through the release procedure. Change durable limits through Terraform review. Repeat both directions after remediation.
@@ -29,8 +29,9 @@ The account suffix must match the current 12-digit STS caller account. For AWS u
 | alicloud | Configured Resource Directory reader with ListAccounts and GetResourceDirectory. |
 | tencent | Configured Organization reader with DescribeOrganizationMembers. |
 | gcp | Read exclusions from Config and list projects through the enabled GCP lane live alias. |
+| azure-primary, azure-dev, azure-research | Verify subscription discovery separately for each enabled tenant through the shared Azure lane live alias. |
 | oci | Read configured tenancies from Config and enumerate directory users through the enabled OCI lane live alias. No configured tenancy can yield empty evidence. |
-| github | Experimental. Use a positive numeric organization ID instead of the account. Resolve its login with the existing read-only GitHub probe token configured through `SSM_GITHUB_JIT_PROBE_TOKEN` or the probe environment. |
+| github | Experimental. Use a positive numeric organization ID instead of the account. Resolve its login with the existing read-only GitHub probe token configured through `SSM_GITHUB_JIT_PROBE_TOKEN_<ORG_ID>`. Check for unintended fallback to unsuffixed credentials before the probe. |
 | agent | Read GetFunctionConfiguration on the agent-vend live alias. Run shared readiness locally against its manifest and deployed variable names with operator Scan access to the kill-switch table. |
 
 Lane checks need GetItem and narrowly scoped InvokeFunction. Tencent and Alicloud need their configured SDK credentials, including read/decrypt permission if supplied via SSM. The agent check skips optional role-assumption probes. It verifies configuration and flag readability under the operator identity. It cannot certify runtime IAM, deployed code parity, grant policy, credential delivery or revocation.

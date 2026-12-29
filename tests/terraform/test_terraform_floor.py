@@ -48,23 +48,23 @@ def test_the_terraform_data_guard_is_gone():
     assert sorted(identities) == ["promote", "seed_account"]
 
 
-def test_each_gating_flag_carries_the_five_value_precondition():
-    """The guard's semantics, preserved exactly. Inert is always valid;
-    enabling ANY of the three lanes requires all five values."""
+def test_each_gating_flag_carries_the_organizations_precondition():
+    """The guard's semantics, preserved. Inert is always valid; enabling ANY
+    of the three lanes requires a non-empty organization list whose every
+    entry has all five fields, and an image digest."""
     text = tf_text("variables.tf")
 
     for gate in ("flag_github_jit_workers_enabled", "flag_github_jit_accept_requests", "flag_github_jit_grant_enabled"):
         body = variable_block(text, gate)
 
         assert re.search(r"validation\s*\{", body), f"{gate} lost its guard"
-        for required in (
-            "var.github_app_id",
-            "var.github_organization_id",
-            "var.github_organization_login",
-            "var.github_app_private_key_secret_arn",
-            "var.image_digest",
-        ):
+        for required in ("length(var.github_organizations) > 0", "var.image_digest != null"):
             assert required in body, f"{gate}'s validation does not require {required}"
+        match = re.search(r"alltrue\(\[for o in var\.github_organizations : (.+?)\]\)", body, re.DOTALL)
+        assert match, f"{gate}'s validation has no per-entry alltrue over github_organizations"
+        for field in ("organization_id", "login", "installation_id", "app_id", "private_key_secret_arn"):
+            assert f'o.{field} != ""' in match.group(1), f"{gate} does not require every entry's {field}"
+        assert "github_organizations" in body.split("error_message", 1)[1], f"{gate}'s message omits the variable"
 
 
 def test_the_error_message_still_avoids_naming_the_secret_resource_types():
@@ -73,7 +73,7 @@ def test_the_error_message_still_avoids_naming_the_secret_resource_types():
     nearby line. Carried over from the guard's own note.
 
     Scoped to the four validation-carrying variable bodies (the three
-    gating flags plus github_app_private_key_secret_arn itself), not the
+    gating flags plus github_organizations itself), not the
     whole file: variables.tf:83 mentions `aws_ssm_parameter` inside the
     UNRELATED agent_vendor_external_id variable's description (the STS
     ExternalId for the cab-agent-vendor StackSet, agent access phase 2 --
@@ -87,7 +87,7 @@ def test_the_error_message_still_avoids_naming_the_secret_resource_types():
         "flag_github_jit_workers_enabled",
         "flag_github_jit_accept_requests",
         "flag_github_jit_grant_enabled",
-        "github_app_private_key_secret_arn",
+        "github_organizations",
     ):
         body = variable_block(text, name)
         assert "aws_secretsmanager_secret_version" not in body

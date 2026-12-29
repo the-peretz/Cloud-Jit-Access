@@ -34,7 +34,7 @@ Keyless signing shares identity and signing metadata with public Sigstore infras
 
 ## Private production evidence
 
-Complete the [stable publication pilot](../release.md#stable-publication-pilot) for this release. Copy the [deliberately failing template](../../examples/production-evidence.json) outside the repository. Preserve its exact keys and set each result to JSON `true` only after independent verification. Every provider needs a successful grant, expiry and revocation. Missing, skipped and unknown results block the release.
+Complete the [stable publication pilot](../release.md#stable-publication-pilot) for this release. Copy the [deliberately failing template](../../examples/production-evidence.json) outside the repository. Preserve its exact keys and set each result to JSON `true` only after independent verification. Every provider needs a successful grant, expiry and revocation. Record Azure separately for `azure-primary`, `azure-dev` and `azure-research`. Use `github` for repository access and `github-team` for membership. Missing, skipped and unknown results block the release.
 
 - Use the exact GitHub `OWNER/REPOSITORY` spelling, lowercase 40-character reviewed main commit, proposed stable version and target environment `distribution`.
 - Set `report_sha256` to the lowercase SHA-256 of the final private report. The reviewer must recompute it from the retained bytes and match it to the attestation. Set `reviewed_at` to the actual approval time in UTC (`YYYY-MM-DDTHH:MM:SSZ`). The gate accepts reviews up to 24 hours old and rejects future times. Repeat the review after expiry and repeat the pilot for a changed candidate.

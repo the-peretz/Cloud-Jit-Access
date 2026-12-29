@@ -357,9 +357,12 @@ def require_principal(request: Request) -> Principal:
 
 
 def require_admin(request: Request) -> Principal:
-    """FastAPI dependency for admin-only reads (audit log) and, via
-    ``src.api.deps.AdminPrincipal``, the shared choke point for the
-    rules/policies, workflows, api_keys and scim_admin admin routers.
+    """FastAPI dependency behind ``src.api.deps.AdminPrincipal``, the shared
+    choke point for admin-only routes: the rules, workflow and config writes.
+    The reads a console role may open (audit log, workflow list, sandbox
+    leases) use ``admin_or_role_allows``, and approve, deny and revoke use
+    ``src.api.scopes.require_approver``, which applies this rule to anyone a
+    ``requests: edit`` console role does not admit.
 
     Unauthenticated callers get 401 from ``require_principal``; authenticated
     non-admins get 403 via core's ``NotAuthorized``. An API key is "admin"
@@ -378,11 +381,20 @@ def require_admin(request: Request) -> Principal:
     token has no admin power" guarantee explicit and independently testable,
     not merely an accidental consequence of ``is_admin`` already being False.
     """
-    principal = require_principal(request)
+    return ensure_admin(require_principal(request))
+
+
+def ensure_admin(principal: Principal) -> Principal:
+    """``require_admin``'s rule for an already-authenticated principal."""
     require_agent_context_allowed(principal.agent_context)
     if not principal.is_admin:
         raise NotAuthorized("Administrator privileges are required")
     return principal
+
+
+def is_admin_or_role(principal: Principal, route_key: str) -> bool:
+    """Admin, or a console role holder for ``route_key``. Never raises."""
+    return principal.is_admin or role_allows(principal, route_key)
 
 
 def admin_or_role_allows(principal: Principal, route_key: str) -> Principal:
@@ -392,7 +404,7 @@ def admin_or_role_allows(principal: Principal, route_key: str) -> Principal:
     console human holding the exact ``console:<area>:<level>`` scope).
     """
     require_agent_context_allowed(principal.agent_context)
-    if not (principal.is_admin or role_allows(principal, route_key)):
+    if not is_admin_or_role(principal, route_key):
         raise NotAuthorized("Administrator privileges are required")
     return principal
 

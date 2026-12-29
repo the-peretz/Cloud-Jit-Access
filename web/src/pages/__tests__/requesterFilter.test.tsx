@@ -1,6 +1,6 @@
-// The "Requester" / "User" free-text filter is an ADMIN affordance.
+// The "Requester" / "User" free-text filter is for admins and `requests` viewers.
 //
-// `requester=` is honored for admins only: the API forces a non-admin's scope
+// `requester=` is honored only for them: the API forces a non-admin's scope
 // to their own address and DISCARDS the param (routers/requests.py
 // `list_requests`, routers/grants.py `list_grants`). Offering the field to a
 // non-admin is therefore a control that silently does nothing -- type a

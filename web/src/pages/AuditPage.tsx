@@ -31,6 +31,7 @@ import {
   providerOptions,
 } from "../lib/searchParams";
 import { useProviders } from "../hooks/useProviders";
+import { canView } from "../lib/consolePermissions";
 
 const DASH = "—";
 
@@ -56,10 +57,10 @@ const ACTOR_TYPE_BADGES: Record<string, string> = {
  *
  * THREE shipped constraints shape this page and none of them are cosmetic:
  *
- * 1. **ADMIN-ONLY.** `/v1/audit` takes an `AdminPrincipal` and refuses a
- *    non-admin with 403 before any query runs (the log holds every user's
+ * 1. **ADMINS AND `audit` VIEWERS ONLY.** `/v1/audit` refuses everyone else
+ *    with 403 before any query runs (the log holds every user's
  *    activity and audit rows key on the ACTOR, so there is no sound per-user
- *    scope). Task 6 hides the sidebar link for a non-admin, but a direct visit
+ *    scope). The sidebar hides the link from everyone else, but a direct visit
  *    still lands here — hence the explicit refusal below.
  *
  * 2. **DATES ARE REQUIRED.** `from_date`/`to_date` are `Query(...)`, both
@@ -81,8 +82,10 @@ const ACTOR_TYPE_BADGES: Record<string, string> = {
 export function AuditPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const me = useMe();
-  const isAdmin = me.data?.is_admin ?? false;
-  const providers = useProviders(isAdmin ? "all" : undefined);
+  const canRead = canView(me.data, "audit");
+  // The detail page answers 404 for other people's requests without this.
+  const canOpenRequests = canView(me.data, "requests");
+  const providers = useProviders(canRead ? "all" : undefined);
   const providerFilterOptions = providers.data ? providerOptions(providers.data.items) : PROVIDER_OPTIONS;
 
   // Computed from the URL on every render rather than once on mount: it is only
@@ -111,16 +114,16 @@ export function AuditPage() {
 
   // The identity gate has THREE states and only ONE of them is a refusal.
   //
-  //  - PENDING: `me.data` is undefined, which is NOT `is_admin: false`. Showing
+  //  - PENDING: `me.data` is undefined, which is NOT a refusal. Showing
   //    the refusal here accuses a legitimate admin of not being one for as long
   //    as /v1/me takes.
   //  - ERROR: `isPending` goes FALSE once a query errors, so a naive
-  //    `!me.data?.is_admin` reads an errored identity as "not an admin" and
+  //    `!canRead` reads an errored identity as "not an admin" and
   //    reports a privilege verdict nobody reached.
-  //  - RESOLVED and not admin: the one real refusal.
+  //  - RESOLVED, neither admin nor `audit` viewer: the one real refusal.
   const identityPending = me.isPending;
   const identityError = me.isError;
-  const refused = Boolean(me.data) && !isAdmin;
+  const refused = Boolean(me.data) && !canRead;
 
   // Guaranteed-422 ranges never reach the wire (see auditRangeError).
   const rangeError = auditRangeError(filters.from_date, filters.to_date);
@@ -128,7 +131,7 @@ export function AuditPage() {
   // The gate is on the QUERY, not on the render. A render-only gate still
   // issues every doomed request; only `enabled` actually suppresses them.
   const query = useAuditQuery(filters, {
-    enabled: isAdmin && rangeError === null && !(providers.isPending && searchParams.has("provider")),
+    enabled: canRead && rangeError === null && !(providers.isPending && searchParams.has("provider")),
   });
   const rows = flattenPages<AuditEvent>(query.data);
 
@@ -202,7 +205,7 @@ export function AuditPage() {
 
   // While identity is unresolved the audit query is disabled, so `isPending`
   // stays true forever on its own — the busy state must key on identity too.
-  const isBusy = identityPending || (isAdmin && rangeError === null && query.isPending);
+  const isBusy = identityPending || (canRead && rangeError === null && query.isPending);
 
   return (
     <>
@@ -212,7 +215,7 @@ export function AuditPage() {
         description="Every recorded action across the estate. Ordering is newest-first within a page; pages may interleave."
       />
       <FilterBar fields={fields} onChange={setFilter} onClear={clearFilters} />
-      {isAdmin && !identityError && !isBusy && !rangeError && !showErrorInstead && (
+      {canRead && !identityError && !isBusy && !rangeError && !showErrorInstead && (
         <RequestAnalytics events={rows} partial={hasMore || query.isError} />
       )}
 
@@ -224,8 +227,8 @@ export function AuditPage() {
       ) : refused ? (
         <div data-testid="audit-not-admin">
           <EmptyState
-            title="Administrator access is required"
-            description="The audit log records every user's activity, so it is only available to administrators. Ask an administrator if you need an event looked up."
+            title="Audit log access is required"
+            description="The audit log records every user's activity. You need the audit log view to see it; an administrator can grant it."
           />
         </div>
       ) : rangeError ? (
@@ -274,7 +277,7 @@ export function AuditPage() {
             </TableHeader>
             <TableBody>
               {rows.map((event) => (
-                <AuditRow key={event.event_id} event={event} />
+                <AuditRow key={event.event_id} event={event} linkRequest={canOpenRequests} />
               ))}
             </TableBody>
           </Table>
@@ -301,7 +304,7 @@ export function AuditPage() {
   );
 }
 
-function AuditRow({ event }: { event: AuditEvent }) {
+function AuditRow({ event, linkRequest }: { event: AuditEvent; linkRequest: boolean }) {
   const badge = ACTOR_TYPE_BADGES[event.actor_type];
 
   return (
@@ -339,11 +342,13 @@ function AuditRow({ event }: { event: AuditEvent }) {
           DASH
         )}
       </TableCell>
-      {/* `request_id` is NULLABLE too: a link when there is a request to link
-          to, a dash when there is not. A link to /requests/null would 404 on a
+      {/* `request_id` is NULLABLE too: a link when there is a request the viewer
+          can open, plain text when they cannot, a dash when there is none. A link to /requests/null would 404 on a
           record that never existed. */}
       <TableCell>
-        {event.request_id ? (
+        {event.request_id && !linkRequest ? (
+          <span className="font-mono text-xs">{event.request_id}</span>
+        ) : event.request_id ? (
           <Link
             to={`/requests/${event.request_id}`}
             className="font-mono text-xs text-accent underline-offset-2 hover:underline"

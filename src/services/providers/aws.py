@@ -1,12 +1,15 @@
 import logging
+import re
 import time
 import weakref
 from datetime import datetime, timedelta, timezone
 
 import boto3
+from botocore.config import Config as BotoConfig
 from botocore.exceptions import BotoCoreError, ClientError
 
 from src.config import _get_ssm_secret, get_table_name
+from src.core.flags import is_enabled
 from src.services.dynamo import get_config_value, get_user_id
 from src.services.providers.base import _notify_user_not_found
 from src.core.provider_registry import (
@@ -36,6 +39,19 @@ _DEFINITIVE_ERROR_CODES = frozenset(
         "ServiceQuotaExceededException",
     }
 )
+
+AWS_CONFIRM_DELETION_FLAG = "revoke.aws_confirm_deletion"
+DELETION_FAILED = "DeletionFailed"
+DELETION_PENDING = "DeletionPending"
+DELETION_STATUS_UNAVAILABLE = "DeletionStatusUnavailable"
+#: Poll budget for revoke_role, applied as both the sleep budget and a monotonic deadline. The console/API revoke
+#: runs inside the api Lambda's 29 s, so it has to stay small.
+_DELETION_CONFIRM_SECONDS = 12.0
+#: Per-call bound for the sso-admin client used by the deletion-status polls and the post-FAILED absence check (never the delete itself, which keeps today's client and retries). The default client waits 60 s to connect and
+#: 60 s to read and retries, which would make the poll deadline meaningless: one hung describe would outlast the
+#: whole caller. One call is at most 2 + 3 s, with no SDK retry (the revoke retry ladder is the retry).
+_CONFIRM_CLIENT_CONFIG = BotoConfig(connect_timeout=2, read_timeout=3, retries={"max_attempts": 0})
+_SAFE_ERROR_CODE = re.compile(r"[A-Za-z0-9_.]{1,64}")
 
 
 def _error_code(error: ClientError) -> str:
@@ -70,13 +86,6 @@ _INSTANCES = weakref.WeakSet()
 def _reset_clients():
     for instance in _INSTANCES:
         instance.reset_clients()
-
-
-def _get_client(service_name: str):
-    """Compatibility helper for legacy callers; new code uses its provider instance."""
-    from src.services.providers import get_provider
-
-    return get_provider("aws")._get_client(service_name)
 
 
 def _extract_email(user: dict) -> str | None:
@@ -168,9 +177,10 @@ class AWSProvider:
         self._client_cache.clear()
         return self._session_cache
 
-    def _get_client(self, service_name: str):
+    def _get_client(self, service_name: str, config: BotoConfig | None = None):
         credentials = self._get_assumed_session()["credentials"]
-        if service_name not in self._client_cache:
+        cache_key = service_name if config is None else f"{service_name}:bounded"
+        if cache_key not in self._client_cache:
             kwargs = {
                 "aws_access_key_id": credentials["AccessKeyId"],
                 "aws_secret_access_key": credentials["SecretAccessKey"],
@@ -178,14 +188,19 @@ class AWSProvider:
             }
             if self._region() is not None:
                 kwargs["region_name"] = self._region()
-            self._client_cache[service_name] = boto3.client(service_name, **kwargs)
-        return self._client_cache[service_name]
+            if config is not None:
+                kwargs["config"] = config
+            self._client_cache[cache_key] = boto3.client(service_name, **kwargs)
+        return self._client_cache[cache_key]
 
     def _get_org_client(self):
         return self._get_client("organizations")
 
     def _get_sso_admin_client(self):
         return self._get_client("sso-admin")
+
+    def _get_confirm_sso_admin_client(self):
+        return self._get_client("sso-admin", config=_CONFIRM_CLIENT_CONFIG)
 
     def _get_identitystore_client(self):
         return self._get_client("identitystore")
@@ -501,6 +516,49 @@ class AWSProvider:
             )
             return {"success": False, "error": f"Provider revoke failed: {type(e).__name__}", "request_id": None}
 
+    def poll_assignment_deletion(
+        self,
+        request_id: str,
+        *,
+        timeout_seconds: float,
+        sleep=time.sleep,
+        deadline: float | None = None,
+        clock=time.monotonic,
+        client=None,
+    ) -> str:
+        """Poll the deletion status every 2 s: "SUCCEEDED", "FAILED", or "IN_PROGRESS" when the budget runs out.
+
+        ``timeout_seconds`` counts only the injected sleeps, and 0 makes exactly one describe call. A caller
+        that spends several waits against one time budget (the sandbox convergence pass) also passes
+        ``deadline``, a ``clock()`` reading after which this gives up, so call latency cannot stretch the wait
+        past it. An unrecognised status is treated as "IN_PROGRESS".
+        """
+        try:
+            instance_arn = self._get_instance_arn()
+            if instance_arn is None:
+                raise ProviderCredentialsMissing(self.entry.id, config_key(self.entry, "sso_instance_arn"))
+            client = client or self._get_sso_admin_client()
+            waited = 0.0
+            while True:
+                response = client.describe_account_assignment_deletion_status(
+                    InstanceArn=instance_arn, AccountAssignmentDeletionRequestId=request_id
+                )
+                status = response.get("AccountAssignmentDeletionStatus", {}).get("Status")
+                if status == "SUCCEEDED":
+                    return "SUCCEEDED"
+                if status == "FAILED":
+                    return "FAILED"
+                if waited >= timeout_seconds:
+                    return "IN_PROGRESS"
+                if deadline is not None and clock() >= deadline:
+                    return "IN_PROGRESS"
+                sleep(2)
+                waited += 2
+        except (ProviderCredentialsMissing, ProviderMisconfigured, ProviderOperationFailed):
+            raise
+        except Exception as e:
+            _raise_operation_failed(self, "wait_assignment_deletion", e)
+
     def wait_assignment_deletion(
         self,
         request_id: str,
@@ -510,35 +568,13 @@ class AWSProvider:
         deadline: float | None = None,
         clock=time.monotonic,
     ) -> bool:
-        """Poll the deletion status every 2 s. True on SUCCEEDED, False on FAILED or timeout.
-
-        ``timeout_seconds`` counts only the injected sleeps. A caller that spends several waits against one
-        time budget (the sandbox convergence pass) also passes ``deadline``, a ``clock()`` reading after
-        which this gives up, so call latency cannot stretch the wait past it.
-        """
-        try:
-            instance_arn = self._get_instance_arn()
-            if instance_arn is None:
-                raise ProviderCredentialsMissing(self.entry.id, config_key(self.entry, "sso_instance_arn"))
-            client = self._get_sso_admin_client()
-            waited = 0.0
-            while True:
-                response = client.describe_account_assignment_deletion_status(
-                    InstanceArn=instance_arn, AccountAssignmentDeletionRequestId=request_id
-                )
-                status = response.get("AccountAssignmentDeletionStatus", {}).get("Status")
-                if status == "SUCCEEDED":
-                    return True
-                if status == "FAILED" or waited >= timeout_seconds:
-                    return False
-                if deadline is not None and clock() >= deadline:
-                    return False
-                sleep(2)
-                waited += 2
-        except (ProviderCredentialsMissing, ProviderMisconfigured, ProviderOperationFailed):
-            raise
-        except Exception as e:
-            _raise_operation_failed(self, "wait_assignment_deletion", e)
+        """True on SUCCEEDED, False on FAILED or timeout (see ``poll_assignment_deletion``)."""
+        return (
+            self.poll_assignment_deletion(
+                request_id, timeout_seconds=timeout_seconds, sleep=sleep, deadline=deadline, clock=clock
+            )
+            == "SUCCEEDED"
+        )
 
     def _get_instance_arn(self) -> str | None:
         instance_arn = get_config_value(config_key(self.entry, "sso_instance_arn"))
@@ -680,6 +716,7 @@ class AWSProvider:
         account_id: str,
         provider_principal_id: str | None,
         provider_permission_id: str | None,
+        client=None,
     ) -> dict:
         """Independently confirm the assignment is listed on the account.
 
@@ -702,7 +739,7 @@ class AWSProvider:
             if instance_arn is None:
                 logger.warning("AWSProvider.verify_role_assignment: SSO instance is not configured")
                 return {"verified": None}
-            client = self._get_sso_admin_client()
+            client = client or self._get_sso_admin_client()
             kwargs = {
                 "InstanceArn": instance_arn,
                 "AccountId": str(account_id),
@@ -759,7 +796,7 @@ class AWSProvider:
 
             client = self._get_sso_admin_client()
             try:
-                client.delete_account_assignment(
+                response = client.delete_account_assignment(
                     InstanceArn=instance_arn,
                     TargetId=str(account_id),
                     TargetType="AWS_ACCOUNT",
@@ -771,6 +808,15 @@ class AWSProvider:
             except ClientError as e:
                 if _error_code(e) != "ResourceNotFoundException":
                     raise
+                return {"success": True, "error": None}
+            if is_enabled(AWS_CONFIRM_DELETION_FLAG):
+                return self._confirm_deletion(
+                    response,
+                    self._get_confirm_sso_admin_client(),
+                    account_id=account_id,
+                    provider_principal_id=provider_principal_id,
+                    provider_permission_id=provider_permission_id,
+                )
             return {"success": True, "error": None}
         except ClientError as e:
             logger.error(
@@ -789,6 +835,66 @@ class AWSProvider:
                 type(e).__name__,
             )
             return {"success": False, "error": "Provider configuration failed."}
+
+    def _confirm_deletion(
+        self, response, client, *, account_id: str, provider_principal_id: str, provider_permission_id: str
+    ) -> dict:
+        """Turn a DeleteAccountAssignment response into success only when AWS confirms the deletion."""
+        status_obj = (response or {}).get("AccountAssignmentDeletionStatus")
+        status = status_obj.get("Status") if isinstance(status_obj, dict) else None
+        request_id = status_obj.get("RequestId") if isinstance(status_obj, dict) else None
+        poll_error_code = None
+        if status == "SUCCEEDED":
+            return {"success": True, "error": None}
+        if status != "FAILED":
+            if not request_id:
+                return self._deletion_unconfirmed(DELETION_STATUS_UNAVAILABLE, account_id, status)
+            try:
+                status = self.poll_assignment_deletion(
+                    request_id,
+                    timeout_seconds=_DELETION_CONFIRM_SECONDS,
+                    sleep=time.sleep,
+                    deadline=time.monotonic() + _DELETION_CONFIRM_SECONDS,
+                    clock=time.monotonic,
+                    client=client,
+                )
+            except (ProviderOperationFailed, ProviderCredentialsMissing) as e:
+                code = getattr(e, "error_code", None)
+                if isinstance(code, str) and _SAFE_ERROR_CODE.fullmatch(code):
+                    poll_error_code = code
+                return self._deletion_unconfirmed(DELETION_STATUS_UNAVAILABLE, account_id, None, poll_error_code)
+            if status == "SUCCEEDED":
+                return {"success": True, "error": None}
+            if status == "IN_PROGRESS":
+                result = self._deletion_unconfirmed(DELETION_PENDING, account_id, status)
+                result["operation_id"] = request_id
+                return result
+        # FAILED, from the response or the poll: AWS says the delete did not happen, but the assignment may
+        # already be gone (a concurrent delete), so only a fully enumerated absence turns it into success.
+        verified = self.verify_role_assignment(
+            account_id=account_id,
+            provider_principal_id=provider_principal_id,
+            provider_permission_id=provider_permission_id,
+            client=client,
+        )
+        if verified == {"verified": False}:
+            logger.info(
+                "cloud_access.aws.revoke_deletion_verified_absent provider=%s account_id=%s",
+                self.entry.id,
+                account_id,
+            )
+            return {"success": True, "error": None}
+        return self._deletion_unconfirmed(DELETION_FAILED, account_id, "FAILED")
+
+    def _deletion_unconfirmed(self, code: str, account_id, status, poll_error_code: str | None = None) -> dict:
+        logger.warning(
+            "cloud_access.aws.revoke_deletion_unconfirmed provider=%s account_id=%s status=%s error_code=%s",
+            self.entry.id,
+            account_id,
+            status,
+            poll_error_code,
+        )
+        return {"success": False, "error": "Provider revoke was not confirmed.", "error_code": code}
 
     def reset_clients(self):
         self._session_cache = None

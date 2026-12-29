@@ -341,6 +341,13 @@ def test_every_env_var_the_boundary_requires_is_set_in_its_lambda_environment():
         # Loads the ruleset, workflow rows, auto_approve toggle and AWS
         # reference account for the in-process request re-check.
         "github_jit/inputs.py",
+        # Web/MCP GitHub requests (project 2): the organization config and the
+        # "my requests" reader both execute on the boundary.
+        "github_jit/org_config.py",
+        "security/github_my_requests.py",
+        # The boundary's GitHub-only MCP server and the tools/call interception. It reads
+        # no environment itself (flags go through is_enabled, the agent list through the OAuth store).
+        "security/github_mcp_app.py",
         # BLOCKER 1 (WRITE SIDE). Policy AUTHORING runs on the boundary now:
         # it writes the protected ruleset document and then the derived PUBLIC
         # projection the AWS/Tencent/Alicloud evaluators read. It is listed
@@ -358,6 +365,15 @@ def test_every_env_var_the_boundary_requires_is_set_in_its_lambda_environment():
         # AWS/Tencent/Alicloud evaluators permanently stale while the
         # protected document moved.
         "security/admin_workflows.py",
+        # Team requests: the approval-time re-check and the team name for a
+        # follow-up, over the published list. Their table names come from the
+        # caller; listed so that a future read of their own is seen here.
+        "github_jit/catalog.py",
+        "github_jit/target_kinds.py",
+        "github_jit/team_authority.py",
+        "github_jit/team_catalog.py",
+        "github_jit/team_models.py",
+        "github_jit/team_policy.py",
     ]
 
     # ONE HOP into services/dynamo.py, and ONLY the functions the modules
@@ -582,9 +598,17 @@ def test_the_general_api_role_is_granted_nothing_on_the_protected_policy_table()
 def test_the_boundary_can_actually_reach_the_scim_tables_it_now_serves():
     """Task 8 moved the SCIM routers here; the IAM has to move with them.
 
-    ``scim_tokens`` is GetItem-only on purpose: the boundary authenticates
-    tokens, it never mints or revokes them. That is scim_admin.router, still
-    on the general API.
+    THIS PINS A PRODUCTION OUTAGE, not a policy nicety. The routers were
+    mounted on the boundary in one commit while the grants stayed on the
+    general API: tests pass (moto authorizes everything) and the deploy fails
+    completely -- the general API has the IAM but no routes (404), the
+    boundary has the routes but no IAM (AccessDenied -> 500). Every JumpCloud
+    call breaks, including ``PATCH active=false``, which is the deprovision
+    path.
+
+    ``scim_tokens`` is GetItem plus a ``last_used``-only UpdateItem on purpose:
+    the boundary authenticates tokens and records their last use, it never
+    mints or revokes them. That is scim_admin.router, still on the general API.
     """
     policy = _block(_tf("trusted_authority.tf"), 'resource "aws_iam_role_policy" "slack_boundary_exec"')
 
@@ -882,3 +906,22 @@ def test_the_UNSTAGED_boundary_policy_carries_no_migrating_table_write():
                 "belongs in boundary_admin_projection (stage >= 1), or the boundary "
                 "holds it at stage 0 and the cutover's staging is a fiction"
             )
+
+
+def test_the_boundary_may_write_only_last_used_on_scim_tokens():
+    policy = _block(_tf("trusted_authority.tf"), 'resource "aws_iam_role_policy" "slack_boundary_exec"')
+    named = [
+        chunk.split("\n      }", maxsplit=1)[0]
+        for chunk in policy.split("\n      {")
+        if "aws_dynamodb_table.scim_tokens.arn" in chunk.split("\n      }", maxsplit=1)[0]
+    ]
+    for forbidden in ("dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Scan", "dynamodb:Query", "dynamodb:*"):
+        assert not [s for s in named if f'"{forbidden}"' in s], forbidden
+    updates = [s for s in named if '"dynamodb:UpdateItem"' in s]
+    assert len(updates) == 1
+    statement = updates[0]
+    assert re.search(
+        r'"ForAllValues:StringEquals"\s*=\s*\{\s*"dynamodb:Attributes"\s*=\s*\["token_id",\s*"last_used"\]\s*\}',
+        statement,
+    )
+    assert re.search(r'StringEquals\s*=\s*\{\s*"dynamodb:ReturnValues"\s*=\s*"NONE"\s*\}', statement)

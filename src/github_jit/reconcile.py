@@ -75,6 +75,7 @@ from src.github_jit.entitlement_store import (
 )
 from src.github_jit.models import OperationLifecycleState, ProviderOutcome
 from src.github_jit.policy import PolicyBlocked
+from src.github_jit.target_kinds import REPOSITORY, TEAM, target_kind_of
 
 logger = logging.getLogger(__name__)
 
@@ -1441,21 +1442,26 @@ PENDING_PASS_ITEM_CAP = 200
 #: TASK 22b (spec 8.1, the brief; reviewer fix round 1: replaces a deny-list).
 #: THE EXHAUSTIVE SET of ``last_reason`` values a dispatch-phase row can carry
 #: when the authority's own configuration-refusal exit put it there --
-#: ``app_github_authority.py``'s ONLY ``push_due(..., last_reason=refused.reason)``
-#: call site (its installation-resolution gate) catches ``AuthorityRefused``
-#: from ``resolve_installation`` (``authority.py``), whose ONLY two raise
-#: sites name exactly these two reasons. A POSITIVE ALLOWLIST, not a deny-list
+#: ``app_github_authority.py``'s ``_installation_refused`` (its
+#: installation-resolution gate, for repository and team requests alike), which
+#: passes on the reason of the ``AuthorityRefused`` that
+#: ``resolve_installation`` (``authority.py``) raised. Its raise sites name
+#: exactly these reasons (``organization_not_configured`` joined them with the
+#: per-org allow-list). A POSITIVE ALLOWLIST, not a deny-list
 #: of the "safe" values: a deny-list pages on EVERY OTHER ``last_reason``,
 #: including ``authority_error`` (Task 19b's transient-fault backoff,
 #: `AUTHORITY_ERROR_BACKOFF`) -- a DynamoDB blip retried a few minutes later
 #: is not an operator incident, and paging on it would duplicate the existing
 #: transient-fault handling and, sharing one incident key with a genuine
-#: config refusal, could silence a LATER real one. Grepped exhaustively
-#: against ``resolve_installation``'s two ``raise AuthorityRefused(...)``
-#: sites (there is no third caller of ``push_due`` with a refusal reason);
-#: a value added there without updating this set fails safe (no page, not a
-#: false one) rather than paging on an unrelated future reason.
-_DISPATCH_CONFIGURATION_REFUSAL_REASONS = frozenset({"installation_unconfigured", "installation_organization_mismatch"})
+#: config refusal, could silence a LATER real one. ``team_unavailable`` (the
+#: team list cannot be read or does not offer the team) is left out on purpose:
+#: a failing team list has its own alarm, and a lasting outage ends as
+#: ``dispatch_exhausted``, which pages. A configuration reason added to
+#: ``resolve_installation`` without updating this set fails safe (no page, not
+#: a false one) rather than paging on an unrelated future reason.
+_DISPATCH_CONFIGURATION_REFUSAL_REASONS = frozenset(
+    {"installation_unconfigured", "installation_organization_mismatch", "organization_not_configured"}
+)
 
 #: TASK 22b (T16-R3 CARRY). How long an APPROVAL_POST claim may sit
 #: pending/ambiguous/unresolved -- gated on ``EVIDENCE#submission``'s own
@@ -1477,6 +1483,8 @@ class PendingSweepResult:
     nudged: int = 0
     skipped: int = 0
     errors: int = 0
+    #: Rows of a kind this code does not know. Not part of ``processed``.
+    unsupported: int = 0
 
 
 def reconcile_pending_work(
@@ -1496,11 +1504,19 @@ def reconcile_pending_work(
     `app_github_reconcile.py`; tests: a fixture) owns paging the index itself
     (`pending_shard = "1" AND pending_due_at <= iso(now)`, following
     `LastEvaluatedKey` to exhaustion) and yielding one id per KEYS_ONLY row.
-    This function then does a CONSISTENT re-read of each row
+    This function then does ONE CONSISTENT re-read of each row
     (`authority_store.read_pending`) before acting -- the index is eventually
     consistent and KEYS_ONLY, so it can only ever say "go and look at this
     row", never what to do about it (the same discipline
     `reconcile_due_work`'s lease pass already follows).
+
+    KINDS: repository and team rows are handled alike. A row of any other
+    ``target_kind`` (a newer release that was rolled back may leave some) is
+    left alone and counted in ``unsupported`` only: it is never the head and
+    does not use up the cap. The pass still stops after twice the cap in rows
+    read, because other rows may be waiting behind the backlog: it counts one
+    error, logs ``pass_degraded`` (which has an alarm) and runs the starvation
+    check below, as a capped pass does.
 
     ROUTING (spec 6.3/6.4, the brief, T16-R3/T19b CARRY):
       * `phase="dispatch"` -> invoke the authority (`Event`, no qualifier,
@@ -1549,8 +1565,9 @@ def reconcile_pending_work(
     independent there).
 
     HEAD-OF-LINE STARVATION (TASK 22a CARRY, fix round 1, Important 5): when
-    this pass hits `PENDING_PASS_ITEM_CAP`, the FIRST row `pending_query`
-    yielded (the oldest due, since the GSI sorts by `pending_due_at`) is
+    this pass hits `PENDING_PASS_ITEM_CAP` or stops at the read limit, the FIRST
+    row of a known kind that `pending_query` yielded (the oldest due, since the
+    GSI sorts by `pending_due_at`) is
     compared against the head the PREVIOUS capped pass published
     (`entitlement_store.read_pending_head_status`). An UNCHANGED head across
     two consecutive capped passes means nothing ahead of it ever cleared --
@@ -1564,24 +1581,40 @@ def reconcile_pending_work(
     totals = PendingSweepResult()
     head_intent_id: str | None = None
     head_due_at: str | None = None
-    capped = False
+    stopped_early = False
+    rows_read = 0
 
     for intent_id in pending_query(now):
         if totals.processed >= PENDING_PASS_ITEM_CAP:
-            capped = True
+            stopped_early = True
             break
-        totals = _merge_pending(totals, dataclasses.replace(PendingSweepResult(), processed=1))
+        if rows_read >= 2 * PENDING_PASS_ITEM_CAP:
+            logger.error(
+                "github_jit.reconcile.unsupported_backlog rows_read=%s unsupported=%s",
+                rows_read,
+                totals.unsupported,
+            )
+            # The token the degraded-pass metric filter matches.
+            logger.error("github_jit.reconcile.pass_degraded unsupported_backlog=1")
+            totals = _merge_pending(totals, PendingSweepResult(errors=1))
+            stopped_early = True
+            break
+        rows_read += 1
         try:
+            # THE HEAD READ IS INSIDE THE SAME ISOLATION BOUNDARY as the row's
+            # own processing below -- a poisoned HEAD row (the exact case
+            # starvation detection exists for) must not ALSO break isolation
+            # by raising outside the try.
+            row = authority_store.read_pending(intent_id)
+            if row is not None and target_kind_of(row) not in (REPOSITORY, TEAM):
+                totals = _merge_pending(totals, PendingSweepResult(unsupported=1))
+                continue
             if head_intent_id is None:
-                # THE HEAD READ IS INSIDE THE SAME ISOLATION BOUNDARY as the
-                # row's own processing below -- a poisoned HEAD row (the
-                # exact case starvation detection exists for) must not
-                # ALSO break isolation by raising outside the try.
                 head_intent_id = intent_id
-                head_row = authority_store.read_pending(intent_id)
-                head_due_at = head_row.get("pending_due_at") if head_row else None
+                head_due_at = row.get("pending_due_at") if row else None
             row_result = _reconcile_pending_row(
                 authority_store,
+                row,
                 pending_query_intent_id=intent_id,
                 lambda_client=lambda_client,
                 authority_function_name=authority_function_name,
@@ -1602,10 +1635,12 @@ def reconcile_pending_work(
                 intent_id,
                 type(error).__name__,
             )
+            # A head whose read raised keeps the slot, with no due time.
+            head_intent_id = head_intent_id or intent_id
             row_result = PendingSweepResult(errors=1)
-        totals = _merge_pending(totals, row_result)
+        totals = _merge_pending(totals, dataclasses.replace(row_result, processed=1))
 
-    if capped and head_intent_id is not None and head_due_at is not None:
+    if stopped_early and head_intent_id is not None and head_due_at is not None:
         # FIX ROUND 2 (reviewer minor): ISOLATED THE SAME WAY every per-row
         # step above already is -- a failure reading/writing the head-of-line
         # status (a throttle, a transient DynamoDB fault) must not raise OUT
@@ -1696,6 +1731,7 @@ def _pending_row_entitlement_key(authority_store, intent_id: str) -> str:
 
 def _reconcile_pending_row(
     authority_store,
+    row: dict | None,
     *,
     pending_query_intent_id: str,
     lambda_client,
@@ -1703,10 +1739,9 @@ def _reconcile_pending_row(
     now: datetime,
     alert,
 ) -> PendingSweepResult:
-    """One due row, re-read consistently and routed by its CURRENT phase."""
+    """One due row, as just re-read consistently, routed by its CURRENT phase."""
     from src.github_jit import pending as pending_mod
 
-    row = authority_store.read_pending(pending_query_intent_id)
     if row is None or row.get("phase") == pending_mod.PHASE_CLOSED:
         # STALE INDEX READ. See `reconcile_pending_work`'s docstring: a
         # closed row has already had both index attributes removed by the
@@ -1843,6 +1878,7 @@ def _merge_pending(left: PendingSweepResult, right: PendingSweepResult) -> Pendi
         nudged=left.nudged + right.nudged,
         skipped=left.skipped + right.skipped,
         errors=left.errors + right.errors,
+        unsupported=left.unsupported + right.unsupported,
     )
 
 

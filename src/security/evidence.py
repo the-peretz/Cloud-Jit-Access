@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     # StoredIntent a type error rather than a silent fail-open read.
     from src.github_jit.authority_store import StoredIntent
     from src.github_jit.models import GrantIntent
+    from src.github_jit.team_models import TeamIntent
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,7 @@ DEFAULT_MAX_AGE_SECONDS = 300
 _INTENT_DOMAIN = "github-jit-intent-v1"
 _BINDING_DOMAIN = "github-jit-action-binding-v1"
 _REPLAY_DOMAIN = "slack-interaction-v1"
+_TEAM_INTENT_DOMAIN = "github-jit-team-intent-v1"
 
 
 class EvidenceError(Exception):
@@ -329,15 +331,54 @@ _INTENT_SCHEMA: dict[str, type] = {
 }
 
 
-def intent_digest(intent: GrantIntent) -> str:
+#: The team counterparts of ``_INTENT_SCHEMA``. A permanent request has no
+#: duration field at all.
+_PERMANENT_TEAM_INTENT_SCHEMA: dict[str, type] = {
+    "intent_id": str,
+    "actor_id": str,
+    "github_user_id": str,
+    "organization_id": str,
+    "team_id": str,
+    "grant_mode": str,
+    "justification": str,
+    "requested_at": str,
+}
+_TEMPORARY_TEAM_INTENT_SCHEMA: dict[str, type] = {**_PERMANENT_TEAM_INTENT_SCHEMA, "requested_duration_hours": int}
+
+
+def _team_intent_digest(intent: TeamIntent) -> str:
+    payload = {
+        "intent_id": intent.intent_id,
+        "actor_id": intent.actor_id,
+        "github_user_id": intent.identity.github_user_id,
+        "organization_id": intent.organization_id,
+        "team_id": intent.team_id,
+        "grant_mode": intent.grant_mode,
+        "justification": intent.justification,
+        "requested_at": intent.requested_at.astimezone(UTC).isoformat(),
+    }
+    schema = _PERMANENT_TEAM_INTENT_SCHEMA
+    if intent.requested_duration_hours is not None:
+        payload["requested_duration_hours"] = intent.requested_duration_hours
+        schema = _TEMPORARY_TEAM_INTENT_SCHEMA
+    return canonical_digest(_TEAM_INTENT_DOMAIN, payload, schema)
+
+
+def intent_digest(intent: GrantIntent | TeamIntent) -> str:
     """Digest the immutable request snapshot.
 
     This is the value human approval is bound to (design section 4 point 3):
     it "cannot be reused for a modified role, subject, repository, or
     duration", which holds only because each of those is an input here.
     ``requested_at`` is normalised to UTC ISO-8601 so two equal instants in
-    different offsets digest identically.
+    different offsets digest identically. A team request digests under its own
+    domain and schemas.
     """
+    from src.github_jit.target_kinds import TEAM
+    from src.github_jit.team_models import kind_of_intent
+
+    if kind_of_intent(intent) == TEAM:
+        return _team_intent_digest(intent)
     return canonical_digest(
         _INTENT_DOMAIN,
         {

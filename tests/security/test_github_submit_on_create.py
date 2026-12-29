@@ -14,6 +14,7 @@ import dataclasses
 import json
 import logging
 import types
+from unittest import mock
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlencode
 
@@ -26,6 +27,7 @@ import src.app_identity_boundary as boundary
 from src.core.flags import env_var_name
 from src.github_jit import authority, pending
 from src.github_jit.models import VerifiedGitHubIdentity
+from src.github_jit.org_config import GitHubOrganization, OrganizationConfig
 from src.handlers import github_jit
 from src.security import slack_gateway
 from src.security.deadline import Deadline
@@ -52,6 +54,12 @@ REQUESTER = "U_REQUESTER"
 EMAIL = "alice@acme.example"
 EMPTY_200 = {"statusCode": 200, "body": "", "headers": {}}
 API_APP_ID = "A_CLOUDACCESS"
+ORG_B = "100000002"
+TWO_ORGS = OrganizationConfig(
+    (GitHubOrganization(ORG_ID, "acmesecurity"), GitHubOrganization(ORG_B, "acme-playground"))
+)
+#: Org A's catalog holds REPO_ID; org B's holds only REPO_B. Neither contains the other's.
+CATALOG_MEMBERS = {(ORG_ID, REPO_ID), (ORG_B, "512400777")}
 
 
 # ---------------------------------------------------------------------------
@@ -62,7 +70,7 @@ API_APP_ID = "A_CLOUDACCESS"
 def submit_deps(harness, *, requires_human, resolved=(GH_ID, GH_LOGIN), **overrides) -> github_jit.Deps:
     """A real ``Deps`` over the harness: the REAL authority, a faked resolver and policy."""
 
-    def _resolve(*, slack_user_id):
+    def _resolve(*, slack_user_id, organization_id):
         identity = VerifiedGitHubIdentity(
             actor_id=slack_user_id,
             github_user_id=resolved[0],
@@ -93,9 +101,13 @@ def submit_deps(harness, *, requires_human, resolved=(GH_ID, GH_LOGIN), **overri
         read_entitlement=lambda **_: None,
         read_prior=None,
         organization_id=ORG_ID,
+        organizations=TWO_ORGS,
+        repository_in_catalog=lambda *, organization_id, repository_id: (
+            (organization_id, repository_id) in CATALOG_MEMBERS
+        ),
         now=boundary._now(),
         read_approval_channel=lambda: "C0APPROVALS",
-        read_repository_name=lambda _id: "repo",
+        read_repository_name=lambda _id, *, organization_id: "repo",
         mint_modal_metadata=lambda **kwargs: mint_metadata(key=derive_metadata_key(SIGNING_SECRET), **kwargs),
     )
     return dataclasses.replace(deps, **overrides)
@@ -690,9 +702,9 @@ def test_the_payload_cannot_choose_the_actor(harness, monkeypatch):
     real_resolve = deps.resolve_identity
     real_create = deps.create_request
 
-    def _resolve(*, slack_user_id):
+    def _resolve(*, slack_user_id, organization_id):
         seen["asked"] = slack_user_id
-        return real_resolve(slack_user_id=slack_user_id)
+        return real_resolve(slack_user_id=slack_user_id, organization_id=organization_id)
 
     def _create(**kwargs):
         seen["actor"] = kwargs["verified_actor_id"]
@@ -749,9 +761,9 @@ def test_a_slow_identity_lookup_trips_the_policy_floor_before_any_write(harness,
     deps = install_deps(harness, monkeypatch, requires_human=False)
     real_resolve = deps.resolve_identity
 
-    def _slow(*, slack_user_id):
+    def _slow(*, slack_user_id, organization_id):
         clock.now += 1.2
-        return real_resolve(slack_user_id=slack_user_id)
+        return real_resolve(slack_user_id=slack_user_id, organization_id=organization_id)
 
     install_deps(
         harness,
@@ -1017,7 +1029,7 @@ def test_the_receipt_context_is_built_before_the_post_timeout_is_taken(harness, 
     clock = _Clock()
     deadline = clock.deadline()
 
-    def _slow_name(_repository_id):
+    def _slow_name(_repository_id, *, organization_id):
         clock.now = 1.9  # the budget is spent by the catalog read, after the commit
         return "repo"
 
@@ -1530,3 +1542,144 @@ def test_a_forged_submit_click_on_a_receipt_coordinate_writes_nothing(harness, c
     assert len(followups(harness)) == followups_before
     ephemerals = [kwargs["json"] for method, kwargs in harness.slack.calls if method == "chat.postEphemeral"]
     assert [e["user"] for e in ephemerals] == [REQUESTER]
+
+
+def _busy_with_cause(cause):
+    def _raise(**_):
+        busy = github_jit.SubmitBusy("users_info_failed")
+        busy.__cause__ = cause
+        raise busy
+
+    return _raise
+
+
+@pytest.mark.parametrize(
+    ("code", "refreshes"),
+    [
+        ("invalid_auth", True),
+        ("token_revoked", True),
+        ("ratelimited", False),
+        ("missing_scope", False),
+    ],
+)
+def test_a_busy_submit_caused_by_a_bot_token_auth_error_triggers_the_gated_refresh(
+    harness, monkeypatch, code, refreshes
+):
+    import src.config as config
+    from slack_sdk.errors import SlackApiError
+
+    refresh = mock.Mock(return_value=False)
+    monkeypatch.setattr(config, "refresh_slack_secret", refresh)
+    cause = SlackApiError("x", {"ok": False, "error": code})
+    install_deps(harness, monkeypatch, requires_human=False, resolve_identity=_busy_with_cause(cause))
+
+    response = signed_submit()
+
+    assert json.loads(response["body"])["response_action"] in {"update", "errors"}
+    assert refresh.call_args_list == ([mock.call("SLACK_BOT_TOKEN")] if refreshes else [])
+
+
+def test_a_busy_submit_with_no_cause_does_not_refresh(harness, monkeypatch):
+    import src.config as config
+
+    refresh = mock.Mock(return_value=False)
+    monkeypatch.setattr(config, "refresh_slack_secret", refresh)
+    install_deps(harness, monkeypatch, requires_human=False, resolve_identity=_busy_with_cause(None))
+    signed_submit()
+    refresh.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# the organization checks (second GitHub org)
+# ---------------------------------------------------------------------------
+
+PAUSED_COPY = (
+    "GitHub access requests for this organization are paused right now. Existing grants are "
+    "unaffected and will still expire and be revoked on schedule."
+)
+
+
+def _flag_on(monkeypatch):
+    monkeypatch.setenv(env_var_name("github_jit.multi_org_picker"), "true")
+
+
+def test_a_repository_of_org_b_with_a_mac_for_org_a_is_refused_before_the_authority_write(harness, monkeypatch):
+    """The cross-tenant boundary. The MAC names A; the repository is B's."""
+    _flag_on(monkeypatch)
+
+    response = signed_submit(repository_id="512400777", metadata=mint_blob(organization_id=ORG_ID))
+
+    assert "not in the selected GitHub organization" in refusal_text(response)
+    assert created_intent_ids(harness) == []
+    assert submission_count(harness) == 0
+    claim = harness.replay.read_claim(claim_key_for())
+    assert claim is None or claim["state"] != "complete"
+
+
+def test_the_positive_control_a_repository_of_the_macd_org_is_created(harness, monkeypatch):
+    _flag_on(monkeypatch)
+    install_deps(
+        harness,
+        monkeypatch,
+        requires_human=False,
+        load_inputs=lambda *, role, requester_email: allow_all_inputs(
+            policy_store=harness.policy_store,
+            requires_human=False,
+            requester_email=requester_email,
+            expected_email=EMAIL,
+            repository_id="512400777",
+            now=datetime.now(UTC),
+        ),
+    )
+
+    assert signed_submit(repository_id="512400777", metadata=mint_blob(organization_id=ORG_B)) == EMPTY_200
+
+    intent_id = only_intent(harness)
+    assert harness.authority.read_intent_for_action(intent_id).intent.organization_id == ORG_B
+
+
+def test_a_missing_membership_seam_refuses_rather_than_skips(harness, monkeypatch):
+    install_deps(harness, monkeypatch, requires_human=False, repository_in_catalog=None)
+
+    response = signed_submit()
+
+    assert "not in the selected GitHub organization" in refusal_text(response)
+    assert created_intent_ids(harness) == []
+
+
+def test_a_transport_error_on_the_membership_read_is_busy_not_a_refusal(harness, monkeypatch):
+    def _boom(*, organization_id, repository_id):
+        raise ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "x"}}, "GetItem")
+
+    install_deps(harness, monkeypatch, requires_human=False, repository_in_catalog=_boom)
+
+    response = signed_submit()
+
+    assert errors_text(response) == github_jit_busy()
+    assert created_intent_ids(harness) == []
+
+
+def github_jit_busy() -> str:
+    return boundary.GITHUB_SUBMIT_BUSY_MESSAGE
+
+
+def test_a_macd_org_no_longer_configured_is_refused(harness, monkeypatch):
+    _flag_on(monkeypatch)
+
+    response = signed_submit(metadata=mint_blob(organization_id="999"))
+
+    assert refusal_text(response) == boundary.GITHUB_FORM_STALE_MESSAGE
+    assert created_intent_ids(harness) == []
+    assert harness.replay.read_claim(claim_key_for()) is None, "refused before the claim"
+
+
+def test_a_non_primary_submission_with_the_flag_off_is_refused_with_the_paused_copy(harness):
+    response = signed_submit(repository_id="512400777", metadata=mint_blob(organization_id=ORG_B))
+
+    assert refusal_text(response) == PAUSED_COPY
+    assert created_intent_ids(harness) == []
+    assert harness.replay.read_claim(claim_key_for()) is None, "refused before the claim"
+
+
+def test_the_primary_org_with_the_flag_off_is_unaffected(harness):
+    assert signed_submit() == EMPTY_200

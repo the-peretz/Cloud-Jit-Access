@@ -31,7 +31,7 @@ def test_manifest_is_pinned():
         "GCP_EXPIRY_CEILING_HOURS",
     )
     assert handler.MANIFEST.required_protected_docs == ()
-    assert handler.MANIFEST.flags_read == ("provider.gcp",)
+    assert handler.MANIFEST.flags_read == ("provider.gcp", "lanes.gcp_prune_expired_bindings")
 
 
 def test_list_users_is_not_a_google_action():

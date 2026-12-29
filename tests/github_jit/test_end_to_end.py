@@ -65,6 +65,7 @@ from src.github_jit.models import (
 # "what production looks like", free to drift from the one the stage tests pin.
 from tests.github_jit.test_grant import (
     NOW,
+    ORG_ID,
     ORG_LOGIN,
     RouteOpener,
     _collaborators_page,
@@ -190,7 +191,7 @@ def _expire(harness, *, grant_id, opener, now, entitlement_key, lambda_client=No
         if lambda_client is not None
         else LaneLambda(responses={REVOKE_BROKER: _revoke_broker_response()}),
         "broker_function_name": REVOKE_BROKER,
-        "organization_login": ORG_LOGIN,
+        "organization_logins": {ORG_ID: ORG_LOGIN},
         "config": _config(),
         "worker_id": "revoke-worker-1",
         "invocation_deadline": now + timedelta(seconds=30),

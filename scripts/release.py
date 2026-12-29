@@ -68,7 +68,7 @@ SLACK_PATH_ORDER = [API, BOUNDARY, MAIN]
 #: function so a bad lane build cannot hold the shared fleet back. Its readiness is read with the CI credentials
 #: (`readiness_sha`, `cmd_status`), never through the hook.
 LANE_FUNCTIONS = tuple(
-    sorted(f"{PROJECT}-{entry.lane}-lane" for entry in provider_catalog.all_providers() if entry.lane)
+    sorted({f"{PROJECT}-{entry.lane}-lane" for entry in provider_catalog.all_providers() if entry.lane})
 )
 HOOK_EXEMPT_FUNCTIONS = frozenset(LANE_FUNCTIONS)
 LAST_FUNCTIONS = LANE_FUNCTIONS

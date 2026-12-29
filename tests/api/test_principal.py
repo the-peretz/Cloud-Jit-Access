@@ -103,3 +103,18 @@ def test_the_api_principal_keeps_the_signed_scopes():
         assert auth._principal_from_api_key_context().scopes == {"requests:read", "console:rules:read"}
     finally:
         current_principal.reset(token)
+
+
+class TestOauthPrincipalClientId:
+    def test_oauth_principal_carries_the_tokens_client_id(self):
+        from src.api.principal import principal_from_oauth_token_record
+        from src.security.web_ingress import WebIdentity
+
+        record = {"email": "person@example.test", "client_id": "mcpc_abc", "session_id": "s1"}
+        principal = principal_from_oauth_token_record(record, admin_emails=[])
+        assert principal.client_id == "mcpc_abc"
+        assert WebIdentity.from_principal(principal).client_id == "mcpc_abc"
+
+    def test_a_key_principal_has_no_client_id(self):
+        principal = principal_from_key_record({"key_id": "k", "owner_email": "a@example.test", "scopes": []})
+        assert principal.client_id == ""

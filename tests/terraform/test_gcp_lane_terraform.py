@@ -58,7 +58,7 @@ def test_lane_function_shape():
     assert re.search(rf'function_name\s*=\s*"\$\{{var\.project_name\}}-{LANE}-lane"', body)
     assert re.search(r"\btimeout\s*=\s*30\b", body)
     assert re.search(r"\bmemory_size\s*=\s*256\b", body)
-    assert re.search(r"\breserved_concurrent_executions\s*=\s*3\b", body)
+    assert re.search(r"\breserved_concurrent_executions\s*=\s*10\b", body)
     assert re.search(r"\bpublish\s*=\s*true\b", body)
     assert re.search(rf'command\s*=\s*\["src\.app_lane_{LANE}\.lambda_handler"\]', body)
     assert re.search(r'image_uri\s*=\s*"\$\{aws_ecr_repository\.app\.repository_url\}@\$\{var\.image_digest\}"', body)
@@ -77,6 +77,7 @@ def test_lane_environment_is_exactly_the_manifest_env_plus_the_flag():
         "GCP_ALLOWED_MEMBER_DOMAINS",
         "GCP_EXPIRY_CEILING_HOURS",
         "FLAG_PROVIDER_GCP",
+        "FLAG_LANES_GCP_PRUNE_EXPIRED_BINDINGS",
     }
     env = env_block(tf_text(FILE), FN)
     assert re.search(r"FLAG_PROVIDER_GCP\s*=\s*tostring\(var\.flag_provider_gcp\)", env)

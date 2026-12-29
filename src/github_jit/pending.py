@@ -38,6 +38,8 @@ from typing import Any, Literal
 
 from botocore.exceptions import ClientError
 
+from src.github_jit.target_kinds import REPOSITORY, TARGET_KIND, TEAM
+
 PENDING_SK = "PENDING"
 
 #: The sparse index's hash key is a single constant value: every row that
@@ -123,7 +125,20 @@ def _pk(intent_id: str) -> str:
     return f"INTENT#{intent_id}"
 
 
-def approval_put(table_name: str, intent_id: str, *, submitted_at: datetime) -> dict:
+def _kind_attribute(target_kind: str) -> dict:
+    """What a row stores about its kind: nothing for a repository request. A
+    team row has to say so in every phase, because the sweep leaves a row alone
+    only when it does. These are full-item Puts, so a transition that omitted it
+    would erase it.
+    """
+    if target_kind == REPOSITORY:
+        return {}
+    if target_kind == TEAM:
+        return {TARGET_KIND: TEAM}
+    raise ValueError(f"target_kind must be {REPOSITORY!r} or {TEAM!r}, got {target_kind!r}")
+
+
+def approval_put(table_name: str, intent_id: str, *, submitted_at: datetime, target_kind: str = REPOSITORY) -> dict:
     """The row SUBMIT creates: `phase=approval`, due in the index at
     `submitted_at + 2 min`, deadline at `submitted_at + 48 h`.
 
@@ -139,6 +154,7 @@ def approval_put(table_name: str, intent_id: str, *, submitted_at: datetime) -> 
         "pending_shard": PENDING_SHARD,
         "pending_due_at": iso(submitted_at + APPROVAL_FIRST_DUE),
         "attempts": 0,
+        **_kind_attribute(target_kind),
     }
     return {
         "Put": {
@@ -149,7 +165,9 @@ def approval_put(table_name: str, intent_id: str, *, submitted_at: datetime) -> 
     }
 
 
-def dispatch_put_from_submit(table_name: str, intent_id: str, *, now: datetime, approved_at: datetime) -> dict:
+def dispatch_put_from_submit(
+    table_name: str, intent_id: str, *, now: datetime, approved_at: datetime, target_kind: str = REPOSITORY
+) -> dict:
     """The row an already-approved SUBMIT (the auto-approve route) creates
     directly in the `dispatch` phase, skipping `approval` entirely.
 
@@ -165,6 +183,7 @@ def dispatch_put_from_submit(table_name: str, intent_id: str, *, now: datetime, 
         "pending_shard": PENDING_SHARD,
         "pending_due_at": iso(now + DISPATCH_DUE),
         "attempts": 0,
+        **_kind_attribute(target_kind),
     }
     return {
         "Put": {
@@ -175,7 +194,9 @@ def dispatch_put_from_submit(table_name: str, intent_id: str, *, now: datetime, 
     }
 
 
-def dispatch_put_on_approve(table_name: str, intent_id: str, *, now: datetime, approval_deadline: str) -> dict:
+def dispatch_put_on_approve(
+    table_name: str, intent_id: str, *, now: datetime, approval_deadline: str, target_kind: str = REPOSITORY
+) -> dict:
     """The row an approve transaction writes over the `approval`-phase row:
     carries the EXISTING `approval_deadline` forward (for the audit trail),
     stamps `approved_at=now`, and sets the dispatch-phase due time.
@@ -194,6 +215,7 @@ def dispatch_put_on_approve(table_name: str, intent_id: str, *, now: datetime, a
         "pending_shard": PENDING_SHARD,
         "pending_due_at": iso(now + DISPATCH_DUE),
         "attempts": 0,
+        **_kind_attribute(target_kind),
     }
     return {
         "Put": {
@@ -216,6 +238,7 @@ def closed_put(
     closed_reason: str,
     condition: Literal["deny", "expiry"],
     approval_deadline: str | None = None,
+    target_kind: str = REPOSITORY,
 ) -> dict:
     """The row a deny or an approval-expiry transaction writes: `phase=closed`,
     no `pending_shard`/`pending_due_at` -- omitting both is what removes the
@@ -239,6 +262,7 @@ def closed_put(
         "phase": PHASE_CLOSED,
         "closed_reason": closed_reason,
         "closed_at": iso(now),
+        **_kind_attribute(target_kind),
     }
     if approval_deadline is not None:
         item["approval_deadline"] = approval_deadline

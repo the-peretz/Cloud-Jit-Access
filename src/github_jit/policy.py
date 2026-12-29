@@ -74,6 +74,9 @@ logger = logging.getLogger(__name__)
 #: The provider name GitHub requests evaluate under, everywhere.
 GITHUB_PROVIDER = "github"
 
+#: The one permission a team request asks for, under ``GITHUB_TEAM_RULE_PROVIDER``.
+TEAM_ROLE = "member"
+
 
 class PolicyBlocked(Exception):
     """A GitHub request cannot proceed, with a STABLE machine reason.
@@ -108,16 +111,16 @@ def _positive_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def resolve_duration_policy(*, role: str, catalog_document) -> DurationPolicy:
+def resolve_duration_policy(*, role: str, catalog_document, provider: str = GITHUB_PROVIDER) -> DurationPolicy:
     """One GitHub role's duration authority from the protected catalog, or BLOCK.
 
     Thin wrapper over ``core.duration_catalog.resolve`` so that every refusal
     reaches callers as :class:`PolicyBlocked` with the core's stable reason.
     ``catalog_document`` is the ``ProtectedDocument`` for
-    ``duration_catalog#github`` or ``None`` (the un-seeded rollout gate).
+    ``duration_catalog#<provider>`` or ``None`` (the un-seeded rollout gate).
     """
     try:
-        return resolve_catalog_duration(GITHUB_PROVIDER, role, catalog_document)
+        return resolve_catalog_duration(provider, role, catalog_document)
     except DurationCatalogError as error:
         raise PolicyBlocked(error.reason, error.message) from error
 
@@ -175,11 +178,13 @@ def evaluate_github_eligibility(
     live_group_ids: set[str],
     repository_id: str,
     role: str,
+    provider: str = GITHUB_PROVIDER,
 ) -> RuleDecision:
     """The ordered ruleset walk, on a GitHub-shaped request.
 
-    A thin, honest adapter over ``core.policies.evaluate_ruleset``: it fixes
-    the provider to ``"github"``, puts the repository ID in the account
+    A thin, honest adapter over ``core.policies.evaluate_ruleset``: the provider
+    is ``"github"`` (a team request passes its own, with the team id and
+    :data:`TEAM_ROLE`). It puts the repository ID in the account
     dimension and the role in the permission dimension, and passes everything
     else through untouched. ``agent_initiated`` is pinned ``False`` -- the
     design excludes agent credentials from GitHub entirely, so no GitHub
@@ -209,7 +214,7 @@ def evaluate_github_eligibility(
         email=email,
         group_ids=group_ids,
         live_group_ids=live_group_ids,
-        provider=GITHUB_PROVIDER,
+        provider=provider,
         account_id=repository_id,
         permission=role,
         agent_initiated=False,
@@ -224,6 +229,7 @@ def github_workflow_decision(
     repository_id: str,
     role: str,
     requested_duration_hours: int | None,
+    provider: str = GITHUB_PROVIDER,
 ) -> WorkflowDecision | None:
     """The first matching workflow, through ``core.workflows.evaluate``.
 
@@ -236,7 +242,7 @@ def github_workflow_decision(
         EvaluationContext(
             requester_email=requester_email,
             group_ids=group_ids,
-            provider=GITHUB_PROVIDER,
+            provider=provider,
             account_id=repository_id,
             permission=role,
             requested_duration_hours=requested_duration_hours,
@@ -249,12 +255,13 @@ def resolve_approval_mode(
     rule_action: str,
     workflow_decision: WorkflowDecision | None,
     auto_approve_enabled: bool,
-    manual_review: bool = False,
+    manual_floor: bool,
 ) -> ApprovalMode:
-    """The AWS approval ladder's precedence, unchanged.
+    """The AWS approval ladder's precedence, plus the surface floor.
 
         deployment risk guardrail           -> manual
         the RULE FLOOR (action != "allow")  -> manual, whatever else says
+        the MANUAL FLOOR (mcp requester)    -> manual, above workflow/auto
         a matching workflow                 -> workflow:<id>
         the global auto_approve toggle      -> global / manual
         nothing                             -> manual
@@ -268,7 +275,7 @@ def resolve_approval_mode(
     than read: the caller (the authority) reads it once, from the store it
     trusts, and stamps the value it used onto the immutable snapshot.
     """
-    if manual_review or rule_action != "allow":
+    if rule_action != "allow" or manual_floor:
         return ApprovalMode(approval_mode="manual", requires_human=True)
     if workflow_decision is not None:
         return ApprovalMode(

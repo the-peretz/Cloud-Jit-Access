@@ -33,6 +33,7 @@ ACTIONS = frozenset(
         "console_roles.updated",
         "grant.created",
         "grant.expired",
+        "grant.expire_failed",
         "grant.revoke_failed",
         "grant.revoked",
         "policy.created",

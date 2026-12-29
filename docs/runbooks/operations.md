@@ -22,8 +22,8 @@ python -m scripts.operations backups
 
 Health is the default. It invokes the six standard live aliases with the readiness action. Exit zero means the report was produced. Inspect individual results.
 
-* Sync covers Tencent, Alibaba Cloud, AWS, AWS GovCloud, OCI and GCP. Compare the latest audited outcome with the six-hour schedule at 02/08/14/20 UTC. More than seven hours is stale. Check the last outcome even when stale. The audit lookup covers 24 hours with a page cap.
-* GitHub catalog and identity use separate publication times. Investigate after three missed five-minute intervals. Check GitHub sync partial-failure alarms and rate limits.
+* Sync covers Tencent, Alibaba Cloud, AWS, AWS GovCloud, OCI, GCP and each Azure slot. Compare the latest audited outcome with the six-hour schedule at 02/08/14/20 UTC. More than seven hours is stale. Check the last outcome even when stale. The audit lookup covers 24 hours with a page cap.
+* Set `GITHUB_ORGANIZATIONS` to the deployed comma-separated `id:login` pairs in order and `GITHUB_TEAM_ORGANIZATION_ID` to the designated ID if configured. Without organizations GitHub health is unknown. Catalog and identity each show the oldest publication across organizations. Check team freshness separately. Investigate after three missed five-minute intervals. Check GitHub sync partial-failure alarms and rate limits.
 * Active storage only verifies table availability. Check Slack delivery and directory refresh, SCIM push history and sandbox lease reconciliation separately. Confirm a sandbox assignment with ISB before retrying any ambiguous operation.
 * Unknown includes absent, disabled, inaccessible or malformed evidence. Check region, IAM, deployed names, scheduler and logs. A successful sync or readiness response cannot prove a grant or revocation succeeded. Verify provider state, expiry queues and failed cleanup before reopening intake. Share only status, UTC times and logical names.
 
@@ -38,7 +38,7 @@ AWS_EC2_METADATA_DISABLED=true AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test
   python -m pytest -q tests/test_operations.py tests/github_jit/test_client.py tests/services/test_isb_client.py
 ```
 
-Six provider fixtures exercise successful sync, throttling during discovery and a persistence timeout after discovery. Expect one failed audit outcome, skipped publication and continued healthy peers on each fault. The GitHub and ISB client suites exercise validation, throttling and incomplete pages. Verify ambiguous writes stay unresolved until reconciled.
+Nine provider fixtures exercise successful sync, throttling during discovery and a persistence timeout after discovery. Expect one failed audit outcome, skipped publication and continued healthy peers on each fault. The GitHub and ISB client suites exercise validation, throttling and incomplete pages. Verify ambiguous writes stay unresolved until reconciled.
 
 ## Emergency controls and rollback
 

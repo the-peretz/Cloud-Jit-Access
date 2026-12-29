@@ -105,6 +105,7 @@ class TestAppWiring:
 
 class TestMeEndpoint:
     def test_returns_identity_echo(self, make_client):
+        """``permissions`` lists eight areas since 2026-12-23 (view-only areas)."""
         client = make_client(email="alice@acme.example", is_admin=False)
         capability = {"visible": False, "accepting": False}
         # The sandbox capability has its own tests (tests/api/test_me_sandbox.py); stubbed here so the
@@ -116,7 +117,10 @@ class TestMeEndpoint:
             "actor_type": "user",
             "is_admin": False,
             "sandbox": capability,
-            "permissions": {"api_keys": "none", "rules": "none", "scim_tokens": "none", "account_sync": "none"},
+            "permissions": dict.fromkeys(
+                ("api_keys", "rules", "scim_tokens", "account_sync", "audit", "workflows", "requests", "sandboxes"),
+                "none",
+            ),
         }
 
     def test_admin_flag_is_reflected(self, make_client):

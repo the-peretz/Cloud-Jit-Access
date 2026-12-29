@@ -39,7 +39,7 @@ This shows the successful path. A network timeout can leave the provider outcome
 | Eligibility and automatic approval | [Policies](../../src/core/policies.py) and [workflows](../../src/core/workflows.py) |
 | Provider-specific operations | [Provider adapters](../../src/services/providers) |
 | Expiry and revocation | [Revoke handler](../../src/app_revoke.py) |
-| Experimental repository access | [GitHub JIT modules](../../src/github_jit) |
+| Experimental GitHub repository and team access | [GitHub JIT modules](../../src/github_jit) |
 
 ## Trust and deployment
 

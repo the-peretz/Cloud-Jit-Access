@@ -253,6 +253,18 @@ def get_user_by_email(email: str) -> dict | None:
     return _scim_store_core.get_user_record_by_email(normalized)
 
 
+def write_user_tombstone(email) -> None:
+    """Leave a marker that this email was deleted (no-op without a usable email)."""
+    normalized = _normalize_email(email)
+    if normalized is not None:
+        _scim_store_core.put_user_tombstone(normalized, _now())
+
+
+def get_user_tombstone(email) -> dict | None:
+    normalized = _normalize_email(email)
+    return None if normalized is None else _scim_store_core.get_user_tombstone(normalized)
+
+
 _REPLACEABLE_USER_ATTRS = (
     "user_name",
     "email",
