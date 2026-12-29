@@ -10,7 +10,9 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
   - package-ecosystem: docker
-    directory: /
+    directories:
+      - /
+      - /.github/scanner
     schedule:
       interval: weekly
     groups:

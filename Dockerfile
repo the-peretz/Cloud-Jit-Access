@@ -5,16 +5,13 @@ FROM public.ecr.aws/lambda/python:3.15
 # Apply Amazon Linux fixes released since the Lambda base was built.
 RUN dnf --releasever=latest upgrade -y && dnf clean all
 
-# Install uv for fast dependency resolution. Fixed tag plus the multi-arch index
-# digest: uv < 0.13.4 bundles the compromised emSign ECC Root CA - G3
-# (GHSA-hq85-5cpj-mr62) and `latest` would follow whatever is pushed next.
-COPY --from=ghcr.io/astral-sh/uv:0.13.6@sha256:af22a52f5eafef3d78e551599d405c02df61919d18028f0cea8eda93bc9986d0 /uv /usr/local/bin/uv
-
-# Check dependencies, then remove build-only tooling and its vendored packages.
+# Check the installer trust bundle before any Python downloads. Keep the
+# build tools out of the runtime without copying a standalone installer.
 COPY requirements.txt .
-RUN uv pip install --system --no-cache -r requirements.txt \
- && uv pip check --system \
- && uv pip uninstall --system setuptools pip
+RUN python -c 'from pip._vendor import certifi; import sys; sys.exit(tuple(map(int, certifi.__version__.split("."))) < (2026, 10, 19))' \
+ && python -m pip install --disable-pip-version-check --no-cache-dir -r requirements.txt \
+ && python -m pip check \
+ && python -m pip uninstall -y setuptools pip
 
 # Bake the git commit the image was built from, so the running function can
 # report it (deploy verifies live GIT_SHA == HEAD). Makefile passes --build-arg.

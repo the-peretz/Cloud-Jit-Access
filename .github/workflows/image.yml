@@ -28,6 +28,7 @@ jobs:
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
           docker build --platform linux/amd64 --provenance=false --build-arg GIT_SHA="$GITHUB_SHA" -t "lambda:sha-$GITHUB_SHA" .
           python3 -m scripts.image_smoke run "lambda:sha-$GITHUB_SHA"
+          bash scripts/scan-runtime.sh "lambda:sha-$GITHUB_SHA"
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ vars.IMAGE_ROLE_ARN }}
