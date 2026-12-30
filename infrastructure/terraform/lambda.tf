@@ -191,7 +191,7 @@ resource "aws_lambda_function" "main" {
 
   publish = true
 
-  # TERRAFORM OWNS THE IMAGE (spec 4.2). no other path deploys the image;
+  # TERRAFORM OWNS THE IMAGE (spec 4.2). No other path deploys the image;
   # nothing updates this function's code out of band any more.
   #
   # The env-var comments above stay exactly as they are. Their warning ("a
