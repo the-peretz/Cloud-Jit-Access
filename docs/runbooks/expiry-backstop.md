@@ -2,6 +2,8 @@
 
 Match request ID, approval, expiry, schedule and effective access. Keep executors, credentials and expiry schedules available. Investigate stale retries, pending deletions and status-write failures separately. For AWS and GovCloud permit `sso:DescribeAccountAssignmentDeletionStatus` and test `flag_revoke_aws_confirm_deletion` so pending and failed deletions remain visible. Compare provider state before any retry. Verify overlapping and preexisting access first.
 
+A permanent grant has no expiry, so the sweep reports each one still open once a day. To stop new ones, review and enable `flag_grants_refuse_permanent_roles` per [access drift](access-drift.md).
+
 Review `flag_revoke_expiry_verify_close` and `flag_revoke_expiry_retry` in isolation. The `<project>-sweep-grant-invariants` schedule invokes the sweep every 15 minutes on the revoke live alias. It exists in every installation and does nothing while `flag_revoke_expiry_sweep` is off. Start with `flag_revoke_expiry_sweep` for observation. Inspect overdue approved grants before enabling bounded automatic retries with `flag_revoke_expiry_sweep_auto_revoke`. Both runtime flags `revoke.expiry_sweep` and `revoke.expiry_sweep_auto_revoke` must be active for automatic action. Disable automatic action first if results diverge.
 
 ## Revoke async-failure queue
