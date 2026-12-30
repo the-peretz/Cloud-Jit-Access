@@ -108,9 +108,8 @@ It exists because the documents above are seeded IN ONE PLAN, and a rollout
 that wants exactly one of them (most concretely: seeding ``github_installation``
 or a ``duration_catalog#<provider>`` alone, late in a staged GitHub-JIT
 rollout, without touching a ``ruleset`` that a prior stage deliberately left
-absent -- see ``docs/github-jit-operations.md`` §6 /
-``docs/github-jit-authority-cutover.md`` §6, "open the three GitHub gates one
-at a time") has no other way to avoid seeding the rest as a side effect.
+absent while the GitHub gates are opened one at a time) has no other way to
+avoid seeding the rest as a side effect.
 ``--only`` applies identically to the dry run and to ``--write`` -- both
 filter through the exact same selection before either reads or writes
 anything, so the dry run is an honest preview of what ``--write`` will do,

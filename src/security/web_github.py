@@ -209,7 +209,7 @@ def accepting_requests() -> bool:
     parser across all five flags: terraform emits ``tostring(true)`` ->
     ``"true"`` and nothing else, and every extra accepted spelling is a way to
     turn a lane on that review never saw. A hand edit is not the supported
-    path anyway -- ``make kill`` subtracts this flag without an apply.
+    path anyway -- a kill switch subtracts this flag without an apply.
 
     READ FRESH ON EVERY CALL, deliberately not cached. Flipping this variable is
     an incident action, and a value memoised at import would keep the old answer
