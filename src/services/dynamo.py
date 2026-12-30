@@ -4636,22 +4636,28 @@ def scan_scim_user_items() -> list[dict]:
     return items
 
 
-def update_scim_user_attributes(scim_id: str, attributes: dict) -> bool:
+def update_scim_user_attributes(scim_id: str, attributes: dict, *, expected_email: Optional[str] = None) -> bool:
     """SET the given top-level attributes on an existing user row.
 
-    Returns False if the row does not exist. Callers never pass ``group_ids``
-    here -- the derived index has its own writer below.
+    Returns False if the row does not exist, or if ``expected_email`` is given and
+    the row no longer holds it. Callers never pass ``group_ids`` here -- the
+    derived index has its own writer below.
     """
     if not attributes:
         return True
     names = {f"#a{i}": key for i, key in enumerate(attributes)}
     values = {f":v{i}": value for i, value in enumerate(attributes.values())}
     assignments = ", ".join(f"{name} = {value}" for name, value in zip(names, values))
+    condition = "attribute_exists(scim_id)"
+    if expected_email is not None:
+        names["#email"] = "email"
+        values[":expected_email"] = expected_email
+        condition += " AND #email = :expected_email"
     try:
         _get_dynamodb().Table(get_table_name("scim_users")).update_item(
             Key={"scim_id": scim_id},
             UpdateExpression=f"SET {assignments}",
-            ConditionExpression="attribute_exists(scim_id)",
+            ConditionExpression=condition,
             ExpressionAttributeNames=names,
             ExpressionAttributeValues=values,
         )

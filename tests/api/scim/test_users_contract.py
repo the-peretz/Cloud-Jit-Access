@@ -7,7 +7,7 @@ notably the deactivation PatchOp -- BOTH observed shapes are tested, because
 betting on one would be a guess dressed as a contract.
 """
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -709,3 +709,21 @@ class TestWireLogging:
 
         records = [r for r in caplog.records if r.name == "src.api.scim.wirelog"]
         assert records == []
+
+
+class TestApiKeysUnderEarlierAddresses:
+    def test_deactivation_after_a_rename_covers_the_old_address(self, client):
+        scim_id = client.post("/scim/v2/Users", json=JUMPCLOUD_CREATE_USER, headers=AUTH).json()["id"]
+        hook = Mock()
+        client.app.state.offboard_api_keys = hook
+        renamed = {
+            **JUMPCLOUD_CREATE_USER,
+            "userName": "dana.new@acme.example",
+            "emails": [{"value": "dana.new@acme.example", "primary": True}],
+        }
+        with patch("src.api.scim.routers.users.enqueue_scim_deprovision"):
+            client.put(f"/scim/v2/Users/{scim_id}", json=renamed, headers=AUTH)
+            assert hook.call_count == 0
+            client.put(f"/scim/v2/Users/{scim_id}", json={**renamed, "active": False}, headers=AUTH)
+
+        assert sorted(call.args[0] for call in hook.call_args_list) == ["dana.new@acme.example", "dana@acme.example"]

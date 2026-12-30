@@ -806,3 +806,107 @@ class TestAuditProvenanceEndToEnd:
         by_action = {row["action"]: row for row in audit_rows}
         assert by_action["scim.group_member_removed"]["actor_type"] == "scim"
         assert by_action["grant.revoked"]["actor_type"] == "system"
+
+
+OLD, NEW = EMAIL, "dana.new@acme.example"
+
+
+def _put_user(client, user_id, email, *, active=True):
+    response = client.put(
+        f"/scim/v2/Users/{user_id}",
+        json={
+            "schemas": [USER_SCHEMA],
+            "userName": email,
+            "emails": [{"value": email, "type": "work", "primary": True}],
+            "active": active,
+        },
+        headers=AUTH,
+    )
+    assert response.status_code == 200, response.text
+
+
+def _sweep_by_address(payload, grants_by_address):
+    """Run the worker; grants are listed only under the address they were created with."""
+    revoked, tokens = [], []
+    with (
+        patch.object(
+            scim_deprovision,
+            "list_active_grants",
+            side_effect=lambda *, requester_scope, start_key: (grants_by_address.get(requester_scope, []), None),
+        ),
+        patch.object(scim_deprovision, "revoke", side_effect=lambda request_id, *a, **k: revoked.append(request_id)),
+        patch.object(scim_deprovision, "revoke_oauth_tokens_for_email", side_effect=lambda e: tokens.append(e) or 0),
+        patch.object(scim_deprovision, "list_oauth_token_records", return_value=[]),
+        patch.object(scim_deprovision.lane_request_store, "put_deprovision_marker"),
+        patch.object(scim_deprovision.dynamo_service, "list_requests_by_status", return_value=([], None)),
+        patch.object(scim_deprovision.dynamo_service, "query_requests_by_status", return_value=([], None)),
+        patch.object(scim_deprovision.dynamo_service, "get_config_value", return_value=None),
+    ):
+        _run_worker(payload)
+    return revoked, tokens
+
+
+BOTH = {OLD: [_grant("req-old")], NEW: [_grant("req-new")]}
+
+
+class TestOffboardingAfterAChangeOfAddress:
+    def test_the_change_ends_the_sessions_under_the_old_address_only(self, client, lambda_invoke):
+        user_id = _create_user(client)
+        _put_user(client, user_id, NEW)
+
+        (payload,) = _captured_payloads(lambda_invoke)
+        assert payload["reason"] == "address_changed"
+        revoked, tokens = _sweep_by_address(payload, BOTH)
+        assert tokens == [OLD]
+        assert revoked == []
+
+    def test_a_later_deactivation_covers_both_addresses(self, client, lambda_invoke):
+        user_id = _create_user(client)
+        _put_user(client, user_id, NEW)
+        client.patch(f"/scim/v2/Users/{user_id}", json=_deactivate_patch(), headers=AUTH)
+
+        revoked, tokens = _sweep_by_address(_captured_payloads(lambda_invoke)[-1], BOTH)
+        assert revoked == ["req-new", "req-old"]
+        assert tokens == [NEW, OLD]
+
+    def test_one_put_that_renames_and_deactivates_covers_both(self, client, lambda_invoke):
+        user_id = _create_user(client)
+        _put_user(client, user_id, NEW, active=False)
+
+        (payload,) = _captured_payloads(lambda_invoke)
+        assert payload["reason"] == "deactivated"
+        assert _sweep_by_address(payload, BOTH)[0] == ["req-new", "req-old"]
+
+    def test_deletion_passes_the_earlier_addresses_on(self, client, lambda_invoke):
+        user_id = _create_user(client)
+        _put_user(client, user_id, NEW)
+        assert client.delete(f"/scim/v2/Users/{user_id}", headers=AUTH).status_code == 204
+
+        assert _sweep_by_address(_captured_payloads(lambda_invoke)[-1], BOTH)[0] == ["req-new", "req-old"]
+
+    def test_a_group_removal_covers_earlier_addresses_and_judges_the_current_one(self, client, lambda_invoke):
+        user_id = _create_user(client)
+        group_id = _create_group(client, members=[user_id])
+        _put_user(client, user_id, NEW)
+        client.patch(f"/scim/v2/Groups/{group_id}", json=_remove_member_patch(user_id), headers=AUTH)
+
+        payload = _captured_payloads(lambda_invoke)[-1]
+        with patch.object(scim_deprovision, "is_eligible", side_effect=lambda email, *a: email != NEW) as eligible:
+            revoked, _ = _sweep_by_address(payload, BOTH)
+        assert revoked == ["req-new", "req-old"]
+        assert {call.args[0] for call in eligible.call_args_list} == {NEW}
+
+    @pytest.mark.parametrize("deleted", [False, True])
+    def test_an_address_given_to_somebody_else_is_left_alone(self, client, lambda_invoke, deleted):
+        user_id = _create_user(client)
+        _put_user(client, user_id, NEW)
+        _create_user(client, email=OLD)
+        if deleted:
+            client.delete(f"/scim/v2/Users/{user_id}", headers=AUTH)
+        else:
+            client.patch(f"/scim/v2/Users/{user_id}", json=_deactivate_patch(), headers=AUTH)
+
+        for payload in _captured_payloads(lambda_invoke):
+            revoked, tokens = _sweep_by_address(payload, BOTH)
+            assert "req-old" not in revoked
+            assert OLD not in tokens

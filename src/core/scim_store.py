@@ -59,9 +59,40 @@ def list_user_records() -> list[dict]:
     return dynamo.scan_scim_user_items()
 
 
-def update_user_attributes(scim_id: str, attributes: dict) -> bool:
-    """SET top-level attributes on an existing user row. False if unknown."""
-    return dynamo.update_scim_user_attributes(scim_id, attributes)
+def update_user_attributes(scim_id: str, attributes: dict, *, expected_email: str | None = None) -> bool:
+    """SET top-level attributes on an existing user row. False if unknown, or if
+    ``expected_email`` is given and the row no longer holds it."""
+    return dynamo.update_scim_user_attributes(scim_id, attributes, expected_email=expected_email)
+
+
+def _address(email) -> str:
+    return email.strip().lower() if isinstance(email, str) else ""
+
+
+def held_by_another_row(email: str, scim_id: str) -> bool:
+    """Whether a different directory row's CURRENT address is ``email``."""
+    found = get_user_record_by_email(_address(email))
+    if found is None or found.get("scim_id") == scim_id:
+        return False
+    # The index can lag behind a rename, so confirm on the row itself.
+    row = get_user_record(found["scim_id"])
+    return row is not None and _address(row.get("email")) == _address(email)
+
+
+def earlier_addresses(scim_id: str, current: str | None, candidates) -> list[str]:
+    """The addresses among ``candidates`` that still belong to this person besides ``current``.
+
+    An earlier address which has since been given to another directory row is
+    that person's now, and is left out.
+    """
+    found: list[str] = []
+    for candidate in candidates or ():
+        address = _address(candidate)
+        if not address or address == _address(current) or address in found:
+            continue
+        if not held_by_another_row(address, scim_id):
+            found.append(address)
+    return found
 
 
 def write_user_group_ids(scim_id: str, group_ids: list, updated_at: str, *, expected: list | None) -> bool:

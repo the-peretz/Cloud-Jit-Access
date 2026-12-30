@@ -181,11 +181,12 @@ def _audit(action: str, principal, *, scim_id: str, details: dict | None = None)
     emit(action, principal.actor, SCIM_ACTOR_TYPE, details=payload)
 
 
-def _enqueue_deprovision(scim_id: str, *, reason: str, email: str | None) -> None:
+def _enqueue_deprovision(scim_id: str, *, reason: str, email: str | None, previous_emails=None) -> None:
     """Fire the async sweep. NEVER propagates -- see decision 3 in the module
     docstring. The response the IdP sees is already decided by this point."""
     try:
-        enqueue_scim_deprovision(scim_id, reason=reason, email=email)
+        extra = {"previous_emails": previous_emails} if previous_emails else {}
+        enqueue_scim_deprovision(scim_id, reason=reason, email=email, **extra)
     except Exception:
         # Keep exception details and directory identifiers out of the alarm.
         logger.error(
@@ -216,14 +217,49 @@ def _offboard_keys(request: Request, *, reason: str, email: str | None) -> None:
         )
 
 
-def _offboard(request: Request, scim_id: str, *, reason: str, email: str | None) -> None:
+def _earlier_addresses(row: dict) -> list[str]:
+    """``store.earlier_addresses``, never raising: a failed read logs the lost token."""
+    try:
+        return store.earlier_addresses(row)
+    except Exception:
+        logger.error(
+            "%s stage=previous_addresses; earlier addresses were not checked; the SCIM response is unaffected",
+            DEPROVISION_LOST_EVENT,
+            extra=ALARM_TOKEN_EXTRA,
+        )
+        return []
+
+
+def _offboard(request: Request, row: dict, *, reason: str) -> None:
     """Revoke the user's API keys, then enqueue the sweep. NEVER propagates.
 
     Keys go first so authentication dies before the slower sweep. A failed (or
     missing) key hook is logged with the lost-event token and the sweep still runs.
+    Keys are held under the address they were created with, so earlier ones are covered too.
     """
-    _offboard_keys(request, reason=reason, email=email)
-    _enqueue_deprovision(scim_id, reason=reason, email=email)
+    for address in _earlier_addresses(row):
+        _offboard_keys(request, reason=reason, email=address)
+    _offboard_keys(request, reason=reason, email=row.get("email"))
+    # The worker decides again which earlier addresses are still this person's.
+    _enqueue_deprovision(
+        row["scim_id"], reason=reason, email=row.get("email"), previous_emails=row.get("previous_emails")
+    )
+
+
+def _after_user_write(request: Request, principal, existing: dict, row: dict) -> None:
+    """Audit one user change and end what it takes away."""
+    scim_id = row["scim_id"]
+    deactivated = bool(existing.get("active")) and not bool(row.get("active"))
+    _audit("scim.user_deactivated" if deactivated else "scim.user_updated", principal, scim_id=scim_id)
+    old_email = existing.get("email")
+    if deactivated:
+        # True -> False ONLY. A PUT that leaves an already-inactive user
+        # inactive (the connector re-PUTs unchanged profiles routinely) must
+        # not re-fan-out the sweep.
+        _offboard(request, row, reason="deactivated")
+    elif _email_key(old_email) not in (None, _email_key(row.get("email"))):
+        # Sessions created under the old address end; the person signs in again.
+        _enqueue_deprovision(scim_id, reason="address_changed", email=row.get("email"), previous_emails=[old_email])
 
 
 def _normalize_paging(start_index: int | None, count: int | None) -> tuple[int, int]:
@@ -336,23 +372,7 @@ async def replace_user(scim_id: str, request: Request, principal=Depends(require
         # Raced with a delete between the read and the write.
         raise ScimError(404, "user not found")
 
-    is_active = bool(row.get("active"))
-    deactivated = was_active and not is_active
-    _audit(
-        "scim.user_deactivated" if deactivated else "scim.user_updated",
-        principal,
-        scim_id=scim_id,
-    )
-    if deactivated:
-        # True -> False ONLY. A PUT that leaves an already-inactive user
-        # inactive (the connector re-PUTs unchanged profiles routinely) must
-        # not re-fan-out the sweep.
-        # A PUT can change the email and deactivate in one request: keys are
-        # held under the pre-update address too.
-        old_email = existing.get("email")
-        if _email_key(old_email) not in (None, _email_key(row.get("email"))):
-            _offboard_keys(request, reason="deactivated", email=old_email)
-        _offboard(request, scim_id, reason="deactivated", email=row.get("email"))
+    _after_user_write(request, principal, existing, row)
     return scim_json(user_to_scim(row))
 
 
@@ -385,14 +405,7 @@ async def patch_user(scim_id: str, request: Request, principal=Depends(require_s
     if row is None:
         raise ScimError(404, "user not found")
 
-    deactivated = was_active and not requested_active
-    _audit(
-        "scim.user_deactivated" if deactivated else "scim.user_updated",
-        principal,
-        scim_id=scim_id,
-    )
-    if deactivated:
-        _offboard(request, scim_id, reason="deactivated", email=row.get("email"))
+    _after_user_write(request, principal, existing, row)
     return scim_json(user_to_scim(row))
 
 
@@ -411,10 +424,11 @@ def delete_user(scim_id: str, request: Request, principal=Depends(require_scim_p
     # Marker first, then delete: a deleted user must read as "present and
     # inactive" to the API-key mint check, not as "absent". Best effort; never
     # fails the IdP's response.
-    try:
-        store.write_user_tombstone(email)
-    except Exception:
-        logger.error("Failed to write the SCIM user tombstone; the SCIM response is unaffected")
+    for address in [email, *_earlier_addresses(existing)]:
+        try:
+            store.write_user_tombstone(address)
+        except Exception:
+            logger.error("Failed to write the SCIM user tombstone; the SCIM response is unaffected")
 
     if not store.delete_user(scim_id):
         raise ScimError(404, "user not found")
@@ -422,7 +436,8 @@ def delete_user(scim_id: str, request: Request, principal=Depends(require_scim_p
     _audit("scim.user_deleted", principal, scim_id=scim_id)
     # A delete is an offboarding signal exactly like a deactivation, so it
     # always sweeps -- there is no prior state that could make it a no-op.
-    _offboard(request, scim_id, reason="deleted", email=email)
+    # The row is gone, so its earlier addresses are passed on from the read above.
+    _offboard(request, existing, reason="deleted")
     # Response, not scim_json: a 204 must carry no body at all, and a
     # JSONResponse would put "null" (four bytes) in it.
     return Response(status_code=204)

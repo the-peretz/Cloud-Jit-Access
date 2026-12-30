@@ -185,12 +185,11 @@ def _audit_membership(action: str, principal, *, group_id: str, user_id: str) ->
 
 def _enqueue_membership_removed(user_id: str) -> None:
     """Fire the async sweep for one newly-ineligible user. NEVER propagates."""
-    email = None
-    user = store.get_user(user_id)
-    if user is not None:
-        email = user.get("email")
+    user = store.get_user(user_id) or {}
+    previous = user.get("previous_emails")
     try:
-        enqueue_scim_deprovision(user_id, reason=MEMBERSHIP_REMOVED_REASON, email=email)
+        extra = {"previous_emails": previous} if previous else {}
+        enqueue_scim_deprovision(user_id, reason=MEMBERSHIP_REMOVED_REASON, email=user.get("email"), **extra)
     except Exception:
         # Keep exception details and directory identifiers out of the alarm.
         logger.error(

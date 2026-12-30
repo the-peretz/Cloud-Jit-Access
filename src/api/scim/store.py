@@ -309,6 +309,11 @@ def get_user_by_email(email: str) -> dict | None:
     return _scim_store_core.get_user_record_by_email(normalized)
 
 
+def earlier_addresses(row: dict) -> list[str]:
+    """``row``'s earlier addresses that no other directory row now holds."""
+    return _scim_store_core.earlier_addresses(row["scim_id"], row.get("email"), row.get("previous_emails"))
+
+
 def write_user_tombstone(email) -> None:
     """Leave a marker that this email was deleted (no-op without a usable email)."""
     normalized = _normalize_email(email)
@@ -320,6 +325,9 @@ def get_user_tombstone(email) -> dict | None:
     normalized = _normalize_email(email)
     return None if normalized is None else _scim_store_core.get_user_tombstone(normalized)
 
+
+#: How many earlier addresses a user row keeps for offboarding.
+MAX_PREVIOUS_EMAILS = 20
 
 _REPLACEABLE_USER_ATTRS = (
     "user_name",
@@ -341,12 +349,33 @@ def replace_user(scim_id: str, **attrs) -> dict | None:
     full ``PUT`` on any profile edit, so clobbering the index here would
     silently de-provision eligibility on every name change.
 
+    A change of address keeps the old one in ``previous_emails``, in the same
+    write, so offboarding can still find what was created under it.
+
     Returns the updated row, or ``None`` if the user is unknown.
     """
-    existing = get_user(scim_id)
-    if existing is None:
-        return None
+    for attempt in range(_WRITE_ATTEMPTS):
+        existing = get_user(scim_id)
+        if existing is None:
+            return None
+        updates = _user_updates(scim_id, existing, attrs)
+        expected_email = None
+        if "email" in updates:
+            expected_email = existing.get("email")
+            if expected_email and updates["email"] != expected_email:
+                earlier = dict.fromkeys([expected_email, *(existing.get("previous_emails") or [])])
+                earlier.pop(updates["email"], None)
+                updates["previous_emails"] = list(earlier)[:MAX_PREVIOUS_EMAILS]
+        if _scim_store_core.update_user_attributes(scim_id, updates, expected_email=expected_email):
+            return {**existing, **updates}
+        if expected_email is None:
+            return None
+        _back_off(attempt)
+    raise ConcurrentUpdate("user row kept changing")
 
+
+def _user_updates(scim_id: str, existing: dict, attrs: dict) -> dict:
+    """The validated attributes to write for ``replace_user``."""
     updates: dict = {}
     for name in _REPLACEABLE_USER_ATTRS:
         if name not in attrs:
@@ -376,12 +405,7 @@ def replace_user(scim_id: str, **attrs) -> dict | None:
         updates[name] = value
 
     updates["updated_at"] = _now()
-    if not _scim_store_core.update_user_attributes(scim_id, updates):
-        return None
-
-    merged = dict(existing)
-    merged.update(updates)
-    return merged
+    return updates
 
 
 def set_user_active(scim_id: str, active: bool) -> dict | None:
