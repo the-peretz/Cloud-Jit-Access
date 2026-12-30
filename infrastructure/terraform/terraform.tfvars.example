@@ -14,7 +14,9 @@ slack_workspace_id = "REPLACE_WITH_TEAM_ID"
 # ops_chatbot_slack_channel_id = ""
 
 # Optional GitHub Actions IAM roles are independent of GitHub JIT.
-# The optional plan role can read state. Restrict access to a protected branch.
+# The optional plan role can read state and AWS resource configuration. State
+# holds generated values such as the origin-verify secret. The role is denied the
+# sign-in, Slack and provider secrets in SSM. Restrict access to a protected branch.
 # The state bucket and DynamoDB lock table must match the backend configuration.
 # github_actions = {
 #   repository   = "owner/repository"
