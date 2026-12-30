@@ -46,7 +46,11 @@ pure runaway guard that REPORTS (``truncated``) rather than pretending success.
   address end, so that they sign in again under the new one.
 
 Every run covers the person's current address and the earlier ones kept on their
-directory row, except an earlier address another row now holds.
+directory row. Under an earlier address it covers only what was created while
+this person held it (``core.scim_store.AddressHistory``). What cannot be placed,
+and the steps which cannot use a period (GitHub) for an address another row
+holds or held, are left alone and reported to operators in one alert. A change
+of address ends every session under the old one regardless.
 
 * ``group_membership_removed`` -- the person lost one group. Re-evaluate each
   grant with :func:`src.core.policies.is_eligible` and revoke only the
@@ -183,6 +187,7 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
+from functools import partial
 
 import boto3
 
@@ -194,7 +199,7 @@ from src.core.errors import InvalidState, NotFound
 from src.core.grants import list_active_grants, revoke
 from src.core.oauth_store import list_oauth_token_records, revoke_oauth_tokens_for_email
 from src.core.policies import evaluate_request, is_eligible
-from src.core.scim_store import earlier_addresses
+from src.core.scim_store import earlier_ownership
 from src.core.scim_store import get_user_record as get_scim_user_by_scim_id
 from src.services import dynamo as dynamo_service
 from src.services import lane_deprovision, lane_request_store
@@ -263,7 +268,12 @@ ALARM_TOKEN_EXTRA = {"scim_alarm_token": True}
 
 
 def enqueue_scim_deprovision(
-    user_scim_id: str, *, reason: str, email: str | None = None, previous_emails: list[str] | None = None
+    user_scim_id: str,
+    *,
+    reason: str,
+    email: str | None = None,
+    previous_emails: list[dict] | None = None,
+    unclear_keys: list[str] | None = None,
 ) -> None:
     """Queue an async de-provisioning sweep for one SCIM user.
 
@@ -300,6 +310,8 @@ def enqueue_scim_deprovision(
     # Carried in the payload because a deleted user's row is gone by the time the worker runs.
     if previous_emails:
         body["previous_emails"] = list(previous_emails)
+    if unclear_keys:
+        body["unclear_keys"] = list(unclear_keys)
 
     response = boto3.client("lambda").invoke(
         FunctionName=function_name,
@@ -650,11 +662,19 @@ def process_scim_deprovision(
         result["unresolved"] = True
         return result
 
-    # ``email`` is the current address. The person's earlier addresses are swept too, except any that
-    # another directory row now holds: those belong to somebody else.
+    if reason == ADDRESS_CHANGED_REASON:
+        # Every session under the old address ends, also when another row holds it by now.
+        for entry in event.get("previous_emails") or ():
+            old = entry.get("address") if isinstance(entry, dict) else None
+            if isinstance(old, str) and old.strip().lower() != email.lower():
+                _end_sessions(old.strip().lower(), user_scim_id=user_scim_id, reason=reason, result=result)
+        return result
+
+    # ``email`` is the current address. The person's earlier addresses are swept too, for the periods
+    # in which they were theirs.
     address_error: Exception | None = None
     try:
-        earlier = earlier_addresses(user_scim_id.strip(), email, event.get("previous_emails"))
+        earlier = earlier_ownership(user_scim_id.strip(), email, event.get("previous_emails"))
     except Exception as error:
         # Sweep the current address now and retry the whole event for the rest.
         address_error = error
@@ -664,15 +684,10 @@ def process_scim_deprovision(
             user_scim_id,
             type(error).__name__,
         )
+    # (address, history); no history means everything under the address is this person's.
+    scopes = [(email, None), *((history.address, history) for history in earlier)]
+    left: list[str] = [f"API key {key_id}" for key_id in event.get("unclear_keys") or ()]
 
-    if reason == ADDRESS_CHANGED_REASON:
-        for address in earlier:
-            _end_sessions(address, user_scim_id=user_scim_id, reason=reason, result=result)
-        if address_error is not None:
-            raise address_error
-        return result
-
-    addresses = [email, *earlier]
     revoke_everything = reason in OFFBOARDING_REASONS
     revoke_reason = f"access de-provisioned in the identity provider ({reason})"
     deprovisioned_at = None
@@ -685,9 +700,13 @@ def process_scim_deprovision(
         # persistently failing marker table would otherwise drop every offboarding): alert once, run the FULL sweep
         # (revoking without a marker is never unsafe), then re-raise at the end so the invoke retries.
         deprovisioned_at = datetime.now(timezone.utc).isoformat()
-        for address in addresses:
+        for address, history in scopes:
+            # For an address others held, the marker is dated to the end of this person's period.
+            marker = {"deprovisioned_at": deprovisioned_at}
+            if history is not None and history.shared:
+                marker = {"deprovisioned_at": history.ended_at, "only_forward": True}
             try:
-                lane_request_store.put_deprovision_marker(address, deprovisioned_at=deprovisioned_at)
+                lane_request_store.put_deprovision_marker(address, **marker)
             except Exception as error:
                 logger.error(
                     "De-provision marker write failed; sweeping anyway and retrying "
@@ -700,10 +719,17 @@ def process_scim_deprovision(
                 marker_error = error
 
         # Authentication dies first -- see the module docstring on ordering.
-        for address in addresses:
-            _end_sessions(address, user_scim_id=user_scim_id, reason=reason, result=result)
+        for address, history in scopes:
+            _end_sessions(
+                address, user_scim_id=user_scim_id, reason=reason, result=result, history=history, left=left
+            )
 
-        for address in addresses:
+        for address, history in scopes:
+            if history is not None and history.shared:
+                # GitHub cleanup goes by the person linked to the address today: it cannot use a period.
+                others = ", ".join(history.other_ids)
+                left.append(f"GitHub access under an earlier address also held by directory user(s) {others}")
+                continue
             # GITHUB JIT LEASES (github-jit-access Task 18). Offboarding ONLY --
             # ``group_membership_removed`` is an eligibility change, and GitHub JIT
             # eligibility is decided by its own ordered ruleset at request time;
@@ -751,7 +777,9 @@ def process_scim_deprovision(
     if revoke_everything:
         # The Oracle Cloud reads live in lane_deprovision, not here: this module is part of the boundary's env-pin
         # walk (it only enqueues there), and a dynamo reader called from it would pin public tables on the boundary.
-        def _sweep_lane_row(row) -> None:
+        def _sweep_lane_row(row, history=None) -> None:
+            if not _is_theirs(history, row.request_id, row.created_at, left):
+                return
             _sweep_one_grant(
                 row,
                 client=client,
@@ -764,16 +792,18 @@ def process_scim_deprovision(
                 deadline_ms=deadline_ms,
             )
 
-        for address in addresses:
+        for address, history in scopes:
             if lane_deprovision.sweep_processing_rows(
-                address, sweep_one=_sweep_lane_row, max_pages=MAX_DEPROVISION_PAGES
+                address, sweep_one=partial(_sweep_lane_row, history=history), max_pages=MAX_DEPROVISION_PAGES
             ):
                 result["truncated"] = True
                 _alert_operators(client)
 
-    for address in addresses:
+    for address, history in scopes:
         _sweep_grants(
             address,
+            history=history,
+            left=left,
             user_scim_id=user_scim_id,
             client=client,
             revoke_everything=revoke_everything,
@@ -786,9 +816,12 @@ def process_scim_deprovision(
         )
 
     if revoke_everything:
-        for address in addresses:
+        for address, history in scopes:
+            ownership = None
+            if history is not None:
+                ownership = {"user_scim_id": user_scim_id, "previous_emails": event.get("previous_emails")}
             lane_deprovision.schedule_second_pass_if_configured(
-                address, deprovisioned_at, client=client, target_arn=followup_target_arn
+                address, deprovisioned_at, client=client, target_arn=followup_target_arn, ownership=ownership
             )
 
     # Task 18: the agent-session half, unconditionally (regardless of
@@ -796,12 +829,16 @@ def process_scim_deprovision(
     # an agent grant's eligibility exactly like a human one, not skip it.
     _sweep_agent_rows(
         email,
-        addresses,
+        scopes,
+        left=left,
         client=client,
         revoke_everything=revoke_everything,
         revoke_reason=revoke_reason,
         result=result,
     )
+
+    if left:
+        lane_deprovision.report_left_for_review(client, user_scim_id, left)
 
     logger.info(
         "SCIM de-provision sweep finished (user_scim_id=%s, reason=%s, "
@@ -827,16 +864,39 @@ def process_scim_deprovision(
     return result
 
 
-def _end_sessions(address: str, *, user_scim_id: str, reason: str, result: dict) -> None:
-    """End every session under ``address``: close first, then revoke. Never raises.
+def _is_theirs(history, row_id: str, created_at, left: list[str]) -> bool:
+    """Whether a row under one of the person's addresses is theirs. What cannot be told goes to ``left``."""
+    if history is None:
+        return True
+    covered = history.covers(created_at)
+    if covered is None:
+        left.append(f"request {row_id}")
+    return covered is True
+
+
+def _end_sessions(
+    address: str,
+    *,
+    user_scim_id: str,
+    reason: str,
+    result: dict,
+    history=None,
+    left: list[str] | None = None,
+) -> None:
+    """End the sessions under ``address``: close first, then revoke. Never raises.
+
+    With ``history`` (an earlier address at offboarding) only sessions of this person's period end.
 
     A refresh or code redemption running alongside checks the closure after it
     issues, so whatever the revoke does not list is refused there.
     """
+    covers = None if history is None else history.covers
     # Unfinished sign-ins first, then the session families: see the module
     # docstring's "Token-family tombstoning" section.
     try:
-        tombstones_service.close_sign_ins(address, reason="scim deprovision sweep")
+        closed_until = history.ended_at if history is not None and history.shared else None
+        extra = {"at": closed_until} if closed_until else {}
+        tombstones_service.close_sign_ins(address, reason="scim deprovision sweep", **extra)
     except Exception as error:
         logger.error(
             "%s stage=sign_ins reason=%s; unfinished sign-ins were not closed (user_scim_id=%s, exception_class=%s)",
@@ -850,7 +910,8 @@ def _end_sessions(address: str, *, user_scim_id: str, reason: str, result: dict)
     # Failure-isolated: a broken tombstone table must not abort anything else in
     # this sweep, and vice versa.
     try:
-        result["token_families_tombstoned"] += _tombstone_token_families_for_email(address)
+        extra = {} if covers is None else {"covers": covers, "left": left}
+        result["token_families_tombstoned"] += _tombstone_token_families_for_email(address, **extra)
     except Exception as error:
         logger.error(
             "Token-family tombstoning failed during de-provisioning (user_scim_id=%s, exception_class=%s)",
@@ -861,7 +922,8 @@ def _end_sessions(address: str, *, user_scim_id: str, reason: str, result: dict)
     # A broken token store must not abort the grant sweep, which is the half
     # that stops live cloud access.
     try:
-        result["oauth_tokens_revoked"] += revoke_oauth_tokens_for_email(address)
+        extra = {} if covers is None else {"covers": covers}
+        result["oauth_tokens_revoked"] += revoke_oauth_tokens_for_email(address, **extra)
     except Exception as error:
         logger.error(
             "%s stage=oauth_tokens reason=%s; OAuth token revocation failed during de-provisioning "
@@ -887,6 +949,8 @@ def _sweep_grants(
     followup_target_arn: str | None,
     in_revoke_worker: bool,
     deadline_ms: int | None,
+    history=None,
+    left: list[str] | None = None,
 ) -> None:
     """Walk the active grants recorded under ``address``. Eligibility is judged for ``email``, the current one."""
     start_key = None
@@ -931,6 +995,8 @@ def _sweep_grants(
         # NOTE: no `if not grants: break` here, ever. An empty page is an
         # ordinary post-filter artifact, not exhaustion.
         for grant in grants:
+            if not _is_theirs(history, grant.request_id, grant.created_at, left):
+                continue
             _sweep_one_grant(
                 grant,
                 client=client,
@@ -1038,7 +1104,7 @@ def _sweep_one_grant(
         result["revoked"] += 1
 
 
-def _token_families_for_email(email: str) -> set[str]:
+def _token_families_for_email(email: str, covers=None, left: list[str] | None = None) -> set[str]:
     """Every distinct non-blank ``session_id`` on ``email``'s token records.
 
     Reuses the SAME listing path ``src.core.oauth_store.revoke_oauth_tokens_
@@ -1061,12 +1127,19 @@ def _token_families_for_email(email: str) -> set[str]:
         if row_email != normalized:
             continue
         session_id = record.get("session_id")
-        if isinstance(session_id, str) and session_id:
-            families.add(session_id)
+        if not isinstance(session_id, str) or not session_id:
+            continue
+        if covers is not None:
+            covered = covers(record.get("created_at"))
+            if covered is not True:
+                if covered is None and not record.get("revoked") and left is not None:
+                    left.append(f"session {session_id}")
+                continue
+        families.add(session_id)
     return families
 
 
-def _tombstone_token_families_for_email(email: str) -> int:
+def _tombstone_token_families_for_email(email: str, covers=None, left: list[str] | None = None) -> int:
     """Tombstone every OAuth session family ``email`` has ever held a token
     in. Returns how many distinct families were tombstoned.
 
@@ -1077,7 +1150,7 @@ def _tombstone_token_families_for_email(email: str) -> int:
     families -- or the agent-grant sweep after it -- from being processed.
     """
     tombstoned = 0
-    for family_id in _token_families_for_email(email):
+    for family_id in _token_families_for_email(email, covers, left):
         try:
             tombstones_service.tombstone_token_family(family_id, reason="scim deprovision sweep")
             tombstoned += 1
@@ -1091,8 +1164,9 @@ def _tombstone_token_families_for_email(email: str) -> int:
 
 def _sweep_agent_rows(
     email: str,
-    addresses: list[str],
+    scopes: list,
     *,
+    left: list[str],
     client,
     revoke_everything: bool,
     revoke_reason: str,
@@ -1113,7 +1187,7 @@ def _sweep_agent_rows(
     enumerates every status this row type can ever occupy and excludes all
     three).
     """
-    wanted = {address.strip().lower() for address in addresses}
+    wanted = {address.strip().lower(): history for address, history in scopes}
 
     start_key = None
     pages = 0
@@ -1142,7 +1216,8 @@ def _sweep_agent_rows(
         for row in page:
             if row.grant_kind != "agent_session":
                 continue
-            if (row.user_email or "").strip().lower() not in wanted:
+            address = (row.user_email or "").strip().lower()
+            if address not in wanted or not _is_theirs(wanted[address], row.request_id, row.created_at, left):
                 continue
             _sweep_one_agent_row(
                 row,

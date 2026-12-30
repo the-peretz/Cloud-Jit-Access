@@ -521,8 +521,9 @@ class TestApiKeyOffboardingHook:
         with self._enqueue(order):
             assert client.put(f"/scim/v2/Users/{scim_id}", json=body, headers=AUTH).status_code == 200
         assert sorted(c[0][0] for c in calls) == ["dana.new@acme.example", "dana@acme.example"]
-        assert all(c[1] == {"reason": "deactivated"} for c in calls)
-        assert order.count("enqueue") == 1
+        assert all(c[1]["reason"] == "deactivated" for c in calls)
+        # One run ends the old address's sessions, one offboards.
+        assert order.count("enqueue") == 2
 
     def test_put_deactivation_with_unchanged_email_calls_the_hook_once(self, client):
         scim_id = self._create(client)
@@ -760,7 +761,7 @@ class TestPatchAppliesProfileAttributes:
         assert response.status_code == 200, response.text
         assert response.json()["emails"][0]["value"] == "dana.new@acme.example"
         assert enqueue.call_args.kwargs["reason"] == "address_changed"
-        assert enqueue.call_args.kwargs["previous_emails"] == ["dana@acme.example"]
+        assert [entry["address"] for entry in enqueue.call_args.kwargs["previous_emails"]] == ["dana@acme.example"]
 
     def test_names_are_stored(self, client):
         response, enqueue = self._patch(

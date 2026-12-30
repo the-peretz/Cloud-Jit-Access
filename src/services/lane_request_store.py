@@ -552,16 +552,28 @@ def adopt_lapsed_lane_row(request: AccessRequest, *, operation_id: str, stale_be
         raise
 
 
-def put_deprovision_marker(email: str, *, deprovisioned_at: str) -> None:
+def put_deprovision_marker(email: str, *, deprovisioned_at: str, only_forward: bool = False) -> None:
     """Overwriting PutItem of the de-provision marker, keyed by the casefolded email.
 
     ``deprovisioned_at`` is normalised to a UTC ``+00:00`` isoformat: the stamp and transition compare it with the
-    request's ``created_at`` as a string, so an offset or ``Z`` form would silently mis-order.
+    request's ``created_at`` as a string, so an offset or ``Z`` form would silently mis-order. With
+    ``only_forward`` (a marker dated in the past) a later marker is kept.
     """
     _require_text(email=email, deprovisioned_at=deprovisioned_at)
     key = marker_key(email)
     if not key:
         raise ValueError("email must not be blank")
-    dynamo._get_dynamodb().Table(get_table_name("deprovision_markers")).put_item(
-        Item={"email": key, "deprovisioned_at": _utc_isoformat(deprovisioned_at, "deprovisioned_at")}
-    )
+    at = _utc_isoformat(deprovisioned_at, "deprovisioned_at")
+    condition = {}
+    if only_forward:
+        condition = {
+            "ConditionExpression": "attribute_not_exists(email) OR deprovisioned_at < :at",
+            "ExpressionAttributeValues": {":at": at},
+        }
+    try:
+        dynamo._get_dynamodb().Table(get_table_name("deprovision_markers")).put_item(
+            Item={"email": key, "deprovisioned_at": at}, **condition
+        )
+    except ClientError as error:
+        if _error_code(error) != "ConditionalCheckFailedException":
+            raise

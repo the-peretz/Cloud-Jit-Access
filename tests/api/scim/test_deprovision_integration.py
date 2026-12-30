@@ -63,8 +63,10 @@ import json
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, Mock, patch
 
+import boto3
 import pytest
 from fastapi.testclient import TestClient
+from moto import mock_aws
 
 # TASK 8: SCIM moved to the trusted boundary, so these contract tests drive
 # the boundary's app. The ROUTERS and the store are unchanged -- only the
@@ -73,7 +75,8 @@ from fastapi.testclient import TestClient
 from src.security.directory_ingress import create_scim_app as create_app
 from src.core import policies
 from src.models.request import AccessRequest
-from src.services import scim_deprovision
+from src.core import scim_store
+from src.services import dynamo, lane_request_store, scim_deprovision, tombstones
 
 SCIM_RECORD = {"token_id": "aaaabbbbccccdddd", "revoked": False}
 AUTH = {"Authorization": "Bearer scim_aaaabbbbccccdddd_secret"}
@@ -838,7 +841,7 @@ def _sweep_by_address(payload, grants_by_address):
             ),
         ),
         patch.object(scim_deprovision, "revoke", side_effect=lambda request_id, *a, **k: revoked.append(request_id)),
-        patch.object(scim_deprovision, "revoke_oauth_tokens_for_email", side_effect=lambda e: tokens.append(e) or 0),
+        patch.object(scim_deprovision, "revoke_oauth_tokens_for_email", side_effect=lambda e, **k: tokens.append(e) or 0),
         patch.object(scim_deprovision, "list_oauth_token_records", return_value=[]),
         patch.object(scim_deprovision.tombstones_service, "close_sign_ins"),
         patch.object(scim_deprovision.lane_request_store, "put_deprovision_marker"),
@@ -877,8 +880,9 @@ class TestOffboardingAfterAChangeOfAddress:
         user_id = _create_user(client)
         _put_user(client, user_id, NEW, active=False)
 
-        (payload,) = _captured_payloads(lambda_invoke)
-        assert payload["reason"] == "deactivated"
+        renamed, payload = _captured_payloads(lambda_invoke)
+        assert (renamed["reason"], payload["reason"]) == ("address_changed", "deactivated")
+        assert _sweep_by_address(renamed, BOTH)[1] == [OLD]
         assert _sweep_by_address(payload, BOTH)[0] == ["req-new", "req-old"]
 
     def test_deletion_passes_the_earlier_addresses_on(self, client, lambda_invoke):
@@ -901,19 +905,29 @@ class TestOffboardingAfterAChangeOfAddress:
         assert {call.args[0] for call in eligible.call_args_list} == {NEW}
 
     @pytest.mark.parametrize("deleted", [False, True])
-    def test_an_address_given_to_somebody_else_is_left_alone(self, client, lambda_invoke, deleted):
+    def test_what_the_next_holder_creates_is_left_alone(self, client, lambda_invoke, deleted):
         user_id = _create_user(client)
+        mine = _grant("req-mine")
         _put_user(client, user_id, NEW)
-        _create_user(client, email=OLD)
+        other = _create_user(client, email=OLD)
+        theirs = _grant("req-theirs")
+        _put_user(client, other, "third@acme.example")
         if deleted:
             client.delete(f"/scim/v2/Users/{user_id}", headers=AUTH)
         else:
             client.patch(f"/scim/v2/Users/{user_id}", json=_deactivate_patch(), headers=AUTH)
 
-        for payload in _captured_payloads(lambda_invoke):
-            revoked, tokens = _sweep_by_address(payload, BOTH)
-            assert "req-old" not in revoked
-            assert OLD not in tokens
+        revoked, _ = _sweep_by_address(_captured_payloads(lambda_invoke)[-1], {OLD: [mine, theirs]})
+
+        assert revoked == ["req-mine"]
+
+    def test_an_address_change_ends_sessions_even_when_somebody_holds_it_already(self, client, lambda_invoke):
+        user_id = _create_user(client)
+        _put_user(client, user_id, NEW)
+        payload = _captured_payloads(lambda_invoke)[-1]
+        _create_user(client, email=OLD)
+
+        assert _sweep_by_address(payload, {})[1] == [OLD]
 
 
 def test_the_sweep_reads_states_in_the_order_requests_move_through_them():
@@ -941,3 +955,97 @@ def test_the_sweep_reads_states_in_the_order_requests_move_through_them():
         )
 
     assert reads == ["processing", "grant_pending", "granted", "finalizing", "approved"]
+
+
+class TestWhatAnEarlierAddressCovers:
+    """``core.scim_store.AddressHistory``: whose was something created under an earlier address."""
+
+    T = ["2026-01-0%dT00:00:00+00:00" % day for day in range(1, 8)]
+
+    def _history(self, previous, rows=()):
+        with patch.object(scim_store, "list_user_records", return_value=list(rows)):
+            (history,) = scim_store.earlier_ownership("me", "new@acme.example", previous)
+        return history
+
+    def _entry(self, since, until):
+        entry = {"address": OLD, "until": self.T[until]}
+        return entry if since is None else {**entry, "since": self.T[since]}
+
+    def test_only_the_recorded_period_is_covered(self):
+        history = self._history([self._entry(1, 3)], [{"scim_id": "b", "email": OLD, "email_since": self.T[4]}])
+        assert [history.covers(self.T[day]) for day in (0, 2, 5)] == [False, True, False]
+        assert history.covers(None) is None
+
+    def test_an_unrecorded_start_is_unclear_only_where_another_row_may_have_held_it(self):
+        earlier_holder = {"scim_id": "b", "previous_emails": [self._entry(None, 1)]}
+        history = self._history([self._entry(None, 3)], [earlier_holder])
+        assert [history.covers(self.T[day]) for day in (0, 2, 5)] == [None, True, False]
+
+    def test_with_no_other_holder_an_unreadable_time_is_covered_and_one_outside_is_reported(self):
+        history = self._history([self._entry(1, 3)])
+        assert history.covers("") is True
+        assert history.covers(self.T[5]) is None
+
+    def test_an_entry_without_a_period_is_ignored(self):
+        with patch.object(scim_store, "list_user_records", return_value=[]):
+            assert scim_store.earlier_ownership("me", "new@acme.example", [OLD]) == []
+
+
+class TestOtherHoldersAtOffboarding:
+    def _offboard_after_somebody_else_took_the_address(self, client, lambda_invoke, grants):
+        user_id = _create_user(client)
+        _put_user(client, user_id, NEW)
+        other = _create_user(client, email=OLD)
+        client.delete(f"/scim/v2/Users/{user_id}", headers=AUTH)
+        github, teams, reports = [], [], []
+        with (
+            patch.object(scim_deprovision, "enqueue_github_jit_cleanup", side_effect=lambda email: github.append(email) or 0),
+            patch.object(scim_deprovision, "enqueue_github_team_cleanup", side_effect=lambda email: teams.append(email)),
+            patch.object(
+                scim_deprovision.lane_deprovision, "post_ops_text", side_effect=lambda c, text: reports.append(text)
+            ),
+        ):
+            revoked, _ = _sweep_by_address(_captured_payloads(lambda_invoke)[-1], {OLD: grants})
+        return revoked, github, teams, reports, other
+
+    def test_github_cleanup_is_skipped_and_reported_once_with_what_is_unclear(self, client, lambda_invoke):
+        undated = _grant("req-undated")
+        undated.created_at = ""
+
+        revoked, github, teams, reports, other = self._offboard_after_somebody_else_took_the_address(
+            client, lambda_invoke, [undated]
+        )
+
+        assert revoked == []
+        assert github == teams == [NEW]
+        (report,) = reports
+        assert "request req-undated" in report and other in report
+
+
+def test_a_closure_or_marker_dated_in_the_past_never_moves_a_later_one_back(monkeypatch):
+    early, late = "2026-01-01T00:00:00+00:00", "2026-02-01T00:00:00+00:00"
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    with mock_aws():
+        db = boto3.resource("dynamodb")
+        for variable, name, key in (
+            ("TOKEN_FAMILY_TOMBSTONES_TABLE", "closures", "family_id"),
+            ("DEPROVISION_MARKERS_TABLE", "markers", "email"),
+        ):
+            monkeypatch.setenv(variable, name)
+            db.create_table(
+                TableName=name,
+                KeySchema=[{"AttributeName": key, "KeyType": "HASH"}],
+                AttributeDefinitions=[{"AttributeName": key, "AttributeType": "S"}],
+                BillingMode="PAY_PER_REQUEST",
+            )
+        tombstones.reset_dynamodb()
+        dynamo.reset_dynamodb()
+        tombstones.close_sign_ins(OLD, reason="r", at=late)
+        tombstones.close_sign_ins(OLD, reason="r", at=early)
+        lane_request_store.put_deprovision_marker(OLD, deprovisioned_at=late)
+        lane_request_store.put_deprovision_marker(OLD, deprovisioned_at=early, only_forward=True)
+
+        assert tombstones.sign_ins_closed_at(OLD) == late
+        assert db.Table("markers").scan()["Items"][0]["deprovisioned_at"] == late
+    tombstones.reset_dynamodb()
+    dynamo.reset_dynamodb()

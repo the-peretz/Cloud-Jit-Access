@@ -24,6 +24,9 @@ write comes first.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
 from src.services import dynamo
 
 
@@ -69,30 +72,101 @@ def _address(email) -> str:
     return email.strip().lower() if isinstance(email, str) else ""
 
 
-def held_by_another_row(email: str, scim_id: str) -> bool:
-    """Whether a different directory row's CURRENT address is ``email``."""
-    found = get_user_record_by_email(_address(email))
-    if found is None or found.get("scim_id") == scim_id:
-        return False
-    # The index can lag behind a rename, so confirm on the row itself.
-    row = get_user_record(found["scim_id"])
-    return row is not None and _address(row.get("email")) == _address(email)
+def _instant(value) -> datetime | None:
+    """``value`` as an aware UTC time, or ``None`` when it is missing or unreadable."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
 
 
-def earlier_addresses(scim_id: str, current: str | None, candidates) -> list[str]:
-    """The addresses among ``candidates`` that still belong to this person besides ``current``.
+@dataclass(frozen=True)
+class AddressHistory:
+    """What the directory knows about one earlier address of a person.
 
-    An earlier address which has since been given to another directory row is
-    that person's now, and is left out.
+    A period is ``(since, until)``. ``since`` is ``None`` when it was not recorded,
+    ``until`` is ``None`` for an address which is still held.
     """
-    found: list[str] = []
-    for candidate in candidates or ():
-        address = _address(candidate)
-        if not address or address == _address(current) or address in found:
+
+    address: str
+    periods: tuple  # this person's: (since, until)
+    others: tuple  # other rows': (scim_id, since, until)
+
+    @property
+    def shared(self) -> bool:
+        """Whether another directory row holds or held the address."""
+        return bool(self.others)
+
+    @property
+    def held_now(self) -> bool:
+        return any(until is None for _, _, until in self.others)
+
+    @property
+    def other_ids(self) -> list[str]:
+        return sorted({scim_id for scim_id, _, _ in self.others})
+
+    @property
+    def ended_at(self) -> str:
+        """When this person last stopped holding the address."""
+        return max(until for _, until in self.periods).isoformat()
+
+    def covers(self, created_at) -> bool | None:
+        """Whether something created at ``created_at`` under this address is this person's.
+
+        ``False``: it is somebody else's. ``None``: its time does not tell, so it is
+        left alone and reported.
+        """
+        moment = _instant(created_at)
+        if moment is None:
+            return None if self.others else True
+        if any(since is not None and since <= moment <= until for since, until in self.periods):
+            return True
+        if any(since is None and moment <= until for since, until in self.periods):
+            possibly_another = any(
+                (since is None or since <= moment) and (until is None or moment <= until)
+                for _, since, until in self.others
+            )
+            return None if possibly_another else True
+        return False if self.others else None
+
+
+def _entries(row_or_entries) -> list[tuple[str, datetime | None, datetime]]:
+    """The readable ``(address, since, until)`` entries of a previous-address list."""
+    found = []
+    for entry in row_or_entries or ():
+        if not isinstance(entry, dict):
             continue
-        if not held_by_another_row(address, scim_id):
-            found.append(address)
+        address, until = _address(entry.get("address")), _instant(entry.get("until"))
+        if address and until is not None:
+            found.append((address, _instant(entry.get("since")), until))
     return found
+
+
+def earlier_ownership(scim_id: str, current: str | None, previous) -> list[AddressHistory]:
+    """One :class:`AddressHistory` per address in ``previous`` other than ``current``."""
+    mine: dict[str, list] = {}
+    for address, since, until in _entries(previous):
+        if address != _address(current):
+            mine.setdefault(address, []).append((since, until))
+    if not mine:
+        return []
+    others: dict[str, list] = {address: [] for address in mine}
+    for row in list_user_records():
+        other_id = row.get("scim_id")
+        if other_id == scim_id:
+            continue
+        # No row held anything before it existed, which bounds an unrecorded start.
+        created = _instant(row.get("created_at"))
+        held = _address(row.get("email"))
+        if held in others:
+            others[held].append((other_id, _instant(row.get("email_since")) or created, None))
+        for address, since, until in _entries(row.get("previous_emails")):
+            if address in others:
+                others[address].append((other_id, since or created, until))
+    return [AddressHistory(address, tuple(periods), tuple(others[address])) for address, periods in mine.items()]
 
 
 def write_user_group_ids(scim_id: str, group_ids: list, updated_at: str, *, expected: list | None) -> bool:

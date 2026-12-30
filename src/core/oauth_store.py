@@ -91,7 +91,7 @@ def list_oauth_token_records() -> list[dict]:
     return dynamo.scan_oauth_token_items()
 
 
-def revoke_oauth_tokens_for_email(email) -> int:
+def revoke_oauth_tokens_for_email(email, *, covers=None) -> int:
     """Revoke every live token for one person. Returns how many were revoked.
 
     A blank/None email revokes NOTHING -- it must never become a wildcard that
@@ -99,6 +99,9 @@ def revoke_oauth_tokens_for_email(email) -> int:
     ``src/api/oauth/store.py`` because ``src/services/scim_deprovision.py``
     (which runs on the REVOKE Lambda) calls it, and nothing in ``src/services/``
     may import ``src/api/``.
+
+    ``covers`` limits an earlier address to one person's tokens: it is asked for
+    each row's ``created_at``, and only ``True`` revokes.
     """
     normalized = email.strip().lower() if isinstance(email, str) else ""
     if not normalized:
@@ -111,6 +114,8 @@ def revoke_oauth_tokens_for_email(email) -> int:
         row_email = record.get("email")
         row_email = row_email.strip().lower() if isinstance(row_email, str) else ""
         if row_email != normalized:
+            continue
+        if covers is not None and covers(record.get("created_at")) is not True:
             continue
         if revoke_oauth_token_record(record["token_id"], revoked_at):
             revoked += 1

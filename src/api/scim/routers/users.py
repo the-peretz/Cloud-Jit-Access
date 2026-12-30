@@ -197,11 +197,15 @@ def _audit(action: str, principal, *, scim_id: str, details: dict | None = None)
     emit(action, principal.actor, SCIM_ACTOR_TYPE, details=payload)
 
 
-def _enqueue_deprovision(scim_id: str, *, reason: str, email: str | None, previous_emails=None) -> None:
+def _enqueue_deprovision(
+    scim_id: str, *, reason: str, email: str | None, previous_emails=None, unclear_keys=None
+) -> None:
     """Fire the async sweep. NEVER propagates -- see decision 3 in the module
     docstring. The response the IdP sees is already decided by this point."""
     try:
         extra = {"previous_emails": previous_emails} if previous_emails else {}
+        if unclear_keys:
+            extra["unclear_keys"] = unclear_keys
         enqueue_scim_deprovision(scim_id, reason=reason, email=email, **extra)
     except Exception:
         # Keep exception details and directory identifiers out of the alarm.
@@ -217,13 +221,13 @@ def _email_key(email) -> str | None:
     return email.strip().casefold() if isinstance(email, str) and email.strip() else None
 
 
-def _offboard_keys(request: Request, *, reason: str, email: str | None) -> None:
+def _offboard_keys(request: Request, *, reason: str, email: str | None, **period) -> None:
     """Revoke the user's API keys. NEVER propagates; a failure logs the lost token."""
     try:
         hook = getattr(request.app.state, "offboard_api_keys", None)
         if hook is None:
             raise RuntimeError("API-key offboarding hook is not installed")
-        hook(email, reason=reason)
+        hook(email, reason=reason, **period)
     except Exception:
         logger.error(
             "%s stage=api_keys reason=%s; API keys were not revoked; the SCIM response is unaffected",
@@ -233,10 +237,10 @@ def _offboard_keys(request: Request, *, reason: str, email: str | None) -> None:
         )
 
 
-def _earlier_addresses(row: dict, *, reason: str) -> list[str]:
-    """``store.earlier_addresses``, never raising: a failed read logs the lost token."""
+def _earlier_ownership(row: dict, *, reason: str) -> list:
+    """``store.earlier_ownership``, never raising: a failed read logs the lost token."""
     try:
-        return store.earlier_addresses(row)
+        return store.earlier_ownership(row)
     except Exception:
         logger.error(
             "%s stage=previous_addresses reason=%s; earlier addresses were not checked; "
@@ -253,14 +257,20 @@ def _offboard(request: Request, row: dict, *, reason: str) -> None:
 
     Keys go first so authentication dies before the slower sweep. A failed (or
     missing) key hook is logged with the lost-event token and the sweep still runs.
-    Keys are held under the address they were created with, so earlier ones are covered too.
+    Keys are held under the address they were created with, so earlier ones are
+    covered too, within the time this person held them.
     """
-    for address in _earlier_addresses(row, reason=reason):
-        _offboard_keys(request, reason=reason, email=address)
+    unclear: list[str] = []
+    for history in _earlier_ownership(row, reason=reason):
+        _offboard_keys(request, reason=reason, email=history.address, covers=history.covers, unclear=unclear)
     _offboard_keys(request, reason=reason, email=row.get("email"))
-    # The worker decides again which earlier addresses are still this person's.
+    # The worker reads who else held the earlier addresses again, and reports what is left.
     _enqueue_deprovision(
-        row["scim_id"], reason=reason, email=row.get("email"), previous_emails=row.get("previous_emails")
+        row["scim_id"],
+        reason=reason,
+        email=row.get("email"),
+        previous_emails=row.get("previous_emails"),
+        unclear_keys=unclear,
     )
 
 
@@ -270,14 +280,19 @@ def _after_user_write(request: Request, principal, existing: dict, row: dict) ->
     deactivated = bool(existing.get("active")) and not bool(row.get("active"))
     _audit("scim.user_deactivated" if deactivated else "scim.user_updated", principal, scim_id=scim_id)
     old_email = existing.get("email")
+    if _email_key(old_email) not in (None, _email_key(row.get("email"))):
+        # Every session under the old address ends, whoever takes it next; they sign in again.
+        _enqueue_deprovision(
+            scim_id,
+            reason="address_changed",
+            email=row.get("email"),
+            previous_emails=[{"address": old_email, "until": row.get("updated_at")}],
+        )
     if deactivated:
         # True -> False ONLY. A PUT that leaves an already-inactive user
         # inactive (the connector re-PUTs unchanged profiles routinely) must
         # not re-fan-out the sweep.
         _offboard(request, row, reason="deactivated")
-    elif _email_key(old_email) not in (None, _email_key(row.get("email"))):
-        # Sessions created under the old address end; the person signs in again.
-        _enqueue_deprovision(scim_id, reason="address_changed", email=row.get("email"), previous_emails=[old_email])
 
 
 def _normalize_paging(start_index: int | None, count: int | None) -> tuple[int, int]:
@@ -452,7 +467,9 @@ def delete_user(scim_id: str, request: Request, principal=Depends(require_scim_p
     # Marker first, then delete: a deleted user must read as "present and
     # inactive" to the API-key mint check, not as "absent". Best effort; never
     # fails the IdP's response.
-    for address in [email, *_earlier_addresses(existing, reason="deleted")]:
+    # An earlier address is marked only if no other user holds or held it.
+    unshared = [h.address for h in _earlier_ownership(existing, reason="deleted") if not h.shared]
+    for address in [email, *unshared]:
         try:
             store.write_user_tombstone(address)
         except Exception:

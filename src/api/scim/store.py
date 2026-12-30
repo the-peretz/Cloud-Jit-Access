@@ -309,9 +309,9 @@ def get_user_by_email(email: str) -> dict | None:
     return _scim_store_core.get_user_record_by_email(normalized)
 
 
-def earlier_addresses(row: dict) -> list[str]:
-    """``row``'s earlier addresses that no other directory row now holds."""
-    return _scim_store_core.earlier_addresses(row["scim_id"], row.get("email"), row.get("previous_emails"))
+def earlier_ownership(row: dict) -> list:
+    """What the directory knows about ``row``'s earlier addresses (see ``core.scim_store``)."""
+    return _scim_store_core.earlier_ownership(row["scim_id"], row.get("email"), row.get("previous_emails"))
 
 
 def write_user_tombstone(email) -> None:
@@ -326,7 +326,7 @@ def get_user_tombstone(email) -> dict | None:
     return None if normalized is None else _scim_store_core.get_user_tombstone(normalized)
 
 
-#: How many earlier addresses a user row keeps for offboarding.
+#: How many ownership periods of earlier addresses a user row keeps for offboarding.
 MAX_PREVIOUS_EMAILS = 20
 
 _REPLACEABLE_USER_ATTRS = (
@@ -349,8 +349,9 @@ def replace_user(scim_id: str, **attrs) -> dict | None:
     full ``PUT`` on any profile edit, so clobbering the index here would
     silently de-provision eligibility on every name change.
 
-    A change of address keeps the old one in ``previous_emails``, in the same
-    write, so offboarding can still find what was created under it.
+    A change of address records the old one in ``previous_emails``, with when it
+    was held, in the same write, so offboarding can still find what this person
+    created under it. ``email_since`` is when the current address was taken up.
 
     Returns the updated row, or ``None`` if the user is unknown.
     """
@@ -363,9 +364,12 @@ def replace_user(scim_id: str, **attrs) -> dict | None:
         if "email" in updates:
             expected_email = existing.get("email")
             if expected_email and updates["email"] != expected_email:
-                earlier = dict.fromkeys([expected_email, *(existing.get("previous_emails") or [])])
-                earlier.pop(updates["email"], None)
-                updates["previous_emails"] = list(earlier)[:MAX_PREVIOUS_EMAILS]
+                ended = {"address": expected_email, "until": updates["updated_at"]}
+                if existing.get("email_since"):
+                    ended["since"] = existing["email_since"]
+                earlier = [e for e in existing.get("previous_emails") or [] if isinstance(e, dict)]
+                updates["previous_emails"] = [ended, *earlier][:MAX_PREVIOUS_EMAILS]
+                updates["email_since"] = updates["updated_at"]
         if _scim_store_core.update_user_attributes(scim_id, updates, expected_email=expected_email):
             return {**existing, **updates}
         if expected_email is None:

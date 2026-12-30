@@ -869,16 +869,23 @@ class TestEarlierAddresses:
     def _make(self):
         return store.create_user(user_name="a0@acme.example", email="a0@acme.example")["scim_id"]
 
-    def test_the_list_is_bounded_newest_first_and_without_the_current_one(self, scim_tables):
+    def test_the_list_is_bounded_and_keeps_each_period_newest_first(self, scim_tables):
         scim_id = self._make()
         for index in range(1, store.MAX_PREVIOUS_EMAILS + 3):
             row = store.replace_user(scim_id, email=f"A{index}@acme.example")
-        row = store.replace_user(scim_id, email=row["previous_emails"][1])
 
-        assert len(row["previous_emails"]) == store.MAX_PREVIOUS_EMAILS
-        assert row["email"] not in row["previous_emails"]
-        assert row["previous_emails"][0] == f"a{store.MAX_PREVIOUS_EMAILS + 2}@acme.example"
-        assert store.get_user(scim_id)["previous_emails"] == row["previous_emails"]
+        entries = row["previous_emails"]
+        assert len(entries) == store.MAX_PREVIOUS_EMAILS
+        assert entries[0]["address"] == f"a{store.MAX_PREVIOUS_EMAILS + 1}@acme.example"
+        assert entries[0]["since"] <= entries[0]["until"] == row["email_since"]
+        assert entries[0]["since"] == entries[1]["until"]
+        assert store.get_user(scim_id)["previous_emails"] == entries
+
+    def test_the_first_address_has_no_recorded_start(self, scim_tables):
+        row = store.replace_user(self._make(), email="b@acme.example")
+
+        (entry,) = row["previous_emails"]
+        assert "since" not in entry and entry["until"] == row["email_since"]
 
     def test_a_change_made_meanwhile_is_not_lost(self, scim_tables, monkeypatch):
         scim_id = self._make()
@@ -895,4 +902,4 @@ class TestEarlierAddresses:
 
         row = store.replace_user(scim_id, email="c@acme.example")
 
-        assert row["previous_emails"] == ["b@acme.example", "a0@acme.example"]
+        assert [entry["address"] for entry in row["previous_emails"]] == ["b@acme.example", "a0@acme.example"]
