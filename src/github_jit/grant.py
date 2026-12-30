@@ -575,7 +575,67 @@ def execute_grant(
     # grant that changes nothing would give expiry a role to "restore" that
     # the user held independently of us -- i.e. this system would eventually
     # REMOVE access it never granted.
+    #
+    # A STORED BASELINE IS NOT PROOF OF ACCESS TODAY. It is kept from the first
+    # request, and the role can be removed on GitHub at any time after. So when
+    # the baseline alone would answer "sufficient", the direct role is read
+    # live first. With no unrevoked grant in the way, a weaker live role
+    # replaces the baseline, which is also what expiry will then restore.
     existing_grants = entitlement_store.read_active_grants_for_action(entitlement_key)
+    if capture.reused and baseline.direct_role is not None and _at_least(baseline.direct_role, intent.role):
+        live = observe_direct_baseline(
+            client=client,
+            repository_node_id=repository.node_id,
+            github_user_id=identity.github_user_id,
+            github_login=identity.github_login,
+            now=now,
+        )
+        if not live.known:
+            # Unread is not "no access": refuse, and a later request reads again.
+            return _refused_after_claim(
+                entitlement_store,
+                operation_id=claim.operation_id,
+                expected_generation=claim.generation,
+                reason="baseline_recheck_unknown",
+                entitlement_key=entitlement_key,
+                now=now,
+            )
+        weaker = live.direct_role is None or not _at_least(live.direct_role, baseline.direct_role)
+        if weaker and all(grant.revoked for grant in existing_grants):
+            try:
+                entitlement_store.refresh_baseline(
+                    entitlement_key,
+                    stored_baseline=baseline,
+                    observed_baseline=live,
+                    expected_generation=claim.generation,
+                    now=now,
+                )
+            except (EntitlementStoreError, ClientError) as error:
+                logger.warning(
+                    "github_jit.grant.baseline_refresh_failed entitlement_key=%s error=%s",
+                    entitlement_key,
+                    type(error).__name__,
+                )
+                return _refused_after_claim(
+                    entitlement_store,
+                    operation_id=claim.operation_id,
+                    expected_generation=claim.generation,
+                    reason="baseline_refresh_failed",
+                    entitlement_key=entitlement_key,
+                    now=now,
+                )
+            _record_evidence(
+                authority_store,
+                intent_id=intent_id,
+                evidence_id=f"baseline-refreshed-{grant_id_for(intent_id)}",
+                payload={
+                    "entitlement_key": entitlement_key,
+                    "previous_role": baseline.direct_role,
+                    "observed_role": live.direct_role,
+                },
+                now=now,
+            )
+            baseline = live
     current_role = desired_direct_role(baseline, existing_grants, now)
     if current_role is not None and _at_least(current_role, intent.role):
         logger.info(

@@ -852,8 +852,9 @@ class TestTheThreeStatesAreSurfacedDistinctly:
         """Spec section 6: "If effective access already satisfies the request,
         report ``already_has_access`` without creating an artificial temporary
         grant"."""
-        baseline = _present("maintain")
-        deps = _Deps(read_entitlement=MagicMock(return_value=MagicMock(baseline=baseline, grants=(), state=None)))
+        live = MagicMock(role="maintain", revoked=False, expires_at=datetime.now(UTC) + timedelta(hours=1))
+        view = MagicMock(baseline=_absent(), grants=(live,), state=None)
+        deps = _Deps(read_entitlement=MagicMock(return_value=view))
 
         message = self._message(deps)
 
@@ -1780,6 +1781,14 @@ class TestTheProductionWiringIsReal:
         assert passed <= accepted, f"not accepted by the authority: {sorted(passed - accepted)}"
         # default_deps binds these two itself.
         assert {"store", "replay_store"} <= accepted
+
+    def test_a_stored_baseline_or_an_ended_grant_is_not_current_access(self):
+        now = datetime.now(UTC)
+        ended = MagicMock(role="admin", revoked=False, expires_at=now - timedelta(seconds=1))
+        revoked = MagicMock(role="admin", revoked=True, expires_at=now + timedelta(hours=1))
+        view = handler.EntitlementView(baseline=_present("write"), grants=(ended, revoked), state=None)
+
+        assert handler.preflight(view, requested_role="write", now=now) is None
 
     def test_the_entitlement_view_shape_matches_what_preflight_reads(self):
         """``preflight`` reads ``.baseline``, ``.grants`` and ``.state``."""

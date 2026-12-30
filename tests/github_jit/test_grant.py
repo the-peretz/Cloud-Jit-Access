@@ -1368,6 +1368,104 @@ def test_a_LOWER_existing_direct_role_is_NOT_sufficient_and_is_granted(harness):
     assert baseline["baseline_direct_role"] == "read"
 
 
+def _store_baseline(harness, role: str | None) -> str:
+    """The baseline an earlier request on this entitlement left behind."""
+    from src.github_jit.models import DirectBaseline
+
+    key = harness.intent().entitlement_key()
+    state = DirectBaseline.State.ABSENT if role is None else DirectBaseline.State.PRESENT
+    harness.entitlements.save_first_baseline(
+        key,
+        DirectBaseline(
+            state=state,
+            direct_role=role,
+            source=DirectBaseline.Source.PERMISSION_SOURCES,
+            observed_at=NOW - timedelta(days=30),
+            evidence_ref="earlier",
+        ),
+        now=NOW - timedelta(days=30),
+    )
+    return key
+
+
+def test_a_stored_role_removed_on_github_is_refreshed_and_the_grant_proceeds(harness):
+    """The stored ``write`` is gone on GitHub: it must not answer the request,
+    and expiry must not put it back."""
+    key = _store_baseline(harness, "write")
+    harness.publish_snapshots()
+    opener = RouteOpener(
+        {
+            _repo_route(): [_repo_payload(), _repo_payload()],
+            _put_route(): _json(204, {}),
+            _permission_route(): _json(200, {"permission": "write", "role_name": "write"}),
+        },
+        graphql=[
+            _saml_page(),
+            _baseline_absent(),  # the live re-check: the stored write is gone
+            _baseline_absent(),  # pre-write state
+            _collaborators_page([_direct_edge("write")]),
+        ],
+    )
+
+    result = _run(harness, opener)
+
+    assert result.outcome == "active", result.reason
+    assert opener.count(_put_route()) == 1
+    refreshed = harness.entitlements.read_baseline_for_action(key)
+    assert refreshed.state.value == "absent"
+    assert refreshed.direct_role is None
+
+
+def test_a_weaker_live_role_that_still_covers_the_request_becomes_the_baseline(harness):
+    key = _store_baseline(harness, "admin")
+    harness.publish_snapshots()
+    opener = RouteOpener(
+        {_repo_route(): _repo_payload()},
+        graphql=[_saml_page(), _collaborators_page([_direct_edge("write")])],
+    )
+
+    result = _run(harness, opener)
+
+    assert result.outcome == "sufficient"
+    assert harness.entitlements.read_baseline_for_action(key).direct_role == "write"
+
+
+def test_a_stored_role_that_cannot_be_rechecked_is_neither_trusted_nor_replaced(harness):
+    key = _store_baseline(harness, "write")
+    harness.publish_snapshots()
+    opener = RouteOpener(
+        {_repo_route(): _repo_payload()},
+        graphql=[_saml_page(), _json(200, {"errors": [{"message": "timeout"}], "data": None})],
+    )
+
+    result = _run(harness, opener)
+
+    assert result.outcome == "refused"
+    assert result.reason == "baseline_recheck_unknown"
+    assert _put_route() not in opener.calls
+    assert harness.entitlements.read_baseline_for_action(key).direct_role == "write"
+
+
+def test_a_stored_role_is_not_replaced_beside_an_unrevoked_grant(harness):
+    harness.publish_snapshots()
+    first = _run(harness, _happy_routes())
+    assert first.outcome == "active"
+    key = harness.intent().entitlement_key()
+    # Make the stored baseline cover the second request on its own.
+    harness.entitlements._table.update_item(
+        Key={"pk": f"ENT#{key}", "sk": "BASELINE"},
+        UpdateExpression="SET baseline_state = :state, baseline_direct_role = :role",
+        ExpressionAttributeValues={":state": "present", ":role": "write"},
+    )
+    second = harness.authorize(dataclasses.replace(harness.intent(role="write"), intent_id="intent-2"))
+    opener = RouteOpener({_repo_route(): _repo_payload()}, graphql=[_saml_page(), _baseline_absent()])
+
+    result = _run(harness, opener, token=second)
+
+    assert result.outcome == "sufficient"
+    assert harness.entitlements.read_baseline_for_action(key).direct_role == "write"
+
+
 # ---------------------------------------------------------------------------
 # 4. AN INVITATION IS NOT A GRANT
 # ---------------------------------------------------------------------------
