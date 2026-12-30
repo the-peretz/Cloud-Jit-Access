@@ -178,7 +178,7 @@ def test_marker_write_failure_still_sweeps_every_cloud_alerts_and_re_raises(swee
     ):
         with pytest.raises(RuntimeError, match="boom"):
             scim_deprovision.process_scim_deprovision(SCIM_EVENT, client=MagicMock())
-    assert [c.args[0] for c in revoke.call_args_list] == ["aws1", "oci1"]
+    assert sorted(c.args[0] for c in revoke.call_args_list) == ["aws1", "oci1"]
     tokens.assert_called_once()
     alert.assert_called_once()
 

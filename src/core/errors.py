@@ -43,6 +43,12 @@ class InvalidState(CoreError):
         self.current_status = current_status
 
 
+class OffboardedSinceApproval(CoreError):
+    """The requester was offboarded after this approval started, so it must not finish."""
+
+    code = "offboarded_since_approval"
+
+
 class PolicyViolation(CoreError):
     """Role/account validation failed."""
 

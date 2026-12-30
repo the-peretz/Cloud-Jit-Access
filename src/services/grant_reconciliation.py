@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import boto3
 
 from src.core import sandbox_gate
+from src.core.errors import OffboardedSinceApproval
 from src.core.errors import Transient
 from src.core.grant_coverage import find_covering_grant
 from src.core.lane_contract import LANE_DEFINITE_FAILURES
@@ -467,6 +468,8 @@ def _transition_reconciled(
                 status=target_status,
                 **transition_kwargs,
             )
+    except OffboardedSinceApproval:
+        raise
     except Exception as error:
         logger.error(
             "Reconciliation result write was ambiguous (target=%s, exception_class=%s)",
@@ -1243,6 +1246,22 @@ def _fail_definitively(request, result, client, *, presenter_factory) -> dict:
     return {"statusCode": 200, "result": "failed"}
 
 
+def _end_offboarded_reconciliation(request, client, *, claimed_generation: int, presenter_factory) -> dict:
+    """The requester was offboarded after approval: remove the access, or keep the row pending and try again."""
+    # Function-local: core.grants imports this module's collaborators.
+    from src.core.grants import end_offboarded_grant
+
+    if end_offboarded_grant(request.request_id, client=client):
+        request.status = "revoked"
+        _render_terminal(_terminal_presenter(request, presenter_factory), request)
+        return {"statusCode": 200, "result": "revoked"}
+    # Still grant_pending, which is revocable: the next pass is refused again and retries the removal.
+    # A failed enqueue raises, so the claim lapses and the redrive picks the row up.
+    enqueue_grant_reconciliation(request.request_id, expected_generation=claimed_generation)
+    _release_claim_after_handoff(request)
+    return {"statusCode": 202, "result": "pending"}
+
+
 def _lane_refusal_code(result) -> str | None:
     code = result.get("error_code") if isinstance(result, dict) else None
     return code if isinstance(code, str) else None
@@ -1656,7 +1675,13 @@ def handle_grant_reconciliation_event(
             client,
             presenter=_terminal_presenter(request, presenter_factory),
         )
-    if not _transition_reconciled(request, target_status, clear_schedule=False):
+    try:
+        transitioned = _transition_reconciled(request, target_status, clear_schedule=False)
+    except OffboardedSinceApproval:
+        return _end_offboarded_reconciliation(
+            request, client, claimed_generation=claimed_generation, presenter_factory=presenter_factory
+        )
+    if not transitioned:
         raced_expiry_result = _requeue_late_expiry_tombstone(request_id, client)
         if raced_expiry_result is not None:
             return raced_expiry_result

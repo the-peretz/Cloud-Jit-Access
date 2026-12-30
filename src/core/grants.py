@@ -38,8 +38,10 @@ from src.services.dynamo import (
     get_account,
     list_requests_by_status_newest_first,
     revoke_request_for_actor,
+    transition_request_status,
 )
 from src.services import lane_cleanup, lane_request_store
+from src.services.deprovision_identity import DEPROVISION_ACTOR, DEPROVISION_ACTOR_TYPE, DEPROVISION_SOURCE
 from src.services.grant_execution import execute_revoke_role
 from src.services.notifications import (
     build_access_ended_blocks,
@@ -121,6 +123,40 @@ def emit_access_ended(
         )
 
 
+def end_offboarded_grant(request_id: str, *, client) -> bool:
+    """Remove the access of a request whose approval was refused because its requester was offboarded.
+
+    Uses the ordinary revoke path. False, with operators alerted, when the access may still be live.
+    """
+    try:
+        current = get_grant(request_id)
+        if current.status == "processing":
+            # The provider call has happened; make the row revocable before removing the access.
+            transition_request_status(request_id, expected_statuses=("processing",), status="granted")
+        revoke(
+            request_id,
+            DEPROVISION_ACTOR,
+            DEPROVISION_SOURCE,
+            client=client,
+            reason="access de-provisioned in the identity provider during approval",
+            actor_type=DEPROVISION_ACTOR_TYPE,
+        )
+        return True
+    except Exception as error:
+        if isinstance(error, InvalidState) and error.current_status in ("revoked", "expired"):
+            return True
+        logger.error(
+            "Could not remove the access of an offboarded requester (request_id=%s, exception_class=%s)",
+            request_id,
+            type(error).__name__,
+        )
+        try:
+            notify_reconciliation_operators(client, reason="scim_deprovision_failed")
+        except Exception as notify_error:
+            logger.error("Could not alert operators (exception_class=%s)", type(notify_error).__name__)
+        return False
+
+
 def list_active_grants(
     *,
     requester_scope: str | None = None,
@@ -129,6 +165,7 @@ def list_active_grants(
     account_id: str | None = None,
     limit: int = 100,
     start_key: dict | None = None,
+    statuses: tuple[str, ...] = ACTIVE_GRANT_STATUSES,
 ) -> tuple[list, dict | None]:
     """Return one page of grants that may still confer live cloud access.
 
@@ -199,7 +236,7 @@ def list_active_grants(
     wanted_filter = normalize_requester_filter(requester_filter)
     wanted_account = normalize_account_filter(account_id)
 
-    statuses = list(ACTIVE_GRANT_STATUSES)
+    statuses = list(statuses)
     resume_key = None
     if start_key is not None:
         resume_status = start_key.get("status")

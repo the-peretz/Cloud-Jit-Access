@@ -234,6 +234,10 @@ DEPROVISION_REASONS = frozenset({"group_membership_removed", "deactivated", "del
 #: Reasons that mean "this person is gone" -- revoke everything.
 OFFBOARDING_REASONS = frozenset({"deactivated", "deleted"})
 
+#: The order a request moves through the active states. Read in this order, a row that advances while the
+#: sweep runs is still ahead of it.
+SWEEP_STATUS_ORDER = ("grant_pending", "granted", "finalizing", "approved")
+
 #: Runaway guard on the cursor walk. NOT a page budget the sweep is expected to
 #: hit: at 100 rows read per status per page this is far beyond any real user's
 #: grant count, so reaching it means the cursor never went ``None`` (an upstream
@@ -744,20 +748,6 @@ def process_scim_deprovision(
                 )
                 result["github_team_cleanup_failed"] = True
 
-    for address in addresses:
-        _sweep_grants(
-            address,
-            user_scim_id=user_scim_id,
-            client=client,
-            revoke_everything=revoke_everything,
-            email=email,
-            revoke_reason=revoke_reason,
-            result=result,
-            followup_target_arn=followup_target_arn,
-            in_revoke_worker=in_revoke_worker,
-            deadline_ms=deadline_ms,
-        )
-
     if revoke_everything:
         # The Oracle Cloud reads live in lane_deprovision, not here: this module is part of the boundary's env-pin
         # walk (it only enqueues there), and a dynamo reader called from it would pin public tables on the boundary.
@@ -780,6 +770,23 @@ def process_scim_deprovision(
             ):
                 result["truncated"] = True
                 _alert_operators(client)
+
+    for address in addresses:
+        _sweep_grants(
+            address,
+            user_scim_id=user_scim_id,
+            client=client,
+            revoke_everything=revoke_everything,
+            email=email,
+            revoke_reason=revoke_reason,
+            result=result,
+            followup_target_arn=followup_target_arn,
+            in_revoke_worker=in_revoke_worker,
+            deadline_ms=deadline_ms,
+        )
+
+    if revoke_everything:
+        for address in addresses:
             lane_deprovision.schedule_second_pass_if_configured(
                 address, deprovisioned_at, client=client, target_arn=followup_target_arn
             )
@@ -894,6 +901,7 @@ def _sweep_grants(
                 # the security invariant in list_active_grants's docstring.
                 requester_scope=address,
                 start_key=start_key,
+                statuses=SWEEP_STATUS_ORDER,
             )
         except Exception as error:
             # Report rather than raise: the grants already revoked on earlier

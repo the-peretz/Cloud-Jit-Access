@@ -27,6 +27,7 @@ from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
 
 from src.config import get_table_name
+from src.core.errors import OffboardedSinceApproval
 from src.core.lanes import lane_timing
 from src.core.oci import marker_key
 from src.models.request import AccessRequest
@@ -152,6 +153,44 @@ def _marker_check(user_email: str, request_created_at: str) -> dict:
             "ExpressionAttributeValues": _wire({":created_at": request_created_at}),
         }
     }
+
+
+def update_request_unless_offboarded(request_id: str, **update) -> bool:
+    """``UpdateItem`` on one request row, refused when its requester was offboarded after the approval started.
+
+    ``update`` holds ``update_item``'s expression arguments. False when the row's own condition fails. Raises
+    :class:`OffboardedSinceApproval` when only the de-provision marker refuses. The approval started at
+    ``grant_started_at``, or at ``created_at`` for a row without it.
+    """
+    row = dynamo.get_access_request(request_id, consistent=True)
+    if row is None:
+        return False
+    started = None
+    for value in (row.grant_started_at, row.created_at):
+        try:
+            started = _utc_isoformat(value, "approval start")
+            break
+        except ValueError:
+            continue
+    item = {
+        "TableName": get_table_name("access_requests"),
+        "Key": _request_key(request_id),
+        **update,
+        "ExpressionAttributeValues": _wire(update["ExpressionAttributeValues"]),
+    }
+    transaction = [{"Update": item}]
+    if started is not None and marker_key(row.user_email or ""):
+        transaction.append(_marker_check(row.user_email, started))
+    try:
+        _get_client().transact_write_items(TransactItems=transaction)
+        return True
+    except ClientError as error:
+        if not is_condition_refusal(error):
+            raise
+        reasons = error.response.get("CancellationReasons") or []
+        if _marker_item_refused(error) and reasons[0].get("Code") != _CONDITION_FAILED:
+            raise OffboardedSinceApproval(f"{request_id}: the requester was offboarded") from error
+        return False
 
 
 def classify_stamp_refusal(

@@ -832,7 +832,10 @@ def _sweep_by_address(payload, grants_by_address):
         patch.object(
             scim_deprovision,
             "list_active_grants",
-            side_effect=lambda *, requester_scope, start_key: (grants_by_address.get(requester_scope, []), None),
+            side_effect=lambda *, requester_scope, start_key, statuses: (
+                grants_by_address.get(requester_scope, []),
+                None,
+            ),
         ),
         patch.object(scim_deprovision, "revoke", side_effect=lambda request_id, *a, **k: revoked.append(request_id)),
         patch.object(scim_deprovision, "revoke_oauth_tokens_for_email", side_effect=lambda e: tokens.append(e) or 0),
@@ -911,3 +914,30 @@ class TestOffboardingAfterAChangeOfAddress:
             revoked, tokens = _sweep_by_address(payload, BOTH)
             assert "req-old" not in revoked
             assert OLD not in tokens
+
+
+def test_the_sweep_reads_states_in_the_order_requests_move_through_them():
+    """A request advancing while the sweep runs is still ahead of it, including one not yet granted."""
+    reads = []
+
+    def listing(*, requester_scope, start_key, statuses):
+        reads.extend(statuses)
+        return [], None
+
+    with (
+        patch.object(scim_deprovision, "list_active_grants", side_effect=listing),
+        patch.object(
+            scim_deprovision.lane_deprovision,
+            "sweep_processing_rows",
+            side_effect=lambda *a, **k: reads.append("processing") or False,
+        ),
+        patch.object(scim_deprovision, "revoke_oauth_tokens_for_email", return_value=0),
+        patch.object(scim_deprovision.lane_request_store, "put_deprovision_marker"),
+        patch.object(scim_deprovision, "_end_sessions"),
+    ):
+        scim_deprovision.process_scim_deprovision(
+            {"action": "scim_deprovision", "email": "a@example.com", "user_scim_id": "u-1", "reason": "deactivated"},
+            client=MagicMock(),
+        )
+
+    assert reads == ["processing", "grant_pending", "granted", "finalizing", "approved"]

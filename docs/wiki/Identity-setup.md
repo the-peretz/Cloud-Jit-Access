@@ -43,6 +43,8 @@ A directory may send profile changes as PUT or PATCH. PATCH applies userName, em
 
 When a person's address changes, their sessions under the old address end and they sign in again. The directory row keeps up to 20 earlier addresses. Deactivation, deletion and group removal cover access recorded under any of them, except an address which another directory user now holds. Addresses changed before this version were not recorded: review that person's grants by hand.
 
+If a person is deactivated or deleted while their request is being approved, the approval does not complete: the access is removed again and the request shows as revoked. If the removal fails, operators are alerted and it is retried or left for manual revocation. A person who is reactivated can be approved as before.
+
 For rotation, mint a replacement token, update the connector, verify a successful push and revoke the old token. **View provisioning events** opens the audit log with the SCIM actor filter. Do not paste tokens into issues or screenshots.
 
 ## Recovery and retention

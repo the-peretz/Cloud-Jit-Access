@@ -83,6 +83,7 @@ def e2e(aws_gov_flag_state, monkeypatch):
         _make_table(ddb, "aws_gov_users", "email")
         _make_table(ddb, "grant_tombstones", "request_id")
         _make_table(ddb, "audit_log", "date")
+        _make_table(ddb, "deprovision_markers", "email")
         dynamo.reset_dynamodb()
 
         now = datetime(2026, 9, 28, 10, 0, tzinfo=timezone.utc)
@@ -551,3 +552,80 @@ def test_lost_create_reclaim_then_reenable_finishes_with_original_schedule(e2e, 
     assert len(e2e["schedules"]) == 1
     assert e2e["cancelled"] == []
     e2e["stubber"].assert_no_pending_responses()
+
+
+def _offboard_requester(at):
+    from src.services import lane_request_store
+
+    lane_request_store.put_deprovision_marker("requester@example.com", deprovisioned_at=at.isoformat())
+
+
+def _offboard_during_provider_call(e2e, monkeypatch):
+    from src.services import grant_execution
+
+    invoke = grant_execution.invoke_grant_worker
+
+    def invoke_then_offboard(*args, **kwargs):
+        result = invoke(*args, **kwargs)
+        _offboard_requester(e2e["now"]["value"] + timedelta(seconds=1))
+        return result
+
+    monkeypatch.setattr(grant_execution, "invoke_grant_worker", invoke_then_offboard)
+
+
+def test_offboarding_during_the_provider_call_removes_the_access(e2e, monkeypatch):
+    from src.core import grants
+
+    removals = []
+    monkeypatch.setattr(
+        grants,
+        "execute_revoke_role",
+        lambda _provider, request, *_a, **_k: removals.append(request) or {"success": True},
+    )
+    _offboard_during_provider_call(e2e, monkeypatch)
+    _expect_create(e2e["stubber"])
+    _approve(e2e)
+
+    assert len(removals) == 1
+    assert _row(e2e).status == "revoked"
+    assert "removed from the directory" in e2e["presenter"].actor_messages[-1][1]
+
+
+def test_a_failed_removal_leaves_the_request_revocable_and_alerts(e2e, monkeypatch):
+    from src.core import grants
+
+    alerts = []
+    monkeypatch.setattr(grants, "execute_revoke_role", lambda *_a, **_k: {"success": False, "error": "down"})
+    monkeypatch.setattr(grants, "notify_reconciliation_operators", lambda client, **kw: alerts.append(kw))
+    _offboard_during_provider_call(e2e, monkeypatch)
+    _expect_create(e2e["stubber"])
+    _approve(e2e)
+
+    assert _row(e2e).status == "granted"
+    assert alerts == [{"reason": "scim_deprovision_failed"}]
+    assert "failed" in e2e["presenter"].actor_messages[-1][1]
+
+
+def test_offboarding_before_finalization_is_not_approved(e2e, monkeypatch):
+    from src.core import grants
+
+    monkeypatch.setattr(grants, "execute_revoke_role", lambda *_a, **_k: {"success": True})
+    claim = approvals.claim_request_finalization
+
+    def claim_then_offboard(*args, **kwargs):
+        _offboard_requester(e2e["now"]["value"] + timedelta(seconds=1))
+        return claim(*args, **kwargs)
+
+    monkeypatch.setattr(approvals, "claim_request_finalization", claim_then_offboard)
+    _expect_create(e2e["stubber"])
+    _approve(e2e)
+
+    assert _row(e2e).status == "revoked"
+
+
+def test_an_earlier_offboarding_does_not_block_a_later_approval(e2e):
+    _offboard_requester(e2e["now"]["value"] - timedelta(minutes=5))
+    _expect_create(e2e["stubber"])
+    _approve(e2e)
+
+    assert _row(e2e).status == "approved"

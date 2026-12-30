@@ -2181,19 +2181,29 @@ def transition_request_status(
     if removals:
         update_expression += " REMOVE " + ", ".join(removals)
 
+    write = {
+        "UpdateExpression": update_expression,
+        "ConditionExpression": condition_expression,
+        "ExpressionAttributeValues": values,
+        "ExpressionAttributeNames": names,
+    }
+    if status == "approved" and set(expected_statuses) == {"finalizing"}:
+        return _update_request_unless_offboarded(request_id, write)
     try:
-        _get_dynamodb().Table(get_table_name("access_requests")).update_item(
-            Key={"request_id": request_id},
-            UpdateExpression=update_expression,
-            ConditionExpression=condition_expression,
-            ExpressionAttributeValues=values,
-            ExpressionAttributeNames=names,
-        )
+        _get_dynamodb().Table(get_table_name("access_requests")).update_item(Key={"request_id": request_id}, **write)
         return True
     except ClientError as error:
         if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
             return False
         raise
+
+
+def _update_request_unless_offboarded(request_id: str, write: dict) -> bool:
+    """The write that finishes a grant, checked against the de-provision marker in one transaction."""
+    # Function-local: lane_request_store imports this module.
+    from src.services import lane_request_store
+
+    return lane_request_store.update_request_unless_offboarded(request_id, **write)
 
 
 # --- Agent-session decision transitions (Task 6: src/core/agent_grants.py) -
@@ -2674,6 +2684,16 @@ def _transition_provider_request(
         clear_schedule=clear_schedule,
         denial_reason=denial_reason,
     )
+    if status == "granted":
+        return _update_request_unless_offboarded(
+            request_id,
+            {
+                "UpdateExpression": parts.update_expression,
+                "ConditionExpression": parts.condition,
+                "ExpressionAttributeNames": {"#status": "status"},
+                "ExpressionAttributeValues": parts.values,
+            },
+        )
     try:
         _get_dynamodb().Table(get_table_name("access_requests")).update_item(
             Key={"request_id": request_id},
