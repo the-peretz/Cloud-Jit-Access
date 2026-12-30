@@ -25,8 +25,9 @@ REQUIRED = "required"
 DECLINED = "declined"
 _UNCHECKED = (REQUIRED, DECLINED)
 ALREADY_ASSIGNED = (
-    "This role is already assigned on this account outside this platform, so nothing was granted or changed. "
-    "Ask the access team to remove the existing assignment if this access should be temporary."
+    "This role is already assigned on this account, so nothing was granted or changed. It may come from outside "
+    "this platform, or from a permanent or not-yet-removed earlier grant. Ask the access team to check the "
+    "existing assignment."
 )
 CHECK_FAILED = "Could not check for an existing assignment, so nothing was granted. Retry approval or deny."
 REFUSALS = frozenset({ALREADY_ASSIGNED, CHECK_FAILED})

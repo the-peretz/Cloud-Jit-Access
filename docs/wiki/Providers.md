@@ -22,7 +22,7 @@ On AWS, GovCloud, Tencent and Alibaba, directory users are matched to the reques
 
 ### Existing direct assignments
 
-AWS, GovCloud, Tencent and Alibaba keep one assignment per user, account and role. A request is refused if the requester already holds that assignment and no other request on this platform accounts for it, so that expiry never removes access the platform did not grant. To move standing access to temporary access, remove the direct assignment first.
+AWS, GovCloud, Tencent and Alibaba keep one assignment per user, account and role. A request is refused if the requester already holds that assignment and no other request on this platform accounts for it, so that expiry never removes access the platform did not grant. The existing assignment may come from outside the platform, or from a permanent or not-yet-removed earlier grant here. To move standing access to temporary access, remove that assignment first.
 
 The lookup runs before the first grant attempt. If it cannot run, nothing is granted and the approval can be retried. The provider identity therefore needs `sso:ListAccountAssignments` on the AWS and GovCloud organization roles, `organization:ListRoleAssignments` for Tencent and `cloudsso:ListAccessAssignments` for Alibaba. Add these before upgrading.
 
