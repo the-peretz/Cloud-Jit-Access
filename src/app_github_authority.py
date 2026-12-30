@@ -734,7 +734,7 @@ def _dispatch_body(intent_id, *, store, pending_store, owner, now):
     from src.github_jit.inputs import load_policy_inputs
     from src.github_jit.org_config import parse_organizations
     from src.github_jit.policy import PolicyBlocked
-    from src.github_jit.reconcile import assert_cleanup_healthy
+    from src.github_jit.cleanup_gate import assert_cleanup_healthy
     from src.github_jit.signing import GRANT_ACTION, GRANT_AUDIENCE
     from src.github_jit.target_kinds import TEAM
     from src.github_jit.team_models import kind_of_intent

@@ -666,7 +666,7 @@ _LATE = timedelta(minutes=31)
 )
 def test_admission_stops_only_when_several_removals_are_stalled(entitlements, overdue, stalled):  # noqa: F811
     from src.github_jit.policy import PolicyBlocked
-    from src.github_jit.reconcile import assert_cleanup_healthy
+    from src.github_jit.cleanup_gate import assert_cleanup_healthy
 
     for repository, late_by in enumerate(overdue, start=1):
         _overdue_grant(entitlements, repository, late_by=late_by)
@@ -687,7 +687,7 @@ _OLD = timedelta(hours=25)
 
 def test_three_removals_failing_at_once_pause_new_grants(entitlements):  # noqa: F811
     from src.github_jit.policy import PolicyBlocked
-    from src.github_jit.reconcile import assert_cleanup_healthy
+    from src.github_jit.cleanup_gate import assert_cleanup_healthy
 
     for repository in (1, 2, 3):
         _overdue_grant(entitlements, repository, late_by=_LATE, held_for_review=True)
@@ -710,7 +710,7 @@ def test_three_removals_failing_at_once_pause_new_grants(entitlements):  # noqa:
     ],
 )
 def test_only_old_held_removals_stop_counting(entitlements, late_by, held, stalled):  # noqa: F811
-    from src.github_jit.reconcile import assert_cleanup_healthy
+    from src.github_jit.cleanup_gate import assert_cleanup_healthy
 
     for repository in (1, 2, 3):
         _overdue_grant(entitlements, repository, late_by=late_by, held_for_review=held)
@@ -799,7 +799,7 @@ def test_refusal_pages_that_cannot_be_delivered_do_not_stop_admission(entitlemen
 def test_a_stalled_entitlement_still_refuses_its_own_grants(entitlements):  # noqa: F811
     from src.github_jit.entitlement_store import ExpiredWorkUndrained
     from src.github_jit.models import OperationLifecycleState
-    from src.github_jit.reconcile import assert_cleanup_healthy
+    from src.github_jit.cleanup_gate import assert_cleanup_healthy
 
     key = _overdue_grant(entitlements, 1, late_by=_LATE)
     _sweep(entitlements, _Recorder())
@@ -812,7 +812,7 @@ def test_a_stalled_entitlement_still_refuses_its_own_grants(entitlements):  # no
 
 
 def test_a_status_row_without_a_stalled_count_does_not_stop_admission(entitlements):  # noqa: F811
-    from src.github_jit.reconcile import assert_cleanup_healthy
+    from src.github_jit.cleanup_gate import assert_cleanup_healthy
 
     entitlements._table.put_item(
         Item={"pk": "CLEANUP#status", "sk": "STATUS", "overdue_count": 5, "last_sweep_at": NOW.isoformat()}
@@ -828,7 +828,7 @@ def test_admission_is_allowed_when_cleanup_is_healthy(entitlements, dynamodb):  
     A gate that refused unconditionally would pass every refusal test in this
     file and block the entire feature in production.
     """
-    from src.github_jit.reconcile import assert_cleanup_healthy
+    from src.github_jit.cleanup_gate import assert_cleanup_healthy
 
     _sweep(entitlements, _Recorder())
 
@@ -847,7 +847,7 @@ def test_admission_is_refused_when_the_sweep_has_STOPPED_RUNNING(entitlements, d
     throttle) does not stop the feature, while a genuinely dead sweep does.
     """
     from src.github_jit.policy import PolicyBlocked
-    from src.github_jit.reconcile import assert_cleanup_healthy
+    from src.github_jit.cleanup_gate import assert_cleanup_healthy
 
     _sweep(entitlements, _Recorder())
 
@@ -863,7 +863,7 @@ def test_admission_is_refused_when_no_sweep_has_EVER_run(entitlements, dynamodb)
     about the cleanup backlog, and design section 7 makes uncertainty deny
     rather than admit."""
     from src.github_jit.policy import PolicyBlocked
-    from src.github_jit.reconcile import assert_cleanup_healthy
+    from src.github_jit.cleanup_gate import assert_cleanup_healthy
 
     with pytest.raises(PolicyBlocked) as refusal:
         assert_cleanup_healthy(entitlements, now=NOW)
