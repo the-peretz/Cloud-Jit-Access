@@ -4818,6 +4818,33 @@ def batch_get_scim_group_ids(scim_ids) -> set[str]:
     return found
 
 
+def batch_get_scim_user_items(scim_ids) -> dict[str, dict]:
+    """``{scim_id: row}`` for the ids which name a user row, by key (consistent, chunks of 100).
+
+    Keys still unprocessed after five retries RAISE: a user who was merely not read must not look unknown.
+    """
+    wanted = sorted({i for i in scim_ids if isinstance(i, str) and i and not i.startswith(SCIM_TOMBSTONE_PREFIX)})
+    if not wanted:
+        return {}
+    table_name = get_table_name("scim_users")
+    resource = _get_dynamodb()
+    found: dict[str, dict] = {}
+    for start in range(0, len(wanted), _BATCH_GET_MAX_KEYS):
+        keys = [{"scim_id": i} for i in wanted[start : start + _BATCH_GET_MAX_KEYS]]
+        pending = {table_name: {"Keys": keys, "ConsistentRead": True}}
+        for attempt in range(_BATCH_GET_RETRIES + 1):
+            response = resource.batch_get_item(RequestItems=pending)
+            found.update((item["scim_id"], item) for item in response.get("Responses", {}).get(table_name, []))
+            pending = response.get("UnprocessedKeys") or {}
+            if not pending:
+                break
+            if attempt < _BATCH_GET_RETRIES:
+                time.sleep(_BATCH_GET_BACKOFF_SECONDS * 2**attempt)
+        else:
+            raise RuntimeError("scim user lookup incomplete")
+    return found
+
+
 def update_scim_group_member_ids(scim_id: str, member_ids: list, updated_at: str, *, expected: Optional[list]) -> bool:
     """Replace the AUTHORITATIVE member_ids list on one group row, only if it still equals ``expected``.
 

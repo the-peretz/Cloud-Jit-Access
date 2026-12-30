@@ -496,6 +496,24 @@ resource "aws_iam_role_policy" "slack_boundary_exec" {
   })
 }
 
+# The SCIM group routes read the named members by key (dynamo.batch_get_scim_user_items). A STANDALONE policy with
+# one statement, never a widened one (scripts/plan_policy.py counts widening as removal).
+resource "aws_iam_role_policy" "slack_boundary_scim_users_batch_get" {
+  name = "${var.project_name}-slack-boundary-scim-users-batch-get-policy"
+  role = aws_iam_role.slack_boundary_exec.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:BatchGetItem"]
+        Resource = aws_dynamodb_table.scim_users.arn
+      },
+    ]
+  })
+}
+
 # AWS sandbox lease table (Plan 2). Read-only: the sandbox gate does consistent GetItem reads of the
 # account pointer and the lease it names. A STANDALONE policy resource, never a widened statement
 # (scripts/plan_policy.py counts widening as removal). Nothing here may write the table.

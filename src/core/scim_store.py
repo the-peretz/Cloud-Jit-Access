@@ -43,6 +43,11 @@ def get_user_record(scim_id: str) -> dict | None:
     return dynamo.get_scim_user_item(scim_id)
 
 
+def get_user_records(scim_ids) -> dict[str, dict]:
+    """User rows by primary key, keyed by ``scim_id``; unknown ids are absent."""
+    return dynamo.batch_get_scim_user_items(scim_ids)
+
+
 def get_user_record_by_email(email: str) -> dict | None:
     """One user row via the ``email-index`` GSI (a Query, never a Scan)."""
     return dynamo.query_scim_user_item_by_email(email)

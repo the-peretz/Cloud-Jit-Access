@@ -296,6 +296,11 @@ def get_user(scim_id: str) -> dict | None:
     return _scim_store_core.get_user_record(scim_id)
 
 
+def get_users(scim_ids) -> dict[str, dict]:
+    """``{scim_id: row}`` for those of ``scim_ids`` which have a user row, read in batches."""
+    return _scim_store_core.get_user_records(scim_ids)
+
+
 def get_user_by_email(email: str) -> dict | None:
     """One user by email, via the ``email-index`` GSI. Case-insensitive.
 
