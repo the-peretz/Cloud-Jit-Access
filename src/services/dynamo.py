@@ -384,8 +384,13 @@ def _submission_payload_matches(
     stored: AccessRequest,
     expected: AccessRequest,
 ) -> bool:
+    fields = _SUBMISSION_IMMUTABLE_FIELDS
+    if expected.requester_address and stored.requester_address == expected.requester_address:
+        # A request named by address: the address says who asked, and the Slack account found for it can change
+        # between a failed submission and its retry.
+        fields = tuple(field_name for field_name in fields if field_name != "slack_user_id")
     return stored.request_id == expected.request_id and all(
-        getattr(stored, field_name) == getattr(expected, field_name) for field_name in _SUBMISSION_IMMUTABLE_FIELDS
+        getattr(stored, field_name) == getattr(expected, field_name) for field_name in fields
     )
 
 

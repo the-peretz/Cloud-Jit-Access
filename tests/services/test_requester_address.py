@@ -159,3 +159,73 @@ def test_only_requests_named_by_address_record_it(given_id, expected):
             )
 
     assert begin.call_args.kwargs["requester_address"] == expected
+
+
+@pytest.fixture
+def requests_table(monkeypatch):
+    with mock_aws():
+        resource = boto3.resource("dynamodb", region_name="us-east-1")
+        table = resource.create_table(
+            TableName="requests",
+            KeySchema=[{"AttributeName": "request_id", "KeyType": "HASH"}],
+            AttributeDefinitions=[{"AttributeName": "request_id", "AttributeType": "S"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        monkeypatch.setattr(dynamo, "_get_dynamodb", lambda: resource)
+        monkeypatch.setattr(dynamo, "get_table_name", lambda _name: "requests")
+        yield table
+
+
+def test_a_submission_that_failed_after_the_new_match_can_be_retried_with_the_same_key(requests_table):
+    cache = {ADDRESS: "U_OLD"}
+
+    def submit():
+        core_requests.create_request(
+            requester_email=ADDRESS,
+            provider="aws",
+            account_id="111",
+            role="ReadOnly",
+            justification="j",
+            source="api",
+            idempotency_token="t-1",
+            client=_slack(),
+        )
+
+    with (
+        patch.object(core_requests, "require_provider_enabled"),
+        patch.object(core_requests, "check_eligibility"),
+        patch.object(core_requests, "require_sandbox_access_allowed"),
+        patch.object(core_requests, "pending_request_for_account", return_value=None),
+        patch.object(core_requests, "recent_identical_request", return_value=None),
+        patch.object(slack_identity, "get_cached_slack_user_id", side_effect=cache.get),
+        patch.object(slack_identity, "put_cached_slack_user_id", side_effect=cache.__setitem__),
+        patch.object(submission_delivery, "get_account", return_value={"account_id": "111", "account_name": "A"}),
+        patch.object(submission_delivery, "validate_role_policy", return_value={}),
+        patch.object(submission_delivery, "check_eligibility", side_effect=RuntimeError("table unavailable")),
+    ):
+        for _attempt in range(2):
+            with pytest.raises(RuntimeError, match="table unavailable"):
+                submit()
+
+    assert cache[ADDRESS] == "U_NEW"
+    assert len(requests_table.scan()["Items"]) == 1
+
+
+@pytest.mark.parametrize(
+    "stored_address, change",
+    [
+        (ADDRESS, {"requester_address": "kim@acme.example"}),
+        (ADDRESS, {"justification": "other"}),
+        (None, {}),
+    ],
+    ids=["another-address", "another-justification", "named-by-account"],
+)
+def test_a_different_submission_under_the_same_key_is_still_refused(requests_table, stored_address, change):
+    dynamo.create_or_get_submission_request(_provisional(address=stored_address))
+    other = _provisional(address=stored_address)
+    other.slack_user_id = "U_NEW"
+    for name, value in change.items():
+        setattr(other, name, value)
+
+    with pytest.raises(ValueError, match="does not match immutable submission payload"):
+        dynamo.create_or_get_submission_request(other)
