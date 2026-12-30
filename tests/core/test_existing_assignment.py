@@ -182,7 +182,7 @@ def test_approval_records_the_refusal_and_cancels_the_schedule(platform):
 def test_approving_an_already_assigned_role_fails_the_request_and_removes_the_schedule(monkeypatch):
     from src.handlers.actions import handle_approve_lazy
 
-    monkeypatch.setenv("FLAG_GRANT_KEEP_SCHEDULE_ON_DECLINE", "true")
+    monkeypatch.setenv("FLAG_GRANTS_KEEP_SCHEDULE_ON_DECLINE", "true")
     current = _request(provider="alicloud", check=None, status="pending")
     provider = _provider()
     provider.prepare_role_assignment.return_value = {"success": True, **SNAPSHOT}

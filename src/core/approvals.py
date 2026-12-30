@@ -2194,7 +2194,10 @@ def approve(
         lane_refusal = refusal in LANE_DEFINITE_FAILURES and is_lane_provider(request.cloud_provider)
         # Refused before the create call: there is nothing for the schedule to remove, and it must not fire.
         existing_refusal = refusal if refusal in direct_assignment.REFUSALS else None
-        keep_schedule = existing_refusal is None and failure_keeps_schedule(request)
+        # A first attempt that found another person's account added nothing, and the scheduled removal would be
+        # by the same account name: it must not fire. A reclaimed attempt keeps it, as the earlier one may have added.
+        other_account = lane_refusal and refusal == "lane_user_email_mismatch" and not reclaiming_processing
+        keep_schedule = existing_refusal is None and not other_account and failure_keeps_schedule(request)
         failed = _record_provider_failure(
             request_id,
             approver_id,
