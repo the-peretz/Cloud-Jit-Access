@@ -27,7 +27,7 @@ from src.core.lanes import is_lane_provider, lane_alert_names, lane_display_name
 from src.core.oci import marker_key
 from src.core.processing_lease import PROCESSING_LEASE_SECONDS, processing_lease_is_live
 from src.core.provider_catalog import get as get_catalog_entry, permission_config_key
-from src.core.scim_store import earlier_ownership
+from src.core.scim_store import current_ownership, earlier_ownership
 from src.services import dynamo, lane_cleanup
 from src.services.deprovision_identity import DEPROVISION_ACTOR, DEPROVISION_ACTOR_TYPE, DEPROVISION_SOURCE
 from src.services.lane_cleanup import SCHEDULE_NAME_LIMIT
@@ -179,7 +179,8 @@ def schedule_second_pass_if_configured(
     """Schedule one delayed second pass per configured lane. A failure alerts and never raises.
 
     ``ownership`` (``user_scim_id``, ``previous_emails``) marks ``email`` as an earlier address, so the pass
-    applies the same ownership periods as the first one.
+    applies the same ownership periods as the first one. With ``held_since`` it is the current address,
+    which somebody else held before.
     """
     for provider_id in lane_provider_ids():
         try:
@@ -239,7 +240,11 @@ def process_lane_deprovision_second_pass(
     result = {"revoked": 0, "skipped": 0, "failed": 0, "truncated": False}
     wanted = email.strip().casefold()
     history = None
-    if "previous_emails" in event:
+    if "held_since" in event:
+        history = current_ownership(
+            event.get("user_scim_id"), email, event.get("previous_emails"), lambda: event["held_since"]
+        )
+    elif "previous_emails" in event:
         histories = earlier_ownership(event.get("user_scim_id"), None, event.get("previous_emails"))
         history = next((found for found in histories if found.address == email.strip().lower()), None)
         if history is None:

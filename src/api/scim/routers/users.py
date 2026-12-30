@@ -198,7 +198,7 @@ def _audit(action: str, principal, *, scim_id: str, details: dict | None = None)
 
 
 def _enqueue_deprovision(
-    scim_id: str, *, reason: str, email: str | None, previous_emails=None, unclear_keys=None
+    scim_id: str, *, reason: str, email: str | None, previous_emails=None, unclear_keys=None, held_since=None
 ) -> None:
     """Fire the async sweep. NEVER propagates -- see decision 3 in the module
     docstring. The response the IdP sees is already decided by this point."""
@@ -206,6 +206,8 @@ def _enqueue_deprovision(
         extra = {"previous_emails": previous_emails} if previous_emails else {}
         if unclear_keys:
             extra["unclear_keys"] = unclear_keys
+        if held_since:
+            extra["held_since"] = held_since
         enqueue_scim_deprovision(scim_id, reason=reason, email=email, **extra)
     except Exception:
         # Keep exception details and directory identifiers out of the alarm.
@@ -237,10 +239,10 @@ def _offboard_keys(request: Request, *, reason: str, email: str | None, **period
         )
 
 
-def _earlier_ownership(row: dict, *, reason: str) -> list:
-    """``store.earlier_ownership``, never raising: a failed read logs the lost token."""
+def _address_ownership(row: dict, *, reason: str) -> tuple:
+    """``(current, earlier)`` address histories, never raising: a failed read logs the lost token."""
     try:
-        return store.earlier_ownership(row)
+        return store.current_ownership(row), store.earlier_ownership(row)
     except Exception:
         logger.error(
             "%s stage=previous_addresses reason=%s; earlier addresses were not checked; "
@@ -249,7 +251,7 @@ def _earlier_ownership(row: dict, *, reason: str) -> list:
             reason,
             extra=ALARM_TOKEN_EXTRA,
         )
-        return []
+        return None, []
 
 
 def _offboard(request: Request, row: dict, *, reason: str) -> None:
@@ -258,12 +260,15 @@ def _offboard(request: Request, row: dict, *, reason: str) -> None:
     Keys go first so authentication dies before the slower sweep. A failed (or
     missing) key hook is logged with the lost-event token and the sweep still runs.
     Keys are held under the address they were created with, so earlier ones are
-    covered too, within the time this person held them.
+    covered too, within the time this person held them. So is the current one when
+    somebody else held it before.
     """
     unclear: list[str] = []
-    for history in _earlier_ownership(row, reason=reason):
+    current, earlier = _address_ownership(row, reason=reason)
+    for history in earlier:
         _offboard_keys(request, reason=reason, email=history.address, covers=history.covers, unclear=unclear)
-    _offboard_keys(request, reason=reason, email=row.get("email"))
+    period = {} if current is None else {"covers": current.covers, "unclear": unclear}
+    _offboard_keys(request, reason=reason, email=row.get("email"), **period)
     # The worker reads who else held the earlier addresses again, and reports what is left.
     _enqueue_deprovision(
         row["scim_id"],
@@ -271,6 +276,8 @@ def _offboard(request: Request, row: dict, *, reason: str) -> None:
         email=row.get("email"),
         previous_emails=row.get("previous_emails"),
         unclear_keys=unclear,
+        # A deleted row is gone by the time the worker runs.
+        held_since=row.get("email_since") if current is None else current.held_since,
     )
 
 
@@ -468,7 +475,7 @@ def delete_user(scim_id: str, request: Request, principal=Depends(require_scim_p
     # inactive" to the API-key mint check, not as "absent". Best effort; never
     # fails the IdP's response.
     # An earlier address is marked only if no other user holds or held it.
-    unshared = [h.address for h in _earlier_ownership(existing, reason="deleted") if not h.shared]
+    unshared = [h.address for h in _address_ownership(existing, reason="deleted")[1] if not h.shared]
     for address in [email, *unshared]:
         try:
             store.write_user_tombstone(address)

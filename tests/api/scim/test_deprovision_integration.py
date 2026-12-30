@@ -948,6 +948,7 @@ def test_the_sweep_reads_states_in_the_order_requests_move_through_them():
         patch.object(scim_deprovision, "revoke_oauth_tokens_for_email", return_value=0),
         patch.object(scim_deprovision.lane_request_store, "put_deprovision_marker"),
         patch.object(scim_deprovision, "_end_sessions"),
+        patch.object(scim_deprovision, "current_ownership", return_value=None),
     ):
         scim_deprovision.process_scim_deprovision(
             {"action": "scim_deprovision", "email": "a@example.com", "user_scim_id": "u-1", "reason": "deactivated"},
@@ -1020,6 +1021,57 @@ class TestOtherHoldersAtOffboarding:
         assert github == teams == [NEW]
         (report,) = reports
         assert "request req-undated" in report and other in report
+
+
+class TestOffboardingSomebodyWhoTookOverAnAddress:
+    """The current address was another user's before: what that user created under it stays."""
+
+    def _take_over(self, client, *, renamed: bool):
+        previous = _create_user(client)
+        theirs = _grant("req-theirs")
+        _put_user(client, previous, "moved@acme.example")
+        if renamed:
+            user_id = _create_user(client, email=NEW)
+            _put_user(client, user_id, OLD)
+        else:
+            user_id = _create_user(client, email=OLD)
+        return user_id, theirs, _grant("req-mine")
+
+    @pytest.mark.parametrize("renamed", [False, True])
+    @pytest.mark.parametrize("deleted", [False, True])
+    def test_only_what_was_created_since_the_person_took_it_is_removed(self, client, lambda_invoke, renamed, deleted):
+        hook = MagicMock()
+        client.app.state.offboard_api_keys = hook
+        user_id, theirs, mine = self._take_over(client, renamed=renamed)
+        undated = _grant("req-undated")
+        undated.created_at = ""
+        if deleted:
+            client.delete(f"/scim/v2/Users/{user_id}", headers=AUTH)
+        else:
+            client.patch(f"/scim/v2/Users/{user_id}", json=_deactivate_patch(), headers=AUTH)
+
+        (keys,) = [c.kwargs for c in hook.call_args_list if c.args[0] == OLD]
+        assert keys["covers"](theirs.created_at) is False
+        assert keys["covers"](mine.created_at) is True
+        reports = []
+        with patch.object(
+            scim_deprovision.lane_deprovision, "post_ops_text", side_effect=lambda c, text: reports.append(text)
+        ):
+            revoked, _ = _sweep_by_address(_captured_payloads(lambda_invoke)[-1], {OLD: [theirs, mine, undated]})
+
+        assert revoked == ["req-mine"]
+        (report,) = reports
+        assert "request req-undated" in report and "req-theirs" not in report
+
+    def test_a_group_removal_leaves_the_earlier_holders_grants(self, client, lambda_invoke):
+        user_id, theirs, mine = self._take_over(client, renamed=False)
+        group_id = _create_group(client, members=[user_id])
+        client.patch(f"/scim/v2/Groups/{group_id}", json=_remove_member_patch(user_id), headers=AUTH)
+
+        with patch.object(scim_deprovision, "is_eligible", return_value=False):
+            revoked, _ = _sweep_by_address(_captured_payloads(lambda_invoke)[-1], {OLD: [theirs, mine]})
+
+        assert revoked == ["req-mine"]
 
 
 def test_a_closure_or_marker_dated_in_the_past_never_moves_a_later_one_back(monkeypatch):

@@ -31,6 +31,13 @@ EMAIL = "Alice@Example.com"
 SCIM_EVENT = {"action": "scim_deprovision", "user_scim_id": "u-1", "reason": "deactivated", "email": EMAIL}
 
 
+@pytest.fixture(autouse=True)
+def _no_other_directory_rows():
+    """The worker asks who else had the current address; these tests have no directory table."""
+    with patch("src.core.scim_store.list_user_records", return_value=[]):
+        yield
+
+
 def _item(**extra) -> dict:
     now = datetime.now(timezone.utc)
     item = {
@@ -704,3 +711,32 @@ def test_the_delayed_pass_takes_an_approval_which_began_before_and_was_claimed_a
     revoke, _, _, _ = _offboard_processing(sweep_stubs, [row], event)
 
     assert [c.args[0] for c in revoke.call_args_list] == ["r1"]
+
+
+def test_the_second_pass_leaves_what_an_earlier_holder_of_the_address_created():
+    now = datetime.now(timezone.utc)
+    email = "dana@acme.example"
+    held_since = (now - timedelta(hours=1)).isoformat()
+    previous_holder = {
+        "scim_id": "u-2",
+        "previous_emails": [{"address": email, "since": (now - timedelta(days=9)).isoformat(), "until": held_since}],
+    }
+    theirs = _request(request_id="theirs", user_email=email, created_at=(now - timedelta(days=1)).isoformat())
+    mine = _request(request_id="mine", user_email=email, created_at=(now - timedelta(minutes=30)).isoformat())
+    event = {
+        "provider": "oci",
+        "email": email,
+        "deprovisioned_at": now.isoformat(),
+        "user_scim_id": "u-1",
+        "previous_emails": None,
+        "held_since": held_since,
+    }
+    lane_deprovision = scim_deprovision.lane_deprovision
+    with (
+        patch("src.core.scim_store.list_user_records", return_value=[previous_holder]),
+        patch.object(lane_deprovision.lane_cleanup, "iter_lane_live_rows", return_value=([theirs, mine], True)),
+        patch.object(lane_deprovision, "revoke") as revoke,
+    ):
+        lane_deprovision.process_lane_deprovision_second_pass(event, client=MagicMock())
+
+    assert [c.args[0] for c in revoke.call_args_list] == ["mine"]

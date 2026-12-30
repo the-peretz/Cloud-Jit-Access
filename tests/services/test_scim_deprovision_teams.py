@@ -37,6 +37,13 @@ UNREADABLE = "github_jit.team_store.row_unreadable grant_id="
 _STATE_NAMES = {"#s": "state"}
 
 
+@pytest.fixture(autouse=True)
+def _no_other_directory_rows():
+    """The worker asks who else had the current address; these tests have no directory table."""
+    with patch("src.core.scim_store.list_user_records", return_value=[]):
+        yield
+
+
 def _snapshot(_store, *, organization_id):
     assert organization_id == ORGANIZATION
     people = (("dana@corp.example", "42"), ("malice-dana@corp.example", "99"), ("erin@corp.example", None))

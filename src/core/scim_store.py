@@ -88,17 +88,29 @@ def _instant(value) -> datetime | None:
     return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
 
 
+#: The ``until`` of the period of a person's current address.
+_STILL_HELD = datetime.max.replace(tzinfo=timezone.utc)
+
+
 @dataclass(frozen=True)
 class AddressHistory:
-    """What the directory knows about one earlier address of a person.
+    """What the directory knows about one address of a person which another row also has or had.
 
-    A period is ``(since, until)``. ``since`` is ``None`` when it was not recorded,
-    ``until`` is ``None`` for an address which is still held.
+    A period is ``(since, until)``. ``since`` is ``None`` when it was not recorded. In ``others``, ``until`` is
+    ``None`` for an address which is still held. ``current`` marks the address the person holds now, whose own
+    period comes last and does not end.
     """
 
     address: str
     periods: tuple  # this person's: (since, until)
     others: tuple  # other rows': (scim_id, since, until)
+    current: bool = False
+
+    @property
+    def held_since(self) -> str | None:
+        """When the person took up the current address, if known."""
+        since = self.periods[-1][0]
+        return None if since is None else since.isoformat()
 
     @property
     def shared(self) -> bool:
@@ -150,15 +162,9 @@ def _entries(row_or_entries) -> list[tuple[str, datetime | None, datetime]]:
     return found
 
 
-def earlier_ownership(scim_id: str, current: str | None, previous) -> list[AddressHistory]:
-    """One :class:`AddressHistory` per address in ``previous`` other than ``current``."""
-    mine: dict[str, list] = {}
-    for address, since, until in _entries(previous):
-        if address != _address(current):
-            mine.setdefault(address, []).append((since, until))
-    if not mine:
-        return []
-    others: dict[str, list] = {address: [] for address in mine}
+def _other_holders(scim_id: str, addresses) -> dict[str, list]:
+    """``(scim_id, since, until)`` of every other row which holds or held each of ``addresses``."""
+    others: dict[str, list] = {address: [] for address in addresses}
     for row in list_user_records():
         other_id = row.get("scim_id")
         if other_id == scim_id:
@@ -171,7 +177,40 @@ def earlier_ownership(scim_id: str, current: str | None, previous) -> list[Addre
         for address, since, until in _entries(row.get("previous_emails")):
             if address in others:
                 others[address].append((other_id, since or created, until))
+    return others
+
+
+def earlier_ownership(scim_id: str, current: str | None, previous) -> list[AddressHistory]:
+    """One :class:`AddressHistory` per address in ``previous`` other than ``current``."""
+    mine: dict[str, list] = {}
+    for address, since, until in _entries(previous):
+        if address != _address(current):
+            mine.setdefault(address, []).append((since, until))
+    if not mine:
+        return []
+    others = _other_holders(scim_id, mine)
     return [AddressHistory(address, tuple(periods), tuple(others[address])) for address, periods in mine.items()]
+
+
+def held_since(row: dict) -> str | None:
+    """When ``row`` took up its current address: a row never renamed has had it since it was created."""
+    return row.get("email_since") or row.get("created_at")
+
+
+def current_ownership(scim_id: str, current: str | None, previous, since) -> AddressHistory | None:
+    """The history of the current address if another row had it before, else ``None``: all under it is theirs.
+
+    ``since`` is called, only when needed, for when this person took the address up (see :func:`held_since`).
+    """
+    address = _address(current)
+    if not address:
+        return None
+    # A current holder is this person: only an earlier holder narrows what is theirs.
+    others = tuple(entry for entry in _other_holders(scim_id, [address])[address] if entry[2] is not None)
+    if not others:
+        return None
+    mine = [(start, until) for found, start, until in _entries(previous) if found == address]
+    return AddressHistory(address, (*mine, (_instant(since()), _STILL_HELD)), others, current=True)
 
 
 def write_user_group_ids(scim_id: str, group_ids: list, updated_at: str, *, expected: list | None) -> bool:

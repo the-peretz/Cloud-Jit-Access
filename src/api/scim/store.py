@@ -319,6 +319,16 @@ def earlier_ownership(row: dict) -> list:
     return _scim_store_core.earlier_ownership(row["scim_id"], row.get("email"), row.get("previous_emails"))
 
 
+def current_ownership(row: dict):
+    """The history of ``row``'s current address if another row had it before (see ``core.scim_store``)."""
+    return _scim_store_core.current_ownership(
+        row["scim_id"],
+        row.get("email"),
+        row.get("previous_emails"),
+        lambda: _scim_store_core.held_since(row),
+    )
+
+
 def write_user_tombstone(email) -> None:
     """Leave a marker that this email was deleted (no-op without a usable email)."""
     normalized = _normalize_email(email)

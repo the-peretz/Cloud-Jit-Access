@@ -47,7 +47,7 @@ pure runaway guard that REPORTS (``truncated``) rather than pretending success.
 
 Every run covers the person's current address and the earlier ones kept on their
 directory row. Under an earlier address it covers only what was created while
-this person held it (``core.scim_store.AddressHistory``). What cannot be placed,
+this person held it (``core.scim_store.AddressHistory``). The current one is bounded the same way when another user held it before. What cannot be placed,
 and the steps which cannot use a period (GitHub) for an address another row
 holds or held, are left alone and reported to operators in one alert. A change
 of address ends every session under the old one regardless.
@@ -199,7 +199,7 @@ from src.core.errors import InvalidState, NotFound
 from src.core.grants import list_active_grants, revoke
 from src.core.oauth_store import list_oauth_token_records, revoke_oauth_tokens_for_email
 from src.core.policies import evaluate_request, is_eligible
-from src.core.scim_store import earlier_ownership
+from src.core.scim_store import current_ownership, earlier_ownership, held_since
 from src.core.scim_store import get_user_record as get_scim_user_by_scim_id
 from src.services import dynamo as dynamo_service
 from src.services import lane_deprovision, lane_request_store
@@ -274,6 +274,7 @@ def enqueue_scim_deprovision(
     email: str | None = None,
     previous_emails: list[dict] | None = None,
     unclear_keys: list[str] | None = None,
+    held_since: str | None = None,
 ) -> None:
     """Queue an async de-provisioning sweep for one SCIM user.
 
@@ -312,6 +313,8 @@ def enqueue_scim_deprovision(
         body["previous_emails"] = list(previous_emails)
     if unclear_keys:
         body["unclear_keys"] = list(unclear_keys)
+    if held_since:
+        body["held_since"] = held_since
 
     response = boto3.client("lambda").invoke(
         FunctionName=function_name,
@@ -580,6 +583,14 @@ def _resolve_email(user_scim_id: str, payload_email) -> str | None:
     return None
 
 
+def _held_since(user_scim_id: str, email: str) -> str | None:
+    """From the user's row, if it still exists and still has ``email``."""
+    row = get_scim_user_by_scim_id(user_scim_id)
+    if not row or (row.get("email") or "").strip().lower() != email.strip().lower():
+        return None
+    return held_since(row)
+
+
 def _alert_operators(client) -> None:
     """Best-effort operator alert. Never propagates: a Slack outage must not
     turn one failed revoke into an aborted sweep."""
@@ -671,9 +682,16 @@ def process_scim_deprovision(
         return result
 
     # ``email`` is the current address. The person's earlier addresses are swept too, for the periods
-    # in which they were theirs.
+    # in which they were theirs. The current one is bounded in the same way if somebody else had it before.
     address_error: Exception | None = None
+    current = None
     try:
+        current = current_ownership(
+            user_scim_id.strip(),
+            email,
+            event.get("previous_emails"),
+            lambda: event.get("held_since") or _held_since(user_scim_id.strip(), email),
+        )
         earlier = earlier_ownership(user_scim_id.strip(), email, event.get("previous_emails"))
     except Exception as error:
         # Sweep the current address now and retry the whole event for the rest.
@@ -685,7 +703,7 @@ def process_scim_deprovision(
             type(error).__name__,
         )
     # (address, history); no history means everything under the address is this person's.
-    scopes = [(email, None), *((history.address, history) for history in earlier)]
+    scopes = [(email, current), *((history.address, history) for history in earlier)]
     left: list[str] = [f"API key {key_id}" for key_id in event.get("unclear_keys") or ()]
 
     revoke_everything = reason in OFFBOARDING_REASONS
@@ -756,7 +774,7 @@ def process_scim_deprovision(
         for address, history in scopes:
             # For an address others held, the marker is dated to the end of this person's period.
             marker = {"deprovisioned_at": deprovisioned_at}
-            if history is not None and history.shared:
+            if history is not None and history.shared and not history.current:
                 marker = {"deprovisioned_at": history.ended_at, "only_forward": True}
             try:
                 lane_request_store.put_deprovision_marker(address, **marker)
@@ -773,12 +791,14 @@ def process_scim_deprovision(
 
         # Authentication dies first -- see the module docstring on ordering.
         for address, history in scopes:
+            # Nobody else can sign in under the current address: every session under it ends.
+            period = None if history is current else history
             _end_sessions(
-                address, user_scim_id=user_scim_id, reason=reason, result=result, history=history, left=left
+                address, user_scim_id=user_scim_id, reason=reason, result=result, history=period, left=left
             )
 
         for address, history in scopes:
-            if history is not None and history.shared:
+            if history is not None and history.shared and not history.current:
                 # GitHub cleanup goes by the person linked to the address today: it cannot use a period.
                 others = ", ".join(history.other_ids)
                 left.append(f"GitHub access under an earlier address also held by directory user(s) {others}")
@@ -853,6 +873,8 @@ def process_scim_deprovision(
             ownership = None
             if history is not None:
                 ownership = {"user_scim_id": user_scim_id, "previous_emails": event.get("previous_emails")}
+                if history.current:
+                    ownership["held_since"] = history.held_since
             lane_deprovision.schedule_second_pass_if_configured(
                 address, deprovisioned_at, client=client, target_arn=followup_target_arn, ownership=ownership
             )
@@ -863,6 +885,9 @@ def process_scim_deprovision(
             key: event[key] for key in ("action", "user_scim_id", "reason", "previous_emails") if event.get(key)
         }
         payload.update(action=SCIM_DEPROVISION_ACTION, email=email, processing_pass_before=deprovisioned_at)
+        held = event.get("held_since") or (current.held_since if current else None)
+        if held:
+            payload["held_since"] = held
         try:
             lane_deprovision.schedule_processing_pass(user_scim_id, payload, target_arn=followup_target_arn)
         except Exception as error:

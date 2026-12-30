@@ -25,6 +25,13 @@ from src.core.policies import RuleDecision
 from src.services import scim_deprovision
 
 
+@pytest.fixture(autouse=True)
+def _no_other_directory_rows():
+    """The worker asks who else had the current address; these tests have no directory table."""
+    with patch("src.core.scim_store.list_user_records", return_value=[]):
+        yield
+
+
 def _grant(request_id, *, provider="tencent", account_id="acct-1", permission="Admin"):
     grant = Mock()
     grant.request_id = request_id
