@@ -1253,13 +1253,13 @@ def _fail_definitively(request, result, client, *, presenter_factory) -> dict:
 def _end_offboarded_reconciliation(request, client, *, claimed_generation: int, presenter_factory) -> dict:
     """The requester was offboarded after approval: remove the access, or keep the row pending and try again."""
     # Function-local: core.grants imports this module's collaborators.
-    from src.core.grants import end_offboarded_grant
+    from src.core.grants import ACCESS_REMOVED, end_offboarded_grant
 
-    if end_offboarded_grant(request.request_id, client=client):
+    if end_offboarded_grant(request.request_id, client=client, alert_once=True) == ACCESS_REMOVED:
         request.status = "revoked"
         _render_terminal(_terminal_presenter(request, presenter_factory), request)
         return {"statusCode": 200, "result": "revoked"}
-    # Still grant_pending, which is revocable: the next pass is refused again and retries the removal.
+    # Not yet removed, or only queued. Still grant_pending, which is revocable: the next pass is refused again.
     # A failed enqueue raises, so the claim lapses and the redrive picks the row up.
     enqueue_grant_reconciliation(request.request_id, expected_generation=claimed_generation)
     _release_claim_after_handoff(request)

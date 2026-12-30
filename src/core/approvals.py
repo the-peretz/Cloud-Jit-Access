@@ -721,11 +721,15 @@ def _supersede_identical_assignment(request, sibling, *, approver_id, attempt_id
 def _abandon_offboarded_approval(request_id: str, approver_id: str, client, presenter) -> None:
     """Undo an approval whose requester was offboarded while it ran."""
     logger.warning("Approval overtaken by offboarding; removing access (request_id=%s)", request_id)
-    removed = core_grants.end_offboarded_grant(request_id, client=client)
+    outcome = core_grants.end_offboarded_grant(request_id, client=client)
     presenter.notify_actor(
         approver_id,
         "The requester was removed from the directory while this request was being approved, so it was not "
-        + ("completed and the access was removed." if removed else "completed. Removing the access failed: check it."),
+        + {
+            core_grants.ACCESS_REMOVED: "completed and the access was removed.",
+            core_grants.REMOVAL_QUEUED: "completed. Removal of the access is queued and not yet done.",
+            core_grants.NOT_REMOVED: "completed. Removing the access failed: check it.",
+        }[outcome],
     )
     refresh_and_render(request_id, presenter)
 

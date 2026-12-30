@@ -524,7 +524,7 @@ class TestOffboardedBeforeReconciliation(TestSuccessPathEndToEnd):
 
         self._seed(dynamodb, pending_request())
         self._offboard(dynamodb)
-        with patch("src.core.grants.revoke") as revoke:
+        with patch("src.core.grants.revoke", return_value=MagicMock(status="revoked")) as revoke:
             result = self._reconcile(MagicMock(), pending_request())
 
         assert result == {"statusCode": 200, "result": "revoked"}
@@ -547,6 +547,34 @@ class TestOffboardedBeforeReconciliation(TestSuccessPathEndToEnd):
         alert.assert_called_once()
         enqueue.assert_called_once()
         assert get_access_request("req-1", consistent=True).status == "grant_pending"
+
+    def test_a_queued_removal_is_not_reported_as_done(self, dynamodb):
+        self._seed(dynamodb, pending_request())
+        self._offboard(dynamodb)
+        client = MagicMock()
+        with (
+            patch("src.core.grants.revoke", return_value=MagicMock(status="grant_pending")),
+            patch("src.services.grant_reconciliation.enqueue_grant_reconciliation") as enqueue,
+        ):
+            result = self._reconcile(client, pending_request())
+
+        assert result == {"statusCode": 202, "result": "pending"}
+        enqueue.assert_called_once()
+        client.chat_update.assert_not_called()
+
+    def test_a_removal_which_keeps_failing_alerts_once(self, dynamodb):
+        from src.core import grants
+
+        self._seed(dynamodb, pending_request())
+        with (
+            patch("src.core.grants.revoke", side_effect=RuntimeError("provider down")),
+            patch("src.core.grants.notify_reconciliation_operators", side_effect=[False, True, True]) as alert,
+        ):
+            outcomes = [grants.end_offboarded_grant("req-1", client=MagicMock(), alert_once=True) for _ in range(4)]
+
+        assert outcomes == [grants.NOT_REMOVED] * 4
+        # An undelivered alert is tried again; a delivered one is not repeated.
+        assert alert.call_count == 2
 
     def test_an_offboarding_before_the_approval_does_not_block_it(self, dynamodb):
         from src.services.dynamo import get_access_request

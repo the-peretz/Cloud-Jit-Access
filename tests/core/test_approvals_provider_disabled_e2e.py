@@ -679,3 +679,15 @@ def test_a_retried_approval_is_judged_by_its_own_start(e2e, monkeypatch):
     assert removals == []
     assert _row(e2e).status == "approved"
     assert _row(e2e).grant_started_at == anchor
+
+
+def test_a_queued_removal_is_not_announced_as_done(e2e, monkeypatch):
+    from src.core import grants
+
+    monkeypatch.setattr(grants, "revoke", lambda request_id, *a, **k: grants.get_grant(request_id))
+    _offboard_during_provider_call(e2e, monkeypatch)
+    _expect_create(e2e["stubber"])
+    _approve(e2e)
+
+    message = e2e["presenter"].actor_messages[-1][1]
+    assert "queued" in message and "access was removed" not in message
