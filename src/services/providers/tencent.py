@@ -27,8 +27,9 @@ TENCENT_ABSENT_CODES_FLAG = "revoke.tencent_absent_codes"
 # real SDK code (errorcodes.py:801), but remains unverified for this operation.
 # FailedOperation.RoleAssignmentNotExists is mock-only provenance and remains
 # handled below for compatibility.
+_AUTHORIZATION_NOT_FOUND = "ResourceNotFound.RoleConfigurationAuthorizationNotFound"
 TENCENT_ABSENT_CODES: dict[str, str] = {
-    "ResourceNotFound.RoleConfigurationAuthorizationNotFound": "assignment_gone",
+    _AUTHORIZATION_NOT_FOUND: "assignment_gone",
     "ResourceNotFound.UserNotExist": "principal_gone",
 }
 
@@ -474,6 +475,11 @@ class TencentProvider:
                     )
                 if code == "FailedOperation.RoleAssignmentNotExists":
                     pass
+                elif code == _AUTHORIZATION_NOT_FOUND:
+                    # What a repeated delete gets once a slow removal has finished. The code alone does not
+                    # show that, so the listing has to: anything but an exact False stays a failure.
+                    if not self._assignment_is_absent(account_id, provider_principal_id, provider_permission_id):
+                        raise
                 elif absent_flag_on and code in TENCENT_ABSENT_CODES:
                     reason = TENCENT_ABSENT_CODES[code]
                     logger.info(
@@ -516,6 +522,20 @@ class TencentProvider:
                 type(e).__name__,
             )
             return {"success": False, "error": "Provider configuration failed."}
+
+    def _assignment_is_absent(self, account_id: str, principal_id: str, permission_id: str) -> bool:
+        try:
+            exists = self.has_direct_assignment(
+                account_id=account_id, principal_id=principal_id, permission_id=permission_id
+            )
+        except Exception as error:
+            logger.warning(
+                "Could not confirm the Tencent removal (account_id=%s, exception_class=%s)",
+                account_id,
+                type(error).__name__,
+            )
+            return False
+        return exists is False
 
     def list_accounts(self) -> list:
         """Return all member accounts from Tencent Organization.

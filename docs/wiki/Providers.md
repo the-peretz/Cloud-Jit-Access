@@ -26,7 +26,7 @@ AWS, GovCloud, Tencent and Alibaba keep one assignment per user, account and rol
 
 The lookup runs before the first grant attempt. If it cannot run, nothing is granted and the approval can be retried. The provider identity therefore needs `sso:ListAccountAssignments` on the AWS and GovCloud organization roles, `organization:ListRoleAssignments` for Tencent and `cloudsso:ListAccessAssignments` for Alibaba. Add these before upgrading.
 
-Tencent assigns and removes roles through asynchronous tasks. A grant or removal counts only when the task reports success. A grant that is still running is checked again, and a removal that is still running or failed is retried or reported to operators like any other failed removal. The platform key therefore also needs `organization:GetTaskStatus`. If a later retry reports that the assignment is already gone, confirm it in the console. `flag_revoke_tencent_absent_codes` lets the documented "already gone" codes count as removed.
+Tencent assigns and removes roles through asynchronous tasks. A grant or removal counts only when the task reports success. A grant that is still running is checked again, and a removal that is still running or failed is retried or reported to operators like any other failed removal. The platform key therefore also needs `organization:GetTaskStatus`. A later removal that answers `RoleConfigurationAuthorizationNotFound` counts as removed only when `organization:ListRoleAssignments` shows the assignment is gone. `flag_revoke_tencent_absent_codes` also lets `UserNotExist` count as removed.
 
 ## Terraform ownership
 

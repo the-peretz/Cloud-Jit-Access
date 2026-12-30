@@ -307,10 +307,10 @@ FLAGS: dict[str, Flag] = {
         default=False,
         owner="platform",
         description=(
-            "On adds ResourceNotFound.RoleConfigurationAuthorizationNotFound and "
-            "ResourceNotFound.UserNotExist (unverified for this API) to delete-side already-gone successes "
-            "for every Tencent revoke caller. FailedOperation.RoleAssignmentNotExists already succeeds today; "
-            "off preserves that behavior."
+            "On adds ResourceNotFound.UserNotExist (unverified for this API) to delete-side already-gone "
+            "successes for every Tencent revoke caller. FailedOperation.RoleAssignmentNotExists succeeds, and "
+            "RoleConfigurationAuthorizationNotFound succeeds once the assignment listing shows it is gone, "
+            "whatever this flag says."
         ),
         added=date(2026, 10, 7),
         remove_by=None,
