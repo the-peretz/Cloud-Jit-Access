@@ -170,7 +170,7 @@ Only configure credentials for the providers you use. The Terraform sample enabl
 
 | Provider | Operator inputs and pilot checks |
 | --- | --- |
-| AWS | Configure aws_org_role_arn, Identity Center account mappings and permission sets. Test role assumption and removal of a temporary assignment. |
+| AWS | [Create the management account role](aws-management-account-role.md) and configure aws_org_role_arn, Identity Center account mappings and permission sets. Test role assumption and removal of a temporary assignment. |
 | AWS GovCloud | Use separate partition credentials under aws-gov and partition-specific role mappings. Verify the partition before enabling flag_provider_aws_gov. |
 | Tencent Cloud | Set tencent-secret-id, tencent-secret-key and tencent-zone-id under /cloud-access-bot/. Verify user sync and a temporary CAM assignment. |
 | Alibaba Cloud | Set alicloud-access-key-id, alicloud-access-key-secret and alicloud-directory-id under the same prefix. Verify directory and permission mappings. |

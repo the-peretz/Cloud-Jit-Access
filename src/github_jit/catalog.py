@@ -566,7 +566,7 @@ def _is_writable(payload: dict, *, token_can_administer: bool) -> bool:
     ``{"admin": false, "maintain": false, ...}`` for every repository
     regardless of what the App may do, and the predicate could only ever
     return False. Live evidence 2026-09-22: 514 repositories, 0 writable,
-    picker empty (docs/github-jit-empty-picker-findings.md).
+    picker empty.
 
     ``token_can_administer`` is NOT the installation's granted permission --
     the App may hold ``administration: read & write`` while a given lane's
