@@ -56,6 +56,10 @@ Disable intake for the affected provider. Keep workers, provider credentials, sc
 
 Before rollback or teardown, reconcile pending actions, confirm removals and retain required audit evidence. See [Recovery and removal](../setup.md#recovery-and-removal).
 
+## GitHub repository grants paused for cleanup
+
+A repository request refused with "new grants are paused while earlier access is still being removed" means the five-minute reconciliation sweep reported unfinished or overdue removals, has not reported for ten minutes, or has not run yet after a first install. Removal keeps running. Check the sweep's `github_jit.reconcile.sweep_alert` and `pass_degraded` log lines, clear what they name, then ask the requester to submit again. Team requests are not gated by this status.
+
 ## Share a reproducible issue
 
 Include the release revision, provider type, sanitized steps and expected result. Replace request IDs, account numbers, group names and email addresses with synthetic values. Never attach state files, saved plans, full log exports or tokens. Use a private channel for security reports.

@@ -85,6 +85,7 @@ _EXPIRED_CANCELLATION_REASONS = frozenset(
         "dispatch_expired",
         "dispatch_exhausted",
         "granting_paused",
+        "cleanup_behind",
         "routing_tightened",
         "reevaluation_denied",
     }

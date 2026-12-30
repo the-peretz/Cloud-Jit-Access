@@ -234,6 +234,10 @@ def lambda_handler(event, context):
       6. dispatch window elapsed since approval -> cancel dispatch_expired + close.
       7. grant_enabled is off at runtime -> cancel granting_paused + close (Q7:
          expire, never burst on resume).
+      7c. a repository grant only: the cleanup sweep reports overdue removals,
+         has not reported for ten minutes or never has -> cancel
+         cleanup_behind + close. Team grants have their own sweep, which
+         publishes no such status.
       8. attempts exhausted -> cancel dispatch_exhausted + close. Incremented
          HERE, before minting, so the counter bounds MINTS, not merely
          refusals -- a configuration wait that pushes the row out via
@@ -726,6 +730,8 @@ def _dispatch_body(intent_id, *, store, pending_store, owner, now):
     from src.github_jit.decision_status import classify_operation, operation_belongs_to_intent
     from src.github_jit.inputs import load_policy_inputs
     from src.github_jit.org_config import parse_organizations
+    from src.github_jit.policy import PolicyBlocked
+    from src.github_jit.reconcile import assert_cleanup_healthy
     from src.github_jit.signing import GRANT_ACTION, GRANT_AUDIENCE
     from src.github_jit.target_kinds import TEAM
     from src.github_jit.team_models import kind_of_intent
@@ -847,6 +853,17 @@ def _dispatch_body(intent_id, *, store, pending_store, owner, now):
         record_cancellation(store=store, intent_id=intent_id, reason="granting_paused", actor_id="authority", now=now)
         pending_store.close(intent_id, reason="granting_paused", now=now)
         return {"outcome": "deny", "reason": "granting_paused"}
+
+    # -- STEP 7c: no new access while removals are behind. ------------------
+    # Before anything that claims or signs, and only here: removal never
+    # passes this gate.
+    try:
+        assert_cleanup_healthy(_entitlement_store(), now=now)
+    except PolicyBlocked as blocked:
+        logger.error("github_jit.authority.cleanup_unhealthy intent_id=%s reason=%s", intent_id, blocked.reason)
+        record_cancellation(store=store, intent_id=intent_id, reason="cleanup_behind", actor_id="authority", now=now)
+        pending_store.close(intent_id, reason="cleanup_behind", now=now)
+        return {"outcome": "deny", "reason": "cleanup_behind"}
 
     # -- STEP 8: attempts. ----------------------------------------------------
     refused = _refuse_exhausted(intent_id, pending_store=pending_store, store=store, now=now)

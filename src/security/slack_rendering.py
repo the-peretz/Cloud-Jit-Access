@@ -135,6 +135,7 @@ REASON_TEXT = {
     "dispatch_expired": "not applied within 24 hours of approval",
     "dispatch_exhausted": "could not be applied; operators alerted",
     "granting_paused": "granting paused",
+    "cleanup_behind": "new grants are paused while earlier access is still being removed; please try again later",
     "routing_tightened": "now needs approval; please request again",
     "reevaluation_denied": "no longer eligible",
     "grant_failed": "GitHub did not grant it",

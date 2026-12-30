@@ -28,6 +28,7 @@ import boto3
 import pytest
 from moto import mock_aws
 
+from src.github_jit.entitlement_store import EntitlementStore
 from src.github_jit.inputs import load_policy_inputs as _REAL_LOAD_POLICY_INPUTS
 
 AUTHORITY_TABLE = "test-gh-authority"
@@ -212,6 +213,11 @@ def env(monkeypatch):
         sqs = boto3.client("sqs", region_name="us-east-1")
         queue_url = sqs.create_queue(QueueName=GRANT_QUEUE_NAME)["QueueUrl"]
         monkeypatch.setenv("GITHUB_GRANT_QUEUE_URL", queue_url)
+
+        # A sweep has reported a clean backlog, which dispatch requires.
+        EntitlementStore(table_name=ENTITLEMENTS_TABLE, region_name="us-east-1").publish_cleanup_status(
+            overdue_count=0, now=datetime.now(UTC)
+        )
 
         # THE FOLLOW-UP NUDGE IS PATCHED WITH A RECORDER, not the real thing:
         # every lambda_handler call now hits this in `finally`, and the real
@@ -2502,3 +2508,60 @@ def test_an_unconfigured_org_pushes_the_row_out_with_the_new_reason(env):
     assert result == {"outcome": "deny", "reason": "organization_not_configured"}
     row = _pending(store)
     assert row["last_reason"] == "organization_not_configured"
+
+
+# ---------------------------------------------------------------------------
+# No repository grant is signed while the cleanup sweep cannot vouch for removals
+# ---------------------------------------------------------------------------
+
+
+def _cleanup_store():
+    return EntitlementStore(table_name=ENTITLEMENTS_TABLE, region_name="us-east-1")
+
+
+@pytest.mark.parametrize(
+    "overdue, age",
+    [(1, timedelta(0)), (0, timedelta(minutes=11)), (None, None)],
+    ids=["overdue", "stale", "never_reported"],
+)
+def test_nothing_is_signed_while_cleanup_is_not_healthy(signing_env, overdue, age):
+    from src.app_github_authority import lambda_handler
+
+    store, inputs, mp, kms, key_id = signing_env
+    cleanup = _cleanup_store()
+    if overdue is None:
+        cleanup._table.delete_item(Key={"pk": "CLEANUP#status", "sk": "STATUS"})
+        assert cleanup.read_cleanup_status() is None
+    else:
+        cleanup.publish_cleanup_status(overdue_count=overdue, now=datetime.now(UTC) - age)
+    _create(store, inputs)
+    _approve(store)
+
+    result = lambda_handler({"intent_id": INTENT_ID}, _Context())
+
+    assert result == {"outcome": "deny", "reason": "cleanup_behind"}
+    assert store.read_evidence(INTENT_ID, "cancellation")["reason"] == "cleanup_behind"
+    assert store.read_evidence(INTENT_ID, "authorization") is None
+    assert _pending(store)["phase"] == "closed"
+
+
+def test_the_first_sweep_of_a_fresh_installation_opens_dispatch(signing_env):
+    from src.app_github_authority import lambda_handler
+    from src.github_jit.config import GitHubJitConfig
+    from src.github_jit.reconcile import reconcile_due_work
+
+    store, inputs, mp, kms, key_id = signing_env
+    cleanup = _cleanup_store()
+    cleanup._table.delete_item(Key={"pk": "CLEANUP#status", "sk": "STATUS"})
+    reconcile_due_work(
+        entitlement_store=cleanup,
+        sqs_client=None,
+        revoke_queue_url="unused",
+        config=GitHubJitConfig(clock_allowance_seconds=5, ambiguous_call_quarantine_seconds=180),
+        sweep_id="first",
+        now=datetime.now(UTC),
+    )
+    _create(store, inputs)
+    _approve(store)
+
+    assert lambda_handler({"intent_id": INTENT_ID}, _Context())["outcome"] == "proceed"

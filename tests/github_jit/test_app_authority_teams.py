@@ -19,6 +19,7 @@ from src.core import kill_switches
 from src.core.provider_catalog import GITHUB_TEAM_RULE_PROVIDER
 from src.github_jit import authority, followup_nudge, team_authority
 from src.github_jit import pending as pending_mod
+from src.github_jit.entitlement_store import EntitlementStore
 from src.github_jit.authority import AUTHORITY_APPROVER, AUTHORIZATION_EVIDENCE_ID
 from src.github_jit.authority_store import AuthorityStore
 from src.github_jit.catalog import CATALOG_POINTER_PK, CatalogStore, SnapshotLayout
@@ -66,6 +67,11 @@ class Lane:
         _table(POLICY, "authority_key")
         _table(CATALOG, "pk", "sk")
         _table(SWITCHES, "flag_name")
+        # A sweep has reported a clean backlog, which a repository dispatch requires.
+        _table("CloudAccess-GitHubEntitlements", "pk", "sk")
+        EntitlementStore(table_name="CloudAccess-GitHubEntitlements", region_name="us-east-1").publish_cleanup_status(
+            overdue_count=0, now=self.now
+        )
         self.sqs = boto3.client("sqs", region_name="us-east-1")
         self.team_queue = self.sqs.create_queue(QueueName="team-grant")["QueueUrl"]
         self.repository_queue = self.sqs.create_queue(QueueName="repository-grant")["QueueUrl"]
