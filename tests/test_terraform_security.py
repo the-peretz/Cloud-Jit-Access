@@ -1071,11 +1071,10 @@ def test_apigw_5xx_alarm_names_the_real_rest_api():
     assert 'ApiName = "${var.project_name}-api"' in block
 
 
-def test_dynamodb_throttle_alarms_carry_a_table_dimension():
-    """AWS/DynamoDB ThrottledRequests is published per-TableName; the old
-    dimensionless alarm matched no metric stream at all (2026-08-17 audit F8).
-    Now for_each over the tables whose throttling has a security consequence,
-    with the TableName dimension bound to each.value."""
+def test_dynamodb_throttle_alarms_use_metrics_published_by_table_name():
+    """ReadThrottleEvents and WriteThrottleEvents exist per TableName alone
+    (ThrottledRequests also needs Operation). for_each over the tables whose
+    throttling has a security consequence, summing the two with missing as zero."""
     alarms_tf = (TERRAFORM_DIR / "alarms.tf").read_text()
     block = _alarm_block(alarms_tf, "dynamodb_throttles")
 
@@ -1106,8 +1105,11 @@ def test_dynamodb_throttle_alarms_carry_a_table_dimension():
     # metric_name/namespace/threshold are bound to THIS alarm's own block, not
     # anywhere in the file (waf_blocked_requests below also has a Sum
     # statistic and a numeric threshold, for instance).
-    assert 'metric_name         = "ThrottledRequests"' in block
-    assert 'namespace           = "AWS/DynamoDB"' in block
+    assert '{ reads = "ReadThrottleEvents", writes = "WriteThrottleEvents" }' in block
+    assert re.search(r'expression\s+=\s+"SUM\(\[FILL\(reads, 0\), FILL\(writes, 0\)\]\)"', block)
+    assert re.search(r'namespace\s+=\s+"AWS/DynamoDB"', block)
+    assert re.search(r'treat_missing_data\s+=\s+"notBreaching"', block)
+    assert "ThrottledRequests" not in block
     assert re.search(r"threshold\s+=\s+5\b", block)
 
 

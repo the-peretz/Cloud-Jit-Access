@@ -671,8 +671,9 @@ resource "aws_cloudwatch_metric_alarm" "main_lambda_duration" {
   }
 }
 
-# Per-table: AWS/DynamoDB ThrottledRequests is published per-TableName, so a
-# dimensionless alarm matches no metric stream. Covers the tables whose
+# Per table: read plus write throttle events, which AWS/DynamoDB publishes by
+# TableName alone (ThrottledRequests also needs an Operation dimension). A side
+# with no events counts as zero. Covers the tables whose
 # throttling has a security consequence (grant ledger, config posture,
 # credentials) -- and the OAuth tables, which anonymous endpoints write.
 resource "aws_cloudwatch_metric_alarm" "dynamodb_throttles" {
@@ -689,16 +690,35 @@ resource "aws_cloudwatch_metric_alarm" "dynamodb_throttles" {
   alarm_name          = "${var.project_name}-dynamodb-throttles-${each.key}"
   comparison_operator = "GreaterThanThreshold"
   evaluation_periods  = 1
-  metric_name         = "ThrottledRequests"
-  namespace           = "AWS/DynamoDB"
-  period              = 300
-  statistic           = "Sum"
   threshold           = 5
   alarm_description   = "DynamoDB throttling on ${each.value}"
   alarm_actions       = local.ops_alarm_actions
+  treat_missing_data  = "notBreaching"
 
-  dimensions = {
-    TableName = each.value
+  metric_query {
+    id          = "throttles"
+    expression  = "SUM([FILL(reads, 0), FILL(writes, 0)])"
+    label       = "Read and write throttle events"
+    return_data = true
+  }
+
+  dynamic "metric_query" {
+    for_each = { reads = "ReadThrottleEvents", writes = "WriteThrottleEvents" }
+
+    content {
+      id = metric_query.key
+
+      metric {
+        metric_name = metric_query.value
+        namespace   = "AWS/DynamoDB"
+        period      = 300
+        stat        = "Sum"
+
+        dimensions = {
+          TableName = each.value
+        }
+      }
+    }
   }
 }
 
