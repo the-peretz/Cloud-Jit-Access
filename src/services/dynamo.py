@@ -3651,22 +3651,59 @@ def sync_accounts(cloud_provider: str, fetched_accounts: list) -> dict:
     return {"added": added, "updated": updated, "deleted": deleted}
 
 
+#: Prefixes of the composite Oracle Cloud keys (core.oci.users_cache_key); they stay as written.
+_USER_KEY_PREFIXES = ("DEFAULT", "TEST")
+
+
+def _user_key(value: str) -> str:
+    """The users tables' key: the trimmed, lower-case address, after any tenancy prefix."""
+    prefix, separator, address = value.partition("#")
+    if separator and prefix in _USER_KEY_PREFIXES:
+        return prefix + separator + address.strip().lower()
+    return value.strip().lower()
+
+
 def get_user_id(table_name: str, email: str) -> str | None:
     """Look up a cached user_id by email from a users table."""
-    item = _get_dynamodb().Table(table_name).get_item(Key={"email": email}).get("Item")
+    table = _get_dynamodb().Table(table_name)
+    key = _user_key(email)
+    item = table.get_item(Key={"email": key}).get("Item")
+    if not item and key != email:
+        # A row stored as the provider wrote it, not yet replaced by a sync.
+        item = table.get_item(Key={"email": email}).get("Item")
     return item["user_id"] if item else None
+
+
+def _users_by_email(table_name: str, fetched_users: list) -> dict:
+    """{key: user_id}. An address shared by different users is left out and reported."""
+    ids: dict[str, set] = {}
+    for user in fetched_users:
+        key = _user_key(user["email"])
+        if key:
+            ids.setdefault(key, set()).add(user["user_id"])
+    ambiguous = sorted(user_id for found in ids.values() if len(found) > 1 for user_id in found)
+    if ambiguous:
+        logger.warning(
+            "sync_users [%s]: skipped users whose addresses differ only in letter case or spacing (user_ids=%s)",
+            table_name,
+            ",".join(ambiguous),
+        )
+    return {key: next(iter(found)) for key, found in ids.items() if len(found) == 1}
 
 
 def sync_users(table_name: str, fetched_users: list) -> dict:
     """Upsert/delete users in a provider users table based on a fresh API fetch.
 
     Returns a dict with keys: upserted, deleted.
+    - Keys are the trimmed, lower-case address.
     - Writes only rows that are new or whose user_id changed.
     - If fetched_users is empty, skips all writes/deletes (safety guard).
     """
     if not fetched_users:
         logger.warning(f"sync_users: empty fetch result for {table_name} — skipping to avoid accidental deletes")
         return {"upserted": 0, "deleted": 0}
+
+    fetched = _users_by_email(table_name, fetched_users)
 
     table = _get_dynamodb().Table(table_name)
 
@@ -3681,17 +3718,16 @@ def sync_users(table_name: str, fetched_users: list) -> dict:
         kwargs["ExclusiveStartKey"] = last_key
 
     existing_by_email = {u["email"]: u["user_id"] for u in existing}
-    fetched_emails = {u["email"] for u in fetched_users}
     upserted = deleted = 0
 
     with table.batch_writer(overwrite_by_pkeys=["email"]) as batch:
-        for user in fetched_users:
-            if existing_by_email.get(user["email"]) != user["user_id"]:
-                batch.put_item(Item={"email": user["email"], "user_id": user["user_id"]})
+        for email, user_id in fetched.items():
+            if existing_by_email.get(email) != user_id:
+                batch.put_item(Item={"email": email, "user_id": user_id})
                 upserted += 1
 
         for email in existing_by_email:
-            if email not in fetched_emails:
+            if email not in fetched:
                 batch.delete_item(Key={"email": email})
                 deleted += 1
 

@@ -18,6 +18,8 @@ Choose the hosting account and target accounts separately. Start with all reques
 
 For example, `jit_providers = ["aws"]` selects AWS from the base provider list. Check the independent GovCloud, Google, Oracle, Azure and GitHub switches as well.
 
+On AWS, GovCloud, Tencent and Alibaba, directory users are matched to the requester by email address, ignoring letter case and surrounding spaces. If two directory users have addresses that differ only in those, neither is matched and the sync logs their user IDs. Give each user a distinct address.
+
 ### Existing direct assignments
 
 AWS, GovCloud, Tencent and Alibaba keep one assignment per user, account and role. A request is refused if the requester already holds that assignment and no other request on this platform accounts for it, so that expiry never removes access the platform did not grant. To move standing access to temporary access, remove the direct assignment first.
