@@ -42,9 +42,9 @@ from src.services.dynamo import (
     release_row_alert,
     save_grant_reconciliation_redrive_cursor,
     save_lane_adoption_cursor,
-    transition_grant_pending_request,
 )
 from src.services import lane_notices, lane_request_store
+from src.services.grant_writes import transition_grant_pending_request
 from src.services.grant_execution import (
     GrantWorkerRefused,
     execute_check_role_assignment,

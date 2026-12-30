@@ -66,12 +66,11 @@ from src.services.dynamo import (
     query_requests_by_status,
     restart_grant_reconciliation_after_manual_review,
     stamp_sandbox_lease_id,
-    transition_processing_request,
-    transition_request_status,
     update_approval_message_coordinates,
     update_request_schedule_metadata,
 )
 from src.services import lane_notices, lane_request_store
+from src.services.grant_writes import transition_processing_request, transition_request_status
 from src.services.grant_execution import create_retry_fits_after, execute_assign_role
 from src.services.grant_reconciliation import (
     enqueue_grant_reconciliation,

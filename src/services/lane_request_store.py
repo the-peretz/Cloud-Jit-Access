@@ -190,7 +190,7 @@ def _marker_check(user_email: str, request_created_at: str) -> dict:
 def update_request_unless_offboarded(request_id: str, **update) -> bool:
     """``UpdateItem`` on one request row, refused when its requester was offboarded after the approval started.
 
-    ``update`` holds ``update_item``'s expression arguments. False when the row's own condition fails. Raises
+    ``services.grant_writes`` builds the write. ``update`` holds ``update_item``'s expression arguments. False when the row's own condition fails. Raises
     :class:`OffboardedSinceApproval` when only the de-provision marker refuses. The current approval attempt
     started at ``approval_started_at``; a row without it uses ``grant_started_at``, then ``created_at``.
     """

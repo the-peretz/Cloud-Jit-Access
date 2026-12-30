@@ -2195,7 +2195,12 @@ def expire_grant_pending_after_reconciliation(
         raise
 
 
-def transition_request_status(
+#: The writes which record a grant are checked against the de-provision marker. That check reads a table which this
+#: module's importers must not reach, so ``services.grant_writes`` composes them from the builders below.
+_RECORDS_A_GRANT = "this write records a grant: use services.grant_writes"
+
+
+def _request_status_write(
     request_id: str,
     *,
     expected_statuses: tuple[str, ...],
@@ -2203,7 +2208,8 @@ def transition_request_status(
     approver_id: str | None = None,
     resolved: bool = False,
     finalization_attempt_id: str | None = None,
-) -> bool:
+) -> dict:
+    """``update_item``'s expression arguments for a request status transition."""
     if not expected_statuses:
         raise ValueError("expected_statuses must not be empty")
 
@@ -2245,14 +2251,34 @@ def transition_request_status(
     if removals:
         update_expression += " REMOVE " + ", ".join(removals)
 
-    write = {
+    return {
         "UpdateExpression": update_expression,
         "ConditionExpression": condition_expression,
         "ExpressionAttributeValues": values,
         "ExpressionAttributeNames": names,
     }
+
+
+def transition_request_status(
+    request_id: str,
+    *,
+    expected_statuses: tuple[str, ...],
+    status: str,
+    approver_id: str | None = None,
+    resolved: bool = False,
+    finalization_attempt_id: str | None = None,
+) -> bool:
+    """A plain conditional status transition. ``finalizing -> approved`` is ``services.grant_writes``' to make."""
     if status == "approved" and set(expected_statuses) == {"finalizing"}:
-        return _update_request_unless_offboarded(request_id, write)
+        raise ValueError(_RECORDS_A_GRANT)
+    write = _request_status_write(
+        request_id,
+        expected_statuses=expected_statuses,
+        status=status,
+        approver_id=approver_id,
+        resolved=resolved,
+        finalization_attempt_id=finalization_attempt_id,
+    )
     try:
         _get_dynamodb().Table(get_table_name("access_requests")).update_item(Key={"request_id": request_id}, **write)
         return True
@@ -2260,14 +2286,6 @@ def transition_request_status(
         if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
             return False
         raise
-
-
-def _update_request_unless_offboarded(request_id: str, write: dict) -> bool:
-    """The write that finishes a grant, checked against the de-provision marker in one transaction."""
-    # Function-local: lane_request_store imports this module.
-    from src.services import lane_request_store
-
-    return lane_request_store.update_request_unless_offboarded(request_id, **write)
 
 
 # --- Agent-session decision transitions (Task 6: src/core/agent_grants.py) -
@@ -2601,7 +2619,7 @@ def _provider_transition_parts(
 ) -> _TransitionParts:
     """Pure builder for the SET / REMOVE / condition of a fenced provider-request transition.
 
-    Arguments are already validated by the caller. Shared by ``_transition_provider_request`` and
+    Arguments are already validated by the caller. Shared by ``_provider_transition_write`` and
     ``lane_request_store`` so the OCI ``-> granted`` transactions can never drift from the plain update.
     Names: ``#status`` -> ``status``.
     """
@@ -2679,7 +2697,7 @@ def _provider_transition_parts(
     return _TransitionParts(setters, removals, condition, values)
 
 
-def _transition_provider_request(
+def _provider_transition_write(
     request_id: str,
     *,
     expected_status: str,
@@ -2694,7 +2712,8 @@ def _transition_provider_request(
     reconciliation_owner: str | None = None,
     clear_schedule: bool = False,
     denial_reason: str | None = None,
-) -> bool:
+) -> dict:
+    """Validate a fenced provider-request transition and return ``update_item``'s expression arguments."""
     for field_name, value in (
         ("request_id", request_id),
         ("attempt_id", attempt_id),
@@ -2751,24 +2770,20 @@ def _transition_provider_request(
         clear_schedule=clear_schedule,
         denial_reason=denial_reason,
     )
+    return {
+        "UpdateExpression": parts.update_expression,
+        "ConditionExpression": parts.condition,
+        "ExpressionAttributeNames": {"#status": "status"},
+        "ExpressionAttributeValues": parts.values,
+    }
+
+
+def _transition_provider_request(request_id: str, *, status: str, **transition) -> bool:
     if status == "granted":
-        return _update_request_unless_offboarded(
-            request_id,
-            {
-                "UpdateExpression": parts.update_expression,
-                "ConditionExpression": parts.condition,
-                "ExpressionAttributeNames": {"#status": "status"},
-                "ExpressionAttributeValues": parts.values,
-            },
-        )
+        raise ValueError(_RECORDS_A_GRANT)
+    write = _provider_transition_write(request_id, status=status, **transition)
     try:
-        _get_dynamodb().Table(get_table_name("access_requests")).update_item(
-            Key={"request_id": request_id},
-            UpdateExpression=parts.update_expression,
-            ConditionExpression=parts.condition,
-            ExpressionAttributeNames={"#status": "status"},
-            ExpressionAttributeValues=parts.values,
-        )
+        _get_dynamodb().Table(get_table_name("access_requests")).update_item(Key={"request_id": request_id}, **write)
         return True
     except ClientError as error:
         if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
