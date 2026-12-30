@@ -129,6 +129,10 @@ terraform state rm \
 
 Verify the legacy records still exist in AWS. Generate a fresh full plan. Confirm creation of `github_installation#<organization_id>` and its provenance per organization, without replacing existing policy. If any item already exists, stop and review ownership before seeding. Apply only through the reviewed platform process. Verify authority, per-organization identity and catalog publications, team freshness when configured and cleanup before restoring intake. If verification fails, keep intake closed and reconcile current state and retained records before rollback.
 
+## GitHub repository IDs in approval settings
+
+`risk_approvals.accounts` takes a GitHub repository's numeric ID. Earlier releases accepted node IDs there; a node ID (`R_...`, or the older form starting `MDEwOlJlcG9zaXRvcnk`) now fails the plan. Before upgrading, replace each one with the numeric ID, which `gh api repos/OWNER/REPOSITORY --jq .id` prints.
+
 ## GitHub team name rules
 
 Earlier releases also blocked some teams by name, with no setting. Name rules are now inputs and empty by default, so after upgrading only `github_blocked_team_ids`, secret teams and enterprise teams (and their child teams) are blocked. To keep the earlier behaviour, set these before applying the upgrade:

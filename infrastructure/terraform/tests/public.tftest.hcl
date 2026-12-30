@@ -224,6 +224,15 @@ run "risk_approvals_refuses_github_node_ids" {
 }
 
 
+run "risk_approvals_refuses_older_github_node_ids" {
+  command = plan
+  variables {
+    risk_approvals = { accounts = ["MDEwOlJlcG9zaXRvcnkxMjM0NTY3ODk="] }
+  }
+  expect_failures = [var.risk_approvals]
+}
+
+
 run "risk_empty" {
   command = plan
   variables {

@@ -952,8 +952,10 @@ variable "risk_approvals" {
   }
 
   validation {
-    condition     = try(alltrue([for entry in var.risk_approvals.accounts : !startswith(entry, "R_")]), true)
-    error_message = "risk_approvals accounts take a GitHub repository's numeric ID, not its R_... node ID."
+    condition = try(alltrue([for entry in var.risk_approvals.accounts :
+      !startswith(entry, "R_") && !startswith(entry, "MDEwOlJlcG9zaXRvcnk")
+    ]), true)
+    error_message = "risk_approvals accounts take a GitHub repository's numeric ID, not its node ID (R_... or MDEwOlJlcG9zaXRvcnk...)."
   }
 }
 

@@ -18,7 +18,7 @@ risk_approvals = {
 - `accounts` matches exact, case-sensitive account or repository IDs across
   providers. Quote IDs and preserve leading zeroes. For a GitHub repository
   use its numeric ID, shown as `id` on the Repository line of the approval
-  message. GitHub's `R_...` node IDs never match and are refused.
+  message. GitHub's node IDs (`R_...` or the older `MDEwOlJlcG9zaXRvcnk...` form) never match and are refused.
 - `max_hours` is a positive whole number. Four hours passes this example's
   duration check. Five requires review even if a workflow would reduce the
   grant to one hour. An unspecified cloud duration requires review when
