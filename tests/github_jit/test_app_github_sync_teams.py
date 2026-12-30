@@ -140,7 +140,7 @@ def _lines(caplog, fragment):
 
 
 def _other_lines(caplog):
-    mine = ("teams_", "pinned_team_changed")
+    mine = ("teams_", "pinned_team_changed", "sync.team_blocked")
     return [r.getMessage() for r in caplog.records if not any(m in r.getMessage() for m in mine)]
 
 

@@ -5201,6 +5201,7 @@ def _statement(actions, resource):
             {
                 "GITHUB_TEAM_ORGANIZATION_ID",
                 "GITHUB_BLOCKED_TEAM_IDS",
+                "GITHUB_BLOCKED_TEAM_NAME_RULES",
                 "GITHUB_APPS",
                 "GITHUB_ORGANIZATIONS",
                 "POLICY_AUTHORITY_TABLE",
@@ -5222,6 +5223,7 @@ def _statement(actions, resource):
             {
                 "GITHUB_TEAM_ORGANIZATION_ID",
                 "GITHUB_BLOCKED_TEAM_IDS",
+                "GITHUB_BLOCKED_TEAM_NAME_RULES",
                 "GITHUB_APPS",
                 "GITHUB_ORGANIZATIONS",
                 "POLICY_AUTHORITY_TABLE",
@@ -5281,6 +5283,7 @@ _TEAM_GRANT_HANDLER = "app_github_team_grant.py"
 _TEAM_GRANT_ENVIRONMENT = {
     "GITHUB_TEAM_ORGANIZATION_ID",
     "GITHUB_BLOCKED_TEAM_IDS",
+    "GITHUB_BLOCKED_TEAM_NAME_RULES",
     "FLAG_GITHUB_JIT_GRANT_ENABLED",
     "FLAG_GITHUB_JIT_TEAM_REQUESTS",
     "KILL_SWITCHES_TABLE",
@@ -5435,6 +5438,7 @@ _TEAM_REVOKE_HANDLER = "app_github_team_revoke.py"
 _TEAM_REVOKE_ENVIRONMENT = {
     "GITHUB_TEAM_ORGANIZATION_ID",
     "GITHUB_BLOCKED_TEAM_IDS",
+    "GITHUB_BLOCKED_TEAM_NAME_RULES",
     "KILL_SWITCHES_TABLE",
     "GITHUB_TEAM_ENTITLEMENTS_TABLE",
     "GITHUB_TEAM_REVOKE_BROKER_FUNCTION_NAME",

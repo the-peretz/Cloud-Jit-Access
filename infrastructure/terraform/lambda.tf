@@ -266,8 +266,9 @@ resource "aws_lambda_function" "revoke" {
   # core.requests.create_request's Slack-identity resolution.
   environment {
     variables = {
-      GITHUB_TEAM_ORGANIZATION_ID = var.github_team_organization_id
-      GITHUB_BLOCKED_TEAM_IDS     = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_TEAM_ORGANIZATION_ID    = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS        = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAME_RULES = local.github_blocked_team_name_rules
       # AWS sandbox lease table (src/services/sandbox_lease_store.py). Declared here
       # and in this entrypoint's MANIFEST; its IAM is a standalone policy resource
       # (see the sandbox_leases policy for this role), never a widened statement.

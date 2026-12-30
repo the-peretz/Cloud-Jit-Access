@@ -168,10 +168,13 @@ def sync_teams(
     pk = layout.snapshot_pk(generation)
     items: list[dict] = [{"pk": pk, "sk": _META_SK, "members_write": members_write}]
     for team_id, team in teams.items():
+        blocked = block_reason(team_id, teams)
+        if blocked is not None:
+            logger.info("github_jit.sync.team_blocked team_id=%s block_reason=%s", team_id, blocked)
         item = {
             "pk": pk,
             "sk": f"{_TEAM_SK_PREFIX}{team_id}",
-            "block_reason": block_reason(team_id, teams),
+            "block_reason": blocked,
             **dataclasses.asdict(team),
         }
         # At most one GraphQL page (100 ids), far below the item size limit.

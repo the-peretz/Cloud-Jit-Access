@@ -2421,6 +2421,7 @@ resource "aws_lambda_function" "github_team_broker_grant" {
     variables = {
       GITHUB_TEAM_ORGANIZATION_ID    = var.github_team_organization_id
       GITHUB_BLOCKED_TEAM_IDS        = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAME_RULES = local.github_blocked_team_name_rules
       GITHUB_APPS                    = local.github_apps_env
       GITHUB_ORGANIZATIONS           = local.github_organizations_env
       POLICY_AUTHORITY_TABLE         = aws_dynamodb_table.policy_authority.name
@@ -2563,6 +2564,7 @@ resource "aws_lambda_function" "github_team_broker_revoke" {
     variables = {
       GITHUB_TEAM_ORGANIZATION_ID    = var.github_team_organization_id
       GITHUB_BLOCKED_TEAM_IDS        = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAME_RULES = local.github_blocked_team_name_rules
       GITHUB_APPS                    = local.github_apps_env
       GITHUB_ORGANIZATIONS           = local.github_organizations_env
       POLICY_AUTHORITY_TABLE         = aws_dynamodb_table.policy_authority.name
@@ -2833,6 +2835,7 @@ resource "aws_lambda_function" "github_team_grant_worker" {
     variables = {
       GITHUB_TEAM_ORGANIZATION_ID            = var.github_team_organization_id
       GITHUB_BLOCKED_TEAM_IDS                = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAME_RULES         = local.github_blocked_team_name_rules
       FLAG_GITHUB_JIT_GRANT_ENABLED          = tostring(var.flag_github_jit_grant_enabled)
       FLAG_GITHUB_JIT_TEAM_REQUESTS          = tostring(var.flag_github_jit_team_requests)
       KILL_SWITCHES_TABLE                    = aws_dynamodb_table.kill_switches.name
@@ -3021,6 +3024,7 @@ resource "aws_lambda_function" "github_team_revoke_worker" {
     variables = {
       GITHUB_TEAM_ORGANIZATION_ID             = var.github_team_organization_id
       GITHUB_BLOCKED_TEAM_IDS                 = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAME_RULES          = local.github_blocked_team_name_rules
       KILL_SWITCHES_TABLE                     = aws_dynamodb_table.kill_switches.name
       GITHUB_TEAM_ENTITLEMENTS_TABLE          = aws_dynamodb_table.github_team_entitlements.name
       GITHUB_TEAM_REVOKE_BROKER_FUNCTION_NAME = "${var.project_name}-github-team-broker-revoke"
@@ -3154,9 +3158,10 @@ resource "aws_lambda_function" "github_sync" {
 
   environment {
     variables = {
-      GITHUB_TEAM_ORGANIZATION_ID = var.github_team_organization_id
-      GITHUB_BLOCKED_TEAM_IDS     = join(",", sort(tolist(var.github_blocked_team_ids)))
-      GITHUB_BLOCKED_TEAM_NAMES   = jsonencode(var.github_blocked_team_names)
+      GITHUB_TEAM_ORGANIZATION_ID    = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS        = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAME_RULES = local.github_blocked_team_name_rules
+      GITHUB_BLOCKED_TEAM_NAMES      = jsonencode(var.github_blocked_team_names)
       # The catalog table this function publishes both snapshots into. Unset,
       # get_table_name silently falls back to src/config.py's TABLE_DEFAULTS
       # rather than raising -- which in a non-default deployment addresses a
@@ -3362,8 +3367,9 @@ resource "aws_lambda_function" "github_authority" {
 
   environment {
     variables = merge({
-      GITHUB_TEAM_ORGANIZATION_ID = var.github_team_organization_id
-      GITHUB_BLOCKED_TEAM_IDS     = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_TEAM_ORGANIZATION_ID    = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS        = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAME_RULES = local.github_blocked_team_name_rules
       # PLAN 4 TASK 10 / TASK 19a: the rollout flags this function's own
       # `count` gates, projected as FLAG_* (spec 4.4).
       #
@@ -4041,8 +4047,9 @@ resource "aws_lambda_function" "github_reconcile" {
 
   environment {
     variables = {
-      GITHUB_TEAM_ORGANIZATION_ID = var.github_team_organization_id
-      GITHUB_BLOCKED_TEAM_IDS     = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_TEAM_ORGANIZATION_ID    = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS        = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAME_RULES = local.github_blocked_team_name_rules
       # EVERY VARIABLE the handler reads is enumerated in its docstring.
       # GITHUB_ENTITLEMENTS_TABLE is read through get_table_name, which falls
       # back to src/config.py's defaults rather than raising when unset -- so

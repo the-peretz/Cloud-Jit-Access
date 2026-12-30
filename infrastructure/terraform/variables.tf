@@ -1050,6 +1050,15 @@ variable "github_blocked_team_ids" {
   }
 }
 
+# The name rules as one environment value, for every function that applies the team policy.
+locals {
+  github_blocked_team_name_rules = jsonencode({
+    names    = sort(tolist(var.github_blocked_team_reserved_names))
+    prefixes = sort(tolist(var.github_blocked_team_name_prefixes))
+    slugs    = sort(tolist(var.github_blocked_team_slugs))
+  })
+}
+
 variable "github_blocked_team_names" {
   description = "Optional display names for blocked team IDs used by catalog sync."
   type        = map(string)
@@ -1057,6 +1066,36 @@ variable "github_blocked_team_names" {
   validation {
     condition     = alltrue([for id, name in var.github_blocked_team_names : contains(var.github_blocked_team_ids, id) && trimspace(name) != ""])
     error_message = "Provide nonempty names only for blocked teams."
+  }
+}
+
+variable "github_blocked_team_name_prefixes" {
+  description = "Teams whose name or slug starts with one of these (ignoring case), and their child teams, cannot be requested. Empty blocks none."
+  type        = set(string)
+  default     = []
+  validation {
+    condition     = alltrue([for value in var.github_blocked_team_name_prefixes : trimspace(value) != ""]) && length(jsonencode(var.github_blocked_team_name_prefixes)) <= 128
+    error_message = "Use nonempty prefixes, at most 128 bytes as JSON."
+  }
+}
+
+variable "github_blocked_team_reserved_names" {
+  description = "Teams with one of these names (ignoring case), and their child teams, cannot be requested. Empty blocks none."
+  type        = set(string)
+  default     = []
+  validation {
+    condition     = alltrue([for value in var.github_blocked_team_reserved_names : trimspace(value) != ""]) && length(jsonencode(var.github_blocked_team_reserved_names)) <= 256
+    error_message = "Use nonempty names, at most 256 bytes as JSON."
+  }
+}
+
+variable "github_blocked_team_slugs" {
+  description = "Teams with one of these slugs (ignoring case), and their child teams, cannot be requested. Empty blocks none."
+  type        = set(string)
+  default     = []
+  validation {
+    condition     = alltrue([for value in var.github_blocked_team_slugs : trimspace(value) != ""]) && length(jsonencode(var.github_blocked_team_slugs)) <= 256
+    error_message = "Use nonempty slugs, at most 256 bytes as JSON."
   }
 }
 

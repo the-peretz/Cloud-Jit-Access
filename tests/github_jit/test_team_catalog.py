@@ -180,6 +180,13 @@ def test_a_published_list_is_read_back(store):
     assert status(store)["last_success_generation"] == result.generation
 
 
+def test_each_blocked_team_is_logged_with_its_reason(store, caplog):
+    caplog.set_level("INFO")
+    run(store)
+
+    assert f"github_jit.sync.team_blocked team_id={GH_ADMINS} block_reason=pinned_team" in caplog.text
+
+
 def test_blocked_teams_are_stored_but_refused(store):
     result = run(store)
 

@@ -1,7 +1,8 @@
 """Which GitHub teams can never be requested through the bot.
 
 One pure answer to "blocked, and why", shared by every check point so they cannot
-disagree. Stdlib only. The operator supplies a list of numeric team IDs.
+disagree. Stdlib only. The operator supplies a list of numeric team IDs and,
+optionally, team names, slugs and name prefixes to block; none are built in.
 Removal from a team is never subject to this policy.
 """
 
@@ -44,20 +45,45 @@ def _blocked_teams(raw: str, names: str) -> Mapping[int, str]:
     return MappingProxyType({int(i): labels[i] if isinstance(labels.get(i), str) else "" for i in ids})
 
 
+@dataclass(frozen=True)
+class NameRules:
+    """The operator's name rules, casefolded. All empty blocks nothing by name."""
+
+    names: frozenset[str] = frozenset()
+    slugs: frozenset[str] = frozenset()
+    prefixes: tuple[str, ...] = ()
+
+
+def _name_rules(raw: str) -> NameRules | None:
+    """``None`` for a setting that cannot be read, which blocks every grant."""
+    try:
+        document = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(document, dict) or not set(document) <= {"names", "slugs", "prefixes"}:
+        return None
+    rules = {}
+    for key, values in document.items():
+        if not isinstance(values, list) or not all(isinstance(value, str) and value.strip() for value in values):
+            return None
+        rules[key] = [value.strip().casefold() for value in values]
+    return NameRules(
+        names=frozenset(rules.get("names", ())),
+        slugs=frozenset(rules.get("slugs", ())),
+        prefixes=tuple(rules.get("prefixes", ())),
+    )
+
+
 # Keep the target independent of the block list so removals still work
 # if a bad list disables all new grants.
 _org = os.getenv("GITHUB_TEAM_ORGANIZATION_ID", "").strip()
 TEAM_ORGANIZATION_ID = _org if _positive_id(_org) else ""
 PINNED_TEAM_IDS = _blocked_teams(os.getenv("GITHUB_BLOCKED_TEAM_IDS", ""), os.getenv("GITHUB_BLOCKED_TEAM_NAMES", "{}"))
+NAME_RULES = _name_rules(os.getenv("GITHUB_BLOCKED_TEAM_NAME_RULES", "{}"))
 
 
 def team_policy_configured() -> bool:
-    return bool(TEAM_ORGANIZATION_ID and PINNED_TEAM_IDS)
-
-
-_PINNED_NAMES = frozenset({"gh-admins", "managed teams"})
-_PINNED_SLUGS = frozenset({"gh-admins", "managed-teams"})
-_BLOCKED_PREFIX = "team-"
+    return bool(TEAM_ORGANIZATION_ID and PINNED_TEAM_IDS and NAME_RULES is not None)
 
 
 def is_visible(team: TeamFacts) -> bool:
@@ -68,9 +94,9 @@ def is_visible(team: TeamFacts) -> bool:
 def _own_reason(team: TeamFacts) -> str | None:
     name = team.name.strip().casefold()
     slug = team.slug.strip().casefold()
-    if team.team_id in PINNED_TEAM_IDS or name in _PINNED_NAMES or slug in _PINNED_SLUGS:
+    if team.team_id in PINNED_TEAM_IDS or name in NAME_RULES.names or slug in NAME_RULES.slugs:
         return "pinned_team"
-    if name.startswith(_BLOCKED_PREFIX) or slug.startswith(_BLOCKED_PREFIX):
+    if name.startswith(NAME_RULES.prefixes) or slug.startswith(NAME_RULES.prefixes):
         return "name_prefix"
     # Allow-list both values: anything GitHub adds later stays blocked.
     if not is_visible(team):

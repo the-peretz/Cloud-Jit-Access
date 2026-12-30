@@ -124,6 +124,28 @@ def test_the_pinned_ids_cannot_be_changed_at_run_time():
         PINNED_TEAM_IDS[1] = "FinOps"
 
 
+def test_without_name_rules_only_ids_block_by_name(monkeypatch):
+    from src.github_jit import team_policy
+
+    monkeypatch.setattr(team_policy, "NAME_RULES", team_policy._name_rules("{}"))
+
+    for name in ("team-payments", "GH-Admins", "Managed Teams"):
+        assert reason(team(1, name)) is None
+    assert reason(team(2, "payments-oncall", parent=1), team(1, "team-payments")) is None
+    assert reason(team(min(PINNED_TEAM_IDS), "Renamed")) == "pinned_team"
+
+
+@pytest.mark.parametrize(
+    "raw", ["", "[]", '{"names": "x"}', '{"prefixes": [""]}', '{"slugs": [1]}', '{"prefix": ["x"]}']
+)
+def test_unreadable_name_rules_block_all_grants(monkeypatch, raw):
+    from src.github_jit import team_policy
+
+    monkeypatch.setattr(team_policy, "NAME_RULES", team_policy._name_rules(raw))
+
+    assert reason(team(1, "Ordinary")) == "unconfigured"
+
+
 def test_invalid_team_policy_blocks_all_grants(monkeypatch):
     from src.github_jit import team_policy
 

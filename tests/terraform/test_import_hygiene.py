@@ -293,7 +293,12 @@ _AZURE_SETTINGS = {
 }
 _TEAM_SETTINGS = {
     name: ("github_jit/team_policy.py", "<module>", "Team access requires an explicit target and block list")
-    for name in ("GITHUB_TEAM_ORGANIZATION_ID", "GITHUB_BLOCKED_TEAM_IDS", "GITHUB_BLOCKED_TEAM_NAMES")
+    for name in (
+        "GITHUB_TEAM_ORGANIZATION_ID",
+        "GITHUB_BLOCKED_TEAM_IDS",
+        "GITHUB_BLOCKED_TEAM_NAMES",
+        "GITHUB_BLOCKED_TEAM_NAME_RULES",
+    )
 }
 
 OPTIONAL_AT_IMPORT: dict[str, dict[str, tuple[str, str, str]]] = {
@@ -558,7 +563,7 @@ def test_optional_at_import_reads_still_exist(dotted):
         source = (REPO_ROOT / "src" / rel_file).read_text()
         tree = ast.parse(source, filename=rel_file)
         if function_name == "<module>":
-            default = "{}" if name == "GITHUB_BLOCKED_TEAM_NAMES" else ""
+            default = "{}" if name in ("GITHUB_BLOCKED_TEAM_NAMES", "GITHUB_BLOCKED_TEAM_NAME_RULES") else ""
             assert any(
                 isinstance(node, ast.Call)
                 and ast.unparse(node.func) == "os.getenv"

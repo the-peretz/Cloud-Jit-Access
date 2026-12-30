@@ -128,3 +128,15 @@ terraform state rm \
 ```
 
 Verify the legacy records still exist in AWS. Generate a fresh full plan. Confirm creation of `github_installation#<organization_id>` and its provenance per organization, without replacing existing policy. If any item already exists, stop and review ownership before seeding. Apply only through the reviewed platform process. Verify authority, per-organization identity and catalog publications, team freshness when configured and cleanup before restoring intake. If verification fails, keep intake closed and reconcile current state and retained records before rollback.
+
+## GitHub team name rules
+
+Earlier releases also blocked some teams by name, with no setting. Name rules are now inputs and empty by default, so after upgrading only `github_blocked_team_ids`, secret teams and enterprise teams (and their child teams) are blocked. To keep the earlier behaviour, set these before applying the upgrade:
+
+```hcl
+github_blocked_team_name_prefixes  = ["team-"]
+github_blocked_team_reserved_names = ["gh-admins", "managed teams"]
+github_blocked_team_slugs          = ["gh-admins", "managed-teams"]
+```
+
+Then run a team sync and check the `github_jit.sync.team_blocked` log lines against the teams you expect to be blocked.

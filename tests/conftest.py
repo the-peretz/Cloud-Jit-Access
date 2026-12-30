@@ -53,6 +53,9 @@ _TEAM_NAMES = {
 }
 os.environ["GITHUB_BLOCKED_TEAM_IDS"] = ",".join(map(str, _TEAM_NAMES))
 os.environ["GITHUB_BLOCKED_TEAM_NAMES"] = json.dumps(_TEAM_NAMES)
+os.environ["GITHUB_BLOCKED_TEAM_NAME_RULES"] = json.dumps(
+    {"names": ["gh-admins", "managed teams"], "slugs": ["gh-admins", "managed-teams"], "prefixes": ["team-"]}
+)
 os.environ["JIT_PROVIDERS"] = "aws,tencent,alicloud"
 os.environ["SLACK_BOT_TOKEN"] = "xoxb-test-token"
 os.environ["SLACK_SIGNING_SECRET"] = "test-signing-secret"
