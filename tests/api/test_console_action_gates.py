@@ -39,6 +39,8 @@ def signed(make_client):
 
 def _record(**overrides):
     fields = dict(request_id="r-1", status="approved", user_email="someone@example.com", cloud_provider="aws")
+    # What core.grants.revoke leaves at their defaults for a grant that is not an agent session.
+    fields.update(issued_credentials_expire_at=None, issued_credentials_unreadable=False)
     fields.update(overrides)
     return MagicMock(**fields)
 

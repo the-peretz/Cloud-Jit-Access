@@ -32,6 +32,7 @@ from src.core.sandbox import work_hook
 from src.core.sandbox.ownership import SETTLED
 from src.core.sources import REVOKE_ONLY_SOURCES, validate_source
 from src.services.dynamo import (
+    latest_agent_credential_expiry,
     REVOCATION_CLEARED_ATTRIBUTES,
     expire_request_for_matching_schedule,
     get_access_request,
@@ -537,14 +538,12 @@ def revoke_now(
             current_status=request.status,
         )
 
-    # Phase 1 agent_session grants never mint an actual cloud credential
-    # (vending_generation="none", see src/core/agent_grants.py) -- reaching
-    # "approved" only freezes the compiled session policy a LATER phase will
-    # hand to STS. There is therefore no live provider-side grant for
-    # get_provider(...).revoke_role to revoke, and request.permission on an
-    # agent_session row is a comma-joined scope list (e.g. "s3-read"), not a
-    # real IAM role name a provider adapter could act on. Route straight to
-    # the plain durable transition instead -- no provider call at all.
+    # An agent_session grant has no role assignment at the provider to remove:
+    # request.permission is a comma-joined scope list, not a role name. Revoking
+    # it records the transition and writes a tombstone, which refuses further
+    # credentials. Credentials already issued (src/core/vending.py) are not
+    # recalled and work until their own expiry, at most one hour after issue;
+    # the latest of those is reported to the caller and in the audit entry.
     if request.grant_kind == "agent_session":
         revoked_at = datetime.now(timezone.utc).isoformat()
         changed = revoke_request_for_actor(
@@ -561,6 +560,45 @@ def revoke_now(
             actor,
             source,
         )
+        # Tombstone straight AFTER the status transition succeeded, never before:
+        # a transition that failed must not leave a tombstone behind for a grant
+        # that (as far as the durable record is concerned) was never revoked.
+        # Ordering here is transition -> tombstone -> ledger read -> audit.
+        #
+        # If the tombstone write fails, this must FAIL LOUDLY (raise) rather than
+        # swallow like the audit emit below: an operator who gets a success
+        # response must be able to trust the grant can no longer be vended. The
+        # status transition has already committed, so a retry or the vending
+        # path's own status check sees a dead grant; the exception means the
+        # additional, existence-based tombstone defense (spec 3.9) is missing.
+        # It is held until the revocation is in the audit log.
+        tombstone_error = None
+        try:
+            tombstone_grant(request_id, reason=f"revoked by {actor}")
+        except Exception as error:
+            logger.exception(
+                "Tombstone write failed after a successful agent_session revoke "
+                "transition (request_id=%s, actor=%s) -- status is already "
+                "revoked, but the existence-based tombstone defense is missing "
+                "and needs operator attention",
+                request_id,
+                actor,
+            )
+            tombstone_error = error
+
+        issued = {}
+        try:
+            expires_at = latest_agent_credential_expiry(request_id)
+            if expires_at is not None:
+                issued["issued_credentials_expire_at"] = expires_at
+        except Exception as error:
+            # Informational only: the revocation above stands either way.
+            logger.error(
+                "Could not read the issued credentials of a revoked agent session (request_id=%s, exception_class=%s)",
+                request_id,
+                type(error).__name__,
+            )
+            issued["issued_credentials_unreadable"] = True
         try:
             audit.emit(
                 "grant.revoked",
@@ -576,44 +614,22 @@ def revoke_now(
                     "action_source": source,
                     "reason": reason,
                     "grant_kind": "agent_session",
+                    **issued,
                 },
             )
         except Exception:  # pragma: no cover - emit already swallows
             logger.warning("Audit emission raised unexpectedly for grant.revoked")
 
-        # Tombstone AFTER the status transition succeeded, never before: a
-        # transition that failed must not leave a tombstone behind for a
-        # grant that (as far as the durable record is concerned) was never
-        # revoked. Ordering here is transition -> audit -> tombstone -> return.
-        #
-        # If the tombstone write itself fails, this must FAIL LOUDLY (raise)
-        # rather than swallow like the audit emit above: an operator who
-        # calls revoke() and gets a success response must be able to trust
-        # the grant can no longer be vended. It is safe to raise here even
-        # though the status transition already committed -- request.status is
-        # already "revoked" in the durable record, so a caller retrying (or
-        # the vending path's own status check) sees a dead grant either way;
-        # this exception only means the *additional*, existence-based
-        # tombstone defense (spec 3.9) did not get laid down and needs
-        # operator attention.
-        try:
-            tombstone_grant(request_id, reason=f"revoked by {actor}")
-        except Exception:
-            logger.exception(
-                "Tombstone write failed after a successful agent_session revoke "
-                "transition (request_id=%s, actor=%s) -- status is already "
-                "revoked, but the existence-based tombstone defense is missing "
-                "and needs operator attention",
-                request_id,
-                actor,
-            )
-            raise
+        if tombstone_error is not None:
+            raise tombstone_error
 
         request.status = "revoked"
         request.revoked_by = actor
         request.revoked_at = revoked_at
         for attribute in REVOCATION_CLEARED_ATTRIBUTES:
             setattr(request, attribute, None)
+        for name, value in issued.items():
+            setattr(request, name, value)
         return request
 
     role_name = request.permission

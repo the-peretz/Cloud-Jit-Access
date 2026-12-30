@@ -22,6 +22,7 @@ ACTIONS = frozenset(
         "agent.owner.approved",
         "agent.owner.denied",
         "agent.request.created",
+        "agent.request.create_failed",
         "agent.request.deduped",
         "agent.request.rate_limit_degraded",
         "agent.request.rate_limited",

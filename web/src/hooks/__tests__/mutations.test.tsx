@@ -160,6 +160,7 @@ describe("mutation hooks", () => {
     expect(keys).toContain("requests");
     expect(keys).toContain("grants");
     expect(keys).toContain("audit");
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["request", "r-7"] });
   });
 
   it("useDenyRequest sends the reason", async () => {
@@ -179,6 +180,7 @@ describe("mutation hooks", () => {
     expect(keys).toContain("requests");
     expect(keys).toContain("grants");
     expect(keys).toContain("audit");
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["request", "r-7"] });
   });
 
   it("useRevokeGrant targets the request id and omits an absent reason", async () => {
@@ -206,6 +208,7 @@ describe("mutation hooks", () => {
     expect(keys).toContain("requests");
     expect(keys).toContain("grants");
     expect(keys).toContain("audit");
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["request", "r-7"] });
   });
 
   it("useRevokeGrant invalidates grants when the revoke is only queued", async () => {

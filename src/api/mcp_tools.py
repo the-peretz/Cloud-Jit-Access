@@ -673,7 +673,11 @@ def register(server: MCPServer) -> None:
         # falls back to the pre-repair row (read availability preserved --
         # the repair attempt is not allowed to make an otherwise-successful
         # read less reliable than it was before this feature existed).
-        if getattr(request, "grant_kind", None) == "agent_session" and is_owner_confirmation_expired(request):
+        # A row already timed out goes through too: the same call releases a
+        # confirmation slot the earlier transition may have left behind.
+        if getattr(request, "grant_kind", None) == "agent_session" and (
+            request.status == "owner_confirmation_timeout" or is_owner_confirmation_expired(request)
+        ):
             repaired = False
             try:
                 repaired = timeout_owner_confirmation(request.request_id)

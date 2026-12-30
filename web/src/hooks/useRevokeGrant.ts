@@ -14,7 +14,7 @@ export interface RevokeGrantVars {
  * `POST /v1/grants/{request_id}/revoke`. No optimistic update. A pool-account
  * grant answers 202 `revoke_queued` (see `isRevokeQueued`): the row is still
  * live until the queue runs, but the lists are invalidated all the same. On success,
- * invalidate `["requests"]`, `["grants"]`, and `["audit"]` — same set as
+ * invalidate `["request", id]`, `["requests"]`, `["grants"]`, and `["audit"]` — same set as
  * approve/deny, since a revoke changes a request's terminal status too.
  */
 export function useRevokeGrant() {
@@ -23,8 +23,9 @@ export function useRevokeGrant() {
 
   return useMutation<MutationResult | RevokeQueuedResult, Error, RevokeGrantVars>({
     mutationFn: (vars) => api.revokeGrant(vars.requestId, vars.reason),
-    onSuccess: () =>
+    onSuccess: (_data, vars) =>
       Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["request", vars.requestId] }),
         queryClient.invalidateQueries({ queryKey: ["requests"] }),
         queryClient.invalidateQueries({ queryKey: ["grants"] }),
         queryClient.invalidateQueries({ queryKey: ["audit"] }),

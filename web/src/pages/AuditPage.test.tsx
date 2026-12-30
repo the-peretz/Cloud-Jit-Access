@@ -680,12 +680,11 @@ describe("AuditPage", () => {
     });
 
     /**
-     * The select must offer EXACTLY the shipped actions the console knows:
-     * the ten request/grant/sync ones plus the fourteen `sandbox.*` lease
-     * actions (`src/core/audit.py::ACTIONS`). An extra option is a guaranteed 422
+     * The select must offer EXACTLY the actions of
+     * `src/core/audit.py::ACTIONS`. An extra option is a guaranteed 422
      * `invalid_filter`; a missing one makes real events unfilterable.
      */
-    it("offers exactly the shipped actions, sandbox lease actions included", async () => {
+    it("offers exactly the shipped actions", async () => {
       asAdmin();
       renderApp(<AuditPage />, { route: ROUTE });
       const select = await screen.findByLabelText<HTMLSelectElement>("Action");
@@ -694,12 +693,31 @@ describe("AuditPage", () => {
         .filter(Boolean); // drop the "All" placeholder
       expect(values).toEqual([
         "request.created",
+        "request.create_failed",
+        "request.duplicate_refused",
+        "request.eligibility_denied",
+        "request.replaced",
         "request.approved",
+        "request.approve_failed",
+        "request.approve_blocked",
         "request.auto_approved",
         "request.denied",
+        "request.deny_failed",
         "grant.created",
         "grant.revoked",
+        "grant.revoke_failed",
         "grant.expired",
+        "grant.expire_failed",
+        "agent.request.created",
+        "agent.request.create_failed",
+        "agent.request.deduped",
+        "agent.request.rate_limited",
+        "agent.request.rate_limit_degraded",
+        "agent.request.timeout",
+        "agent.owner.approved",
+        "agent.owner.denied",
+        "agent.admin.approved",
+        "agent.admin.denied",
         "sync.requested",
         "sync.completed",
         "sync.failed",
@@ -718,6 +736,17 @@ describe("AuditPage", () => {
         "sandbox.stale_processing_failed",
         "sandbox.lease_operator_resolved",
         "config.identity_changed",
+        "config.auto_approve_changed",
+        "console_roles.updated",
+        "api_key.created",
+        "api_key.revoked",
+        "ruleset.updated",
+        "policy.created",
+        "policy.updated",
+        "policy.deleted",
+        "workflow.created",
+        "workflow.updated",
+        "workflow.deleted",
         "scim.user_provisioned",
         "scim.user_updated",
         "scim.user_deactivated",
