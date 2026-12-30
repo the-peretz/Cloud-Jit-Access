@@ -12,12 +12,6 @@ from src.services import direct_assignment, grant_execution
 SNAPSHOT = {"provider_principal_id": "u-1", "provider_permission_id": "p-1"}
 
 
-@pytest.fixture(autouse=True)
-def _existing_assignment_check_off():
-    """Overrides the suite-wide stub: these tests exercise the real check."""
-    yield
-
-
 def _request(provider="tencent", check=direct_assignment.REQUIRED, **extra):
     request = AccessRequest.create(
         user_email="a@example.com",

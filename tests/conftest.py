@@ -773,8 +773,12 @@ def azure_flag_state(request, monkeypatch):
     kill_switches.reset_cache()
 
 
-@pytest.fixture(autouse=True)
-def _existing_assignment_check_off():
-    """Approval tests use stand-in providers with no assignment listing; the check has its own tests."""
-    with patch("src.services.direct_assignment.applies", return_value=False):
+@pytest.fixture
+def stored_assignment_marks():
+    """For approval tests that stub the request row's writes: stubs the two writes of the existing-assignment
+    check as well. The check itself still runs, against the stand-in provider's ``has_direct_assignment``."""
+    with (
+        patch("src.services.direct_assignment.mark_direct_assignment_checked", return_value=True),
+        patch("src.services.direct_assignment.release_direct_assignment_check"),
+    ):
         yield
