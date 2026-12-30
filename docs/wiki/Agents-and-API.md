@@ -4,6 +4,16 @@
 
 The REST API supports the console and integrations. MCP clients use `POST /mcp` on the API domain. Tool availability depends on the authenticated principal, authorized scopes and enabled providers. Start with discovery using a test identity.
 
+## Sign-in for registered clients
+
+A client registers itself at `POST /oauth/register` and needs no credential to do so. It then acts with the access of whoever signs in through it, so the service asks that person first.
+
+1. `/oauth/authorize` shows a page with the name the client chose and the host that will receive the result of the sign-in. Check both. The name is not verified.
+2. **Continue** goes to the identity provider. **Cancel** ends the sign-in and sends nothing to the client.
+3. The sign-in must finish in the same browser that pressed **Continue**. Start again from the client if the browser blocks cookies, the link was opened elsewhere or more than ten minutes passed.
+
+The console sign-in does not show this page. Register redirect URIs with a plain host: no user information or percent escapes, and punycode for international domain names. The client must start at the API domain advertised by discovery, because the browser cookies belong to that host.
+
 ## Request access for a person
 
 An authorized client can use the following [MCP tools](../../src/api/mcp_tools.py). This example describes a sequence of calls, using synthetic values.

@@ -202,6 +202,7 @@ class TestAuthorizeIsRateLimited:
         must be `authz:<ip>`, never a bare IP -- bucket rows share the
         OauthClients table with real client rows (see rate_limit.py's module
         docstring)."""
+        registered_client.return_value["first_party"] = True
         calls = []
 
         def recording_fake(bucket_key, **kwargs):

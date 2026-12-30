@@ -1,10 +1,12 @@
 """The OAuth 2.1 authorization-server endpoints, served by this API Lambda.
 
-All four routes here are UNAUTHENTICATED in the API-key/JWT sense -- they are
+The routes here are UNAUTHENTICATED in the API-key/JWT sense -- they are
 how a caller obtains a credential in the first place. Each carries its own
 protection instead: a rate limit on /oauth/register and /oauth/token, a
 registered-client + exact-redirect + PKCE check on /oauth/authorize, and
-state/nonce binding plus full ID-token verification on /oauth/callback.
+state/nonce binding plus full ID-token verification on /oauth/callback. A
+client that is not first-party also needs the person's confirmation, and its
+callback must come from the browser that gave it (src/api/oauth/consent.py).
 
 **Error shape.** These routes answer with the OAUTH error envelope
 (``{"error": ..., "error_description": ...}``, RFC 6749 section 5.2), NOT the
@@ -28,6 +30,7 @@ from urllib.parse import urlencode, urlsplit
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
+from src.api.oauth import consent
 from src.api.oauth.config import (
     canonical_resource_uri,
     get_api_base_url,
@@ -49,10 +52,14 @@ from src.api.oauth.rate_limit import (
     ip_bucket_key,
 )
 from src.api.oauth.store import (
+    CONFIRMATION_PREFIX,
     attach_identity_to_flow,
     authenticate_access_token,
     authenticate_refresh_token,
+    claim_confirmation,
     consume_flow_code,
+    cookie_matches,
+    create_confirmation,
     create_flow,
     family_ceiling,
     find_revoked_refresh_record,
@@ -60,6 +67,7 @@ from src.api.oauth.store import (
     get_client,
     get_flow,
     issue_token_pair,
+    new_cookie_secret,
     new_session_id,
     revoke_session,
     revoke_token,
@@ -67,7 +75,7 @@ from src.api.oauth.store import (
     touch_client,
 )
 from src.api.oauth.tokens import S256_CHALLENGE_RE, verify_pkce_s256
-from src.api.oauth.validation import redirect_uri_matches, validate_redirect_uris
+from src.api.oauth.validation import redirect_host, redirect_uri_matches, validate_redirect_uris
 from src.api.origin_verify import ORIGIN_VERIFY_HEADER, arrived_through_edge
 
 logger = logging.getLogger(__name__)
@@ -112,7 +120,7 @@ async def register_client(request: Request):
 
     A registered client holds NO privilege: it cannot read anything, and a
     token still requires a real JumpCloud login by a real human (spec section
-    6). The row is rate-limited by source IP, capped in redirect-URI count, and
+    6) who first confirmed the client on the /oauth/authorize page. The row is rate-limited by source IP, capped in redirect-URI count, and
     TTLs out after 90 days.
     """
     bucket = ip_bucket_key(_source_ip(request))
@@ -194,10 +202,81 @@ JUMPCLOUD_SCOPE = "openid email profile"
 _STATE_BYTES = 32
 
 
+def _authorize_allowed(request: Request) -> bool:
+    """The per-address bucket shared by the browser-facing sign-in steps."""
+    try:
+        return consume_oauth_token(
+            authorize_bucket_key(_source_ip(request)),
+            capacity=AUTHORIZE_CAPACITY,
+            refill_per_second=AUTHORIZE_REFILL_PER_SECOND,
+        )
+    except Exception as error:
+        # FAIL CLOSED, mirroring /oauth/register: these are anonymous and write rows.
+        logger.warning(
+            "oauth authorize/callback rate limit failed (exception_class=%s)",
+            type(error).__name__,
+        )
+        return False
+
+
+def _open_provider_leg(
+    *,
+    client_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    client_state,
+    resource: str,
+    browser_hash: str | None = None,
+) -> tuple[str, str]:
+    """Open the flow and return ``(identity provider URL, state)``."""
+    # PUBLIC config only -- this never needs the client secret, and
+    # get_broker_config() would pay an uncached SSM get_parameter per login.
+    broker = get_broker_public_config()
+    jumpcloud_state = secrets.token_urlsafe(_STATE_BYTES)
+    if broker.get("console_revision"):
+        jumpcloud_state += "." + broker["console_revision"]
+    jumpcloud_nonce = secrets.token_urlsafe(_STATE_BYTES)
+
+    create_flow(
+        # The flow id IS the JumpCloud-leg state, so /oauth/callback -- which
+        # receives only `state` -- resolves the flow with one keyed GetItem.
+        flow_id=jumpcloud_state,
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        code_challenge=code_challenge,
+        # The CLIENT's state is stored and echoed back verbatim at the end of
+        # the flow. It is never forwarded to JumpCloud: our JumpCloud-leg state
+        # is what we later trust to identify the flow, so a client must not be
+        # able to choose it.
+        client_state=client_state,
+        jumpcloud_state=jumpcloud_state,
+        jumpcloud_nonce=jumpcloud_nonce,
+        # Task 7 re-checks the TOKEN request's `resource` against this, so the
+        # two legs of one flow cannot name different resources.
+        resource=resource,
+        browser_hash=browser_hash,
+    )
+
+    # The flow ID is live anti-CSRF state. Keep even its prefix private.
+    logger.info("oauth authorize -> jumpcloud")
+    query = urlencode(
+        {
+            "response_type": "code",
+            "client_id": broker["client_id"],
+            "redirect_uri": f"{get_api_base_url()}/oauth/callback",
+            "scope": JUMPCLOUD_SCOPE,
+            "state": jumpcloud_state,
+            "nonce": jumpcloud_nonce,
+        }
+    )
+    return f"{broker['authorization_endpoint']}?{query}", jumpcloud_state
+
+
 @router.get("/oauth/authorize", include_in_schema=False)
 async def authorize(request: Request):
-    """Begin a login. Validates the client leg, opens a flow, and 302s the
-    browser to JumpCloud.
+    """Begin a login. Validates the client leg, then either 302s a first-party
+    browser to JumpCloud or, for a registered client, asks the person to
+    confirm (``confirm_authorization``).
 
     **Every rejection below answers our own error document rather than
     redirecting.** RFC 6749 4.1.2.1 permits redirecting an error to the client
@@ -210,22 +289,7 @@ async def authorize(request: Request):
     is a separate exchange with its own confidential-client secret, sent
     server-side from /oauth/callback and never on a URL a browser follows.
     """
-    bucket = authorize_bucket_key(_source_ip(request))
-    try:
-        allowed = consume_oauth_token(
-            bucket,
-            capacity=AUTHORIZE_CAPACITY,
-            refill_per_second=AUTHORIZE_REFILL_PER_SECOND,
-        )
-    except Exception as error:
-        # FAIL CLOSED, mirroring /oauth/register: both endpoints are anonymous
-        # and authorize writes a row per request.
-        logger.warning(
-            "oauth authorize/callback rate limit failed (exception_class=%s)",
-            type(error).__name__,
-        )
-        allowed = False
-    if not allowed:
+    if not _authorize_allowed(request):
         return _oauth_error("temporarily_unavailable", "Too many attempts", 429)
 
     params = request.query_params
@@ -272,54 +336,101 @@ async def authorize(request: Request):
         return _oauth_error("invalid_target", "resource is not a resource served by this server", 400)
     accepted_resource = presented_resource or canonical_resource_uri()
 
-    # PUBLIC config only -- authorize never needs the client secret, and
-    # get_broker_config() would pay an uncached SSM get_parameter per login.
-    broker = get_broker_public_config()
-    jumpcloud_state = secrets.token_urlsafe(_STATE_BYTES)
-    if broker.get("console_revision"):
-        jumpcloud_state += "." + broker["console_revision"]
-    jumpcloud_nonce = secrets.token_urlsafe(_STATE_BYTES)
+    # The flag comes from the CLIENT ROW, never from the request.
+    if client.get("first_party"):
+        # No touch_client: a first-party row is terraform-managed
+        # (`aws_dynamodb_table_item.spa_console_client`) and carries no TTL by
+        # design, so stamping one on at every console login would both put that
+        # resource into perpetual drift and set an expiry on the one client row
+        # that must never expire.
+        location, _state = _open_provider_leg(
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            code_challenge=code_challenge,
+            client_state=params.get("state"),
+            resource=accepted_resource,
+        )
+        return RedirectResponse(location, status_code=302)
 
-    create_flow(
-        # The flow id IS the JumpCloud-leg state, so /oauth/callback -- which
-        # receives only `state` -- resolves the flow with one keyed GetItem.
-        flow_id=jumpcloud_state,
+    host = redirect_host(redirect_uri)
+    if host is None:
+        return _oauth_error("invalid_request", "redirect_uri must name a plain host", 400)
+    confirmation_id, page_secret = create_confirmation(
         client_id=client_id,
         redirect_uri=redirect_uri,
         code_challenge=code_challenge,
-        # The CLIENT's state is stored and echoed back verbatim at the end of
-        # the flow. It is never forwarded to JumpCloud: our JumpCloud-leg state
-        # is what we later trust to identify the flow, so a client must not be
-        # able to choose it.
         client_state=params.get("state"),
-        jumpcloud_state=jumpcloud_state,
-        jumpcloud_nonce=jumpcloud_nonce,
-        # Task 7 re-checks the TOKEN request's `resource` against this, so the
-        # two legs of one flow cannot name different resources.
         resource=accepted_resource,
     )
-    # An actively used DCR client never expires under its owner (spec section
-    # 4). A FIRST-PARTY client is skipped: its row is terraform-managed
-    # (`aws_dynamodb_table_item.spa_console_client`) and carries no TTL by
-    # design, so stamping one on at every console login would both put that
-    # resource into perpetual drift and set an expiry on the one client row
-    # that must never expire.
-    if not client.get("first_party"):
-        touch_client(client_id)
-
-    # The flow ID is live anti-CSRF state. Keep even its prefix private.
-    logger.info("oauth authorize -> jumpcloud")
-    query = urlencode(
-        {
-            "response_type": "code",
-            "client_id": broker["client_id"],
-            "redirect_uri": f"{get_api_base_url()}/oauth/callback",
-            "scope": JUMPCLOUD_SCOPE,
-            "state": jumpcloud_state,
-            "nonce": jumpcloud_nonce,
-        }
+    # An actively used DCR client never expires under its owner (spec section 4).
+    touch_client(client_id)
+    page = consent.confirmation_page(
+        client_name=str(client.get("client_name") or DEFAULT_CLIENT_NAME),
+        redirect_host=host,
+        confirmation_id=confirmation_id,
     )
-    return RedirectResponse(f"{broker['authorization_endpoint']}?{query}", status_code=302)
+    consent.set_cookie(page, consent.page_cookie_name(confirmation_id), page_secret)
+    return page
+
+
+def _is_same_origin(request: Request) -> bool:
+    """Whether a form POST can have come from our own page.
+
+    ``Origin: null`` is expected: the page sends no referrer, and browsers then
+    send a null origin on its form POST. Sec-Fetch-Site and the page cookie
+    still distinguish it.
+    """
+    if request.headers.get("sec-fetch-site", "same-origin") != "same-origin":
+        return False
+    origin = request.headers.get("origin")
+    if origin is None or origin == "null":
+        return True
+    base = urlsplit(get_api_base_url())
+    return origin.lower() == f"{base.scheme}://{base.netloc}".lower()
+
+
+@router.post("/oauth/authorize", include_in_schema=False)
+async def confirm_authorization(request: Request):
+    """The person's answer on the confirmation page.
+
+    Continue opens the flow, binds it to this browser with a cookie and sends
+    the browser to the identity provider. Cancel stays here: nothing is sent to
+    the client's address.
+    """
+    if not _authorize_allowed(request):
+        return consent.message_page("Try again shortly", "Too many attempts.", 429)
+    if not _is_same_origin(request):
+        return consent.message_page("Sign-in refused", "This request came from another site.", 403)
+
+    form = await request.form()
+    confirmation_id = form.get("request")
+    page_cookie = consent.page_cookie_name(confirmation_id) if isinstance(confirmation_id, str) else ""
+    pending = claim_confirmation(confirmation_id, request.cookies.get(page_cookie))
+    if pending is None or get_client(pending.get("client_id")) is None:
+        return consent.message_page(
+            "Sign-in expired",
+            "This sign-in request has expired or was already used. Start again from the application.",
+            400,
+        )
+
+    if form.get("decision") != "continue":
+        response = consent.message_page("Sign-in cancelled", "Nothing was sent. You can close this page.", 200)
+        consent.clear_cookie(response, page_cookie)
+        return response
+
+    browser_secret, browser_hash = new_cookie_secret()
+    location, state = _open_provider_leg(
+        client_id=pending["client_id"],
+        redirect_uri=pending["redirect_uri"],
+        code_challenge=pending["code_challenge"],
+        client_state=pending.get("client_state"),
+        resource=pending.get("resource") or "",
+        browser_hash=browser_hash,
+    )
+    response = RedirectResponse(location, status_code=303, headers=consent.SECURITY_HEADERS)
+    consent.set_cookie(response, consent.browser_cookie_name(state), browser_secret)
+    consent.clear_cookie(response, page_cookie)
+    return response
 
 
 @router.get("/oauth/callback", include_in_schema=False)
@@ -332,22 +443,7 @@ async def callback(request: Request):
     or unknown ``state`` therefore ends in our own error page, never in a
     redirect to anywhere.
     """
-    bucket = authorize_bucket_key(_source_ip(request))
-    try:
-        allowed = consume_oauth_token(
-            bucket,
-            capacity=AUTHORIZE_CAPACITY,
-            refill_per_second=AUTHORIZE_REFILL_PER_SECOND,
-        )
-    except Exception as error:
-        # FAIL CLOSED, mirroring /oauth/register: both endpoints are anonymous
-        # and authorize writes a row per request.
-        logger.warning(
-            "oauth authorize/callback rate limit failed (exception_class=%s)",
-            type(error).__name__,
-        )
-        allowed = False
-    if not allowed:
+    if not _authorize_allowed(request):
         return _oauth_error("temporarily_unavailable", "Too many attempts", 429)
 
     params = request.query_params
@@ -384,10 +480,24 @@ async def callback(request: Request):
             headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
         )
 
-    flow = get_flow(state)
+    flow = None if state.startswith(CONFIRMATION_PREFIX) else get_flow(state)
     if flow is None:
         logger.warning("oauth callback with an unrecognized state")
         return _oauth_error("invalid_request", "Unrecognized or expired login", 400)
+
+    # A registered client's sign-in must return to the browser that confirmed
+    # it. Checked before anything is exchanged or issued.
+    client = get_client(flow.get("client_id"))
+    browser_cookie = None
+    if not (client and client.get("first_party")):
+        browser_cookie = consent.browser_cookie_name(state)
+        if not cookie_matches(flow.get("browser_hash"), request.cookies.get(browser_cookie)):
+            logger.warning("oauth callback without the confirming browser's cookie")
+            return _oauth_error(
+                "access_denied",
+                "This sign-in was not confirmed in this browser. Start again from the application.",
+                400,
+            )
 
     # A flow that already carries a code has already completed. Re-running the
     # callback would mint a SECOND authorization code for one login.
@@ -423,7 +533,10 @@ async def callback(request: Request):
     if flow.get("client_state"):
         query["state"] = flow["client_state"]
     separator = "&" if urlsplit(flow["redirect_uri"]).query else "?"
-    return RedirectResponse(f"{flow['redirect_uri']}{separator}{urlencode(query)}", status_code=302)
+    response = RedirectResponse(f"{flow['redirect_uri']}{separator}{urlencode(query)}", status_code=302)
+    if browser_cookie:
+        consent.clear_cookie(response, browser_cookie)
+    return response
 
 
 #: RFC 6749 5.1: a token response MUST NOT be cached anywhere.
