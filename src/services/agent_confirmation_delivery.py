@@ -31,7 +31,12 @@ from src.core.agent_scope_catalog import SCOPES
 from src.core.config import get_approval_channel
 from src.models.request import AccessRequest
 from src.services import dynamo as dynamo_service
-from src.services.notifications import SLACK_USER_ID_PATTERN, escape_mrkdwn_text
+from src.services.notifications import (
+    SLACK_USER_ID_PATTERN,
+    escape_mrkdwn_text,
+    response_channel,
+    response_ts,
+)
 from src.services.slack_client import get_slack_client
 
 logger = logging.getLogger(__name__)
@@ -331,9 +336,10 @@ def send_owner_confirmation_dm(request: AccessRequest) -> None:
         unfurl_media=False,
     )
     try:
-        channel_id = response.get("channel") if isinstance(response, dict) else None
-        message_ts = response.get("ts") if isinstance(response, dict) else None
-        if isinstance(channel_id, str) and channel_id and isinstance(message_ts, str) and message_ts:
+        # The client answers with a SlackResponse, which is not a dict.
+        channel_id = response_channel(response, "")
+        message_ts = response_ts(response)
+        if channel_id and message_ts:
             dynamo_service.update_approval_message_coordinates(
                 request.request_id,
                 channel_id=channel_id,

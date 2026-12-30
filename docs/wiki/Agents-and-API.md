@@ -46,10 +46,12 @@ The [agent tools](../../src/api/mcp_agent_tools.py) require an agent OAuth conne
 
 1. Use `list_agent_scopes` to inspect the permitted scope IDs for the target.
 2. Call `request_agent_access` with the account, the smallest useful set of scopes and a reason the owner can evaluate. The owner receives a Slack confirmation.
-3. Check `get_request_status`. A pending request still needs a decision. Reuse its ID.
+3. Check `get_request_status`. A pending request still needs a decision. Reuse its ID. The access rules are checked again when the owner confirms and when an administrator approves. A deny at either step closes the request with the reason. If the rules cannot be read at administrator approval, nothing is decided and the administrator can try again.
 4. Once approved, use `get_agent_session_credentials` only in the intended execution environment. Check expiration before starting a long task.
 
 Keep credential responses out of model transcripts, shell history, logs, screenshots and issue reports. If the client cannot keep credentials private, stop at request status. Test denial and expiry before allowing an agent to run unattended.
+
+Revoking an agent session refuses new credentials at once, but does not recall credentials already issued. They keep working until their own expiry: up to one hour after issue for read access and 30 minutes for write access. For an agent session, the revoke response and the `grant.revoked` audit entry carry `issued_credentials_expire_at`, the latest recorded expiry, which may already be past. It is absent when no issuance is recorded; a failed ledger write or a request still in progress at the moment of revocation is not included. `issued_credentials_unreadable` means the ledger could not be read, so assume the full lifetime.
 
 ## API key rotation
 

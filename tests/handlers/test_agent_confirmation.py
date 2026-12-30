@@ -26,7 +26,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from src.core.errors import InvalidState, NotAuthorized, NotFound, PolicyViolation
+from src.core.errors import InvalidState, NotAuthorized, NotFound, PolicyViolation, Transient
 from src.handlers import agent_confirmation
 from src.models.request import AccessRequest
 
@@ -514,3 +514,16 @@ def test_ack_agent_action_acks_immediately():
     ack = MagicMock()
     agent_confirmation.ack_agent_action(ack)
     ack.assert_called_once_with()
+
+
+def test_admin_approve_with_unreadable_rules_tells_the_admin_and_keeps_the_buttons():
+    client = _FakeClient()
+    body = _body("agent_admin_approve", "agent-abc", user_id="UADMIN")
+
+    with patch.object(agent_confirmation, "agent_grants") as mock_grants:
+        mock_grants.admin_decision.side_effect = Transient("The access rules could not be read.", reason_code="x")
+        with patch.object(agent_confirmation, "SlackMessagePresenter") as presenter:
+            agent_confirmation.handle_agent_admin_action(body=body, client=client, respond=None)
+
+    presenter.return_value.notify_actor.assert_called_once_with("UADMIN", "The access rules could not be read.")
+    assert client.updated == []

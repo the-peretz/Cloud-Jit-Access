@@ -1,6 +1,10 @@
+import ast
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+
+from src.core import audit
 
 
 class TestActionEnum:
@@ -89,6 +93,7 @@ class TestActionEnum:
                 # this the only record a human ever sees of what it asked
                 # for and who let it through.
                 "agent.request.created",
+                "agent.request.create_failed",
                 "agent.request.deduped",
                 "agent.owner.approved",
                 "agent.owner.denied",
@@ -389,3 +394,22 @@ def test_sync_requested_writes_a_row(mock_put):
     item = mock_put.call_args.args[0]
     assert item["action"] == "sync.requested" and item["actor_type"] == "oauth_user"
     assert item["details"] == {"trigger": "manual"} and "provider" not in item
+
+
+def test_every_literal_action_passed_to_emit_is_listed():
+    """emit drops an unlisted action with only a warning, so a missing name loses the event."""
+    emitted = {}
+    for path in (Path(__file__).resolve().parents[2] / "src").rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
+            is_audit = name == "emit" and (
+                isinstance(node.func, ast.Name) or getattr(node.func.value, "id", None) == "audit"
+            )
+            first = node.args[0]
+            if is_audit and isinstance(first, ast.Constant) and isinstance(first.value, str):
+                emitted[first.value] = path.name
+
+    assert "agent.request.create_failed" in emitted
+    assert {action: where for action, where in emitted.items() if action not in audit.ACTIONS} == {}

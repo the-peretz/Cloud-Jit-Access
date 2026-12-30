@@ -48,6 +48,7 @@ resource "aws_lambda_function" "api" {
       AWS_USERS_TABLE       = aws_dynamodb_table.aws_users.name
       AWS_GOV_USERS_TABLE   = "CloudAccess-AwsGovUsers"
       API_KEYS_TABLE        = aws_dynamodb_table.api_keys.name
+      AGENT_ISSUANCES_TABLE = aws_dynamodb_table.agent_issuances.name
       # Plan 3 Task 0: src/api/handler.py's MANIFEST has always required
       # both -- mcp_agent_tools.get_agent_session_credentials calls
       # is_token_family_tombstoned; admin_actions.py's revoke action calls

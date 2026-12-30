@@ -3,20 +3,39 @@ import { formatDateTime, formatRelative } from "../lib/time";
 import type { AuditEvent } from "../api/types";
 
 /**
- * The SHIPPED action vocabulary (`src/core/audit.py` ACTIONS) — all nine.
+ * The action vocabulary of `src/core/audit.py` ACTIONS
+ * (`tests/test_console_audit_actions.py` compares the two).
  *
- * These are the only actions the backend ever emits, and every one is
- * `entity.past_participle`, so a known action humanises to
- * "Entity past participle" using BOTH segments.
+ * A known action humanises using EVERY segment, so the label always names the
+ * object it happened to.
  */
 const KNOWN_ACTIONS: ReadonlySet<string> = new Set([
   "request.created",
+  "request.create_failed",
+  "request.duplicate_refused",
+  "request.eligibility_denied",
+  "request.replaced",
   "request.approved",
+  "request.approve_failed",
+  "request.approve_blocked",
   "request.auto_approved",
   "request.denied",
+  "request.deny_failed",
   "grant.created",
   "grant.revoked",
+  "grant.revoke_failed",
   "grant.expired",
+  "grant.expire_failed",
+  "agent.request.created",
+  "agent.request.create_failed",
+  "agent.request.deduped",
+  "agent.request.rate_limited",
+  "agent.request.rate_limit_degraded",
+  "agent.request.timeout",
+  "agent.owner.approved",
+  "agent.owner.denied",
+  "agent.admin.approved",
+  "agent.admin.denied",
   "sync.requested",
   "sync.completed",
   "sync.failed",
@@ -34,7 +53,36 @@ const KNOWN_ACTIONS: ReadonlySet<string> = new Set([
   "sandbox.grant_retired_local",
   "sandbox.stale_processing_failed",
   "sandbox.lease_operator_resolved",
+  "config.identity_changed",
+  "config.auto_approve_changed",
+  "console_roles.updated",
+  "api_key.created",
+  "api_key.revoked",
+  "ruleset.updated",
+  "policy.created",
+  "policy.updated",
+  "policy.deleted",
+  "workflow.created",
+  "workflow.updated",
+  "workflow.deleted",
+  "scim.user_provisioned",
+  "scim.user_updated",
+  "scim.user_deactivated",
+  "scim.user_deleted",
+  "scim.group_created",
+  "scim.group_updated",
+  "scim.group_member_added",
+  "scim.group_member_removed",
+  "scim.group_deleted",
+  "scim.token_created",
+  "scim.token_revoked",
 ]);
+
+/** Segments that are not ordinary words once the underscores are gone. */
+const ENTITY_LABELS: Record<string, string> = {
+  api_key: "API key",
+  scim: "SCIM",
+};
 
 /** "auto_approved" → "auto approved"; the wire is snake_case, the UI is not. */
 function unescapeSegment(segment: string): string {
@@ -64,8 +112,9 @@ function sentenceCase(text: string): string {
  */
 export function humanizeAction(action: string): string {
   if (KNOWN_ACTIONS.has(action)) {
-    const [entity, ...rest] = action.split(".");
-    return sentenceCase(`${entity} ${unescapeSegment(rest.join(" "))}`.trim());
+    const [entity = "", ...rest] = action.split(".");
+    const name = ENTITY_LABELS[entity] ?? unescapeSegment(entity);
+    return sentenceCase(`${name} ${unescapeSegment(rest.join(" "))}`.trim());
   }
   const last = action.split(".").pop() ?? action;
   return sentenceCase(unescapeSegment(last));

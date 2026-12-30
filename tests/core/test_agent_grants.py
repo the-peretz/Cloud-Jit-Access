@@ -15,7 +15,7 @@ import pytest
 from moto import mock_aws
 
 from src.core import agent_grants
-from src.core.errors import InvalidState, NotAuthorized, PolicyViolation
+from src.core.errors import InvalidState, NotAuthorized, PolicyViolation, Transient
 
 BASE = {
     "user_email": "dev@acme.example",
@@ -698,6 +698,37 @@ class TestAdminDecision:
                 agent_grants.admin_decision(req.request_id, "UADMIN", approve=False)
 
 
+class TestAdminApprovalRechecksTheRules:
+    @staticmethod
+    def _pending_admin(ev):
+        ev.return_value = type("D", (), {"action": "require_approval", "rule_id": "r"})()
+        req = agent_grants.create_agent_request(**BASE)
+        agent_grants.owner_decision(req.request_id, "U1", approve=True)
+        return req
+
+    def test_a_deny_added_while_waiting_closes_the_request_with_the_reason(self, fake_dynamo, _rules_allow):
+        with patch("src.core.agent_grants.get_admin_users", return_value=["UADMIN"]):
+            req = self._pending_admin(_rules_allow)
+            _rules_allow.return_value = type("D", (), {"action": "deny", "rule_id": "no-s3"})()
+
+            done = agent_grants.admin_decision(req.request_id, "UADMIN", approve=True)
+
+        assert done.status == "denied"
+        assert "rule=no-s3" in done.denial_reason
+
+    def test_unreadable_rules_neither_approve_nor_deny(self, fake_dynamo, _rules_allow):
+        with patch("src.core.agent_grants.get_admin_users", return_value=["UADMIN"]):
+            req = self._pending_admin(_rules_allow)
+            _rules_allow.side_effect = RuntimeError("table unavailable")
+
+            with pytest.raises(Transient, match="could not be read"):
+                agent_grants.admin_decision(req.request_id, "UADMIN", approve=True)
+            assert fake_dynamo.requests[req.request_id].status == "pending_admin_approval"
+
+            _rules_allow.side_effect = None
+            assert agent_grants.admin_decision(req.request_id, "UADMIN", approve=True).status == "approved"
+
+
 class TestTimeout:
     def test_timeout_races_click_single_winner(self, fake_dynamo):
         req = agent_grants.create_agent_request(**BASE)
@@ -708,6 +739,31 @@ class TestTimeout:
         req = agent_grants.create_agent_request(**BASE)
         assert agent_grants.timeout_owner_confirmation(req.request_id) is True
         assert fake_dynamo.requests[req.request_id].status == "owner_confirmation_timeout"
+        assert f"agent-slot#{BASE['user_email']}" not in fake_dynamo.slots
+
+    def test_a_timeout_is_audited_even_if_releasing_the_slot_fails(self, fake_dynamo):
+        req = agent_grants.create_agent_request(**BASE)
+
+        with (
+            patch.object(agent_grants.dynamo_service, "release_agent_dm_slot", side_effect=RuntimeError("throttled")),
+            patch.object(agent_grants.audit, "emit") as emit,
+            pytest.raises(RuntimeError),
+        ):
+            agent_grants.timeout_owner_confirmation(req.request_id)
+
+        assert emit.call_args.args[0] == "agent.request.timeout"
+
+    @pytest.mark.parametrize("path", ["timeout", "click"])
+    def test_finding_a_request_already_timed_out_releases_its_slot(self, fake_dynamo, path):
+        req = agent_grants.create_agent_request(**BASE)
+        fake_dynamo.requests[req.request_id].status = "owner_confirmation_timeout"
+
+        if path == "timeout":
+            assert agent_grants.timeout_owner_confirmation(req.request_id) is False
+        else:
+            with pytest.raises(InvalidState):
+                agent_grants.owner_decision(req.request_id, "U1", approve=True)
+
         assert f"agent-slot#{BASE['user_email']}" not in fake_dynamo.slots
 
     def test_click_past_the_deadline_self_materializes_the_timeout(self, fake_dynamo):
@@ -850,6 +906,25 @@ class TestStaleSlotSelfHeal:
         assert fake_dynamo.requests[first.request_id].status == "owner_confirmation_timeout"
         assert fake_dynamo.slots[f"agent-slot#{BASE['user_email']}"]["held_by"] == second.request_id
 
+    def test_an_already_timed_out_holder_is_released_on_the_next_claim(self, fake_dynamo):
+        first = agent_grants.create_agent_request(**BASE)
+        holder = fake_dynamo.requests[first.request_id]
+        holder.created_at = (datetime.fromisoformat(holder.created_at) - timedelta(minutes=16)).isoformat()
+        holder.status = "owner_confirmation_timeout"  # closed, but the slot row stayed behind
+
+        second = agent_grants.create_agent_request(**{**BASE, "scopes": ["ec2-inventory-core"]})
+
+        assert fake_dynamo.slots[f"agent-slot#{BASE['user_email']}"]["held_by"] == second.request_id
+
+    def test_releasing_a_timed_out_request_never_touches_a_newer_claim(self, fake_dynamo):
+        first = agent_grants.create_agent_request(**BASE)
+        agent_grants.timeout_owner_confirmation(first.request_id)
+        second = agent_grants.create_agent_request(**{**BASE, "scopes": ["ec2-inventory-core"]})
+
+        assert agent_grants.timeout_owner_confirmation(first.request_id) is False
+
+        assert fake_dynamo.slots[f"agent-slot#{BASE['user_email']}"]["held_by"] == second.request_id
+
     def test_fresh_holder_claim_still_refuses(self, fake_dynamo):
         first = agent_grants.create_agent_request(**BASE)
 
@@ -984,5 +1059,33 @@ class TestRealDynamoConditionalSemantics:
 
                 # Slot is free again for a new claim.
                 assert dynamo_service.claim_agent_dm_slot("owner@example.com", "req-3") is True
+            finally:
+                dynamo_service.reset_dynamodb()
+
+    def test_admin_decision_stores_the_denial_reason_in_real_dynamodb(self):
+        with mock_aws():
+            client = boto3.client("dynamodb", region_name="us-east-1")
+            client.create_table(
+                TableName="test-access-requests",
+                KeySchema=[{"AttributeName": "request_id", "KeyType": "HASH"}],
+                AttributeDefinitions=[{"AttributeName": "request_id", "AttributeType": "S"}],
+                BillingMode="PAY_PER_REQUEST",
+            )
+            table = boto3.resource("dynamodb", region_name="us-east-1").Table("test-access-requests")
+            table.put_item(Item={"request_id": "agent-1", "status": "pending_admin_approval"})
+            from src.services import dynamo as dynamo_service
+
+            dynamo_service.reset_dynamodb()
+            try:
+                assert dynamo_service.transition_agent_admin_decision(
+                    "agent-1",
+                    expected_status="pending_admin_approval",
+                    next_status="denied",
+                    admin_approver_id="UADMIN",
+                    admin_decided_at="2026-01-01T00:00:00+00:00",
+                    denial_reason="rule changed since request",
+                )
+                stored = table.get_item(Key={"request_id": "agent-1"})["Item"]
+                assert stored["denial_reason"] == "rule changed since request"
             finally:
                 dynamo_service.reset_dynamodb()

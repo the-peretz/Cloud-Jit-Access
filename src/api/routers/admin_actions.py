@@ -88,6 +88,12 @@ class AdminActionResponse(BaseModel):
     status: str
 
 
+class RevokeResponse(AdminActionResponse):
+    # Agent sessions only: credentials already issued keep working until they expire.
+    issued_credentials_expire_at: str | None = None
+    issued_credentials_unreadable: bool = False
+
+
 def _audit_failure(
     action: str, principal, request_id: str, exc: CoreError, source: str, details: dict | None = None
 ) -> None:
@@ -192,7 +198,8 @@ def post_deny(
 
 @router.post(
     "/v1/grants/{request_id}/revoke",
-    response_model=AdminActionResponse,
+    response_model=RevokeResponse,
+    response_model_exclude_defaults=True,
     summary="Revoke an active grant",
 )
 def post_revoke(
@@ -248,4 +255,9 @@ def post_revoke(
         return AdminActionResponse(request_id=request.request_id, status="revoke_queued")
 
     # grant.revoked is emitted inside core.grants.revoke, NOT here.
-    return AdminActionResponse(request_id=request.request_id, status=request.status)
+    return RevokeResponse(
+        request_id=request.request_id,
+        status=request.status,
+        issued_credentials_expire_at=request.issued_credentials_expire_at,
+        issued_credentials_unreadable=request.issued_credentials_unreadable,
+    )
