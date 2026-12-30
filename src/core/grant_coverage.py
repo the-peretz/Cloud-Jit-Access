@@ -26,6 +26,7 @@ propagates and that caller deletes.
 """
 
 import logging
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Literal, NamedTuple
 
@@ -301,7 +302,9 @@ def classify_coverage(
     return Coverage("covered", covering) if covering is not None else Coverage("uncovered", None)
 
 
-def transient_identical_sibling(request: AccessRequest) -> AccessRequest | None:
+def transient_identical_sibling(
+    request: AccessRequest, *, accept: Callable[[AccessRequest], bool] | None = None
+) -> AccessRequest | None:
     """Return an identical request still moving through grant creation, if found.
 
     A processing sibling counts whenever its lease is live, regardless of its
@@ -339,6 +342,7 @@ def transient_identical_sibling(request: AccessRequest) -> AccessRequest | None:
                     and candidate.cloud_provider == request.cloud_provider
                     and candidate_account == account
                     and candidate.permission == request.permission
+                    and (accept is None or accept(candidate))
                 ):
                     return candidate
             if start_key is None:

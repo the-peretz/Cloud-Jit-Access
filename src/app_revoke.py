@@ -24,6 +24,7 @@ from src.core import agent_session_expiry, continuous_hold
 from src.core.grants import emit_access_ended
 from src.core.manifest import EntrypointManifest
 from src.core.provider_catalog import shares_membership
+from src.services.direct_assignment import REQUIRED as DIRECT_ASSIGNMENT_REQUIRED
 from src.core.lanes import is_lane_provider
 from src.core.provider_catalog import get as get_provider_entry
 from src.core import sandbox_gate
@@ -1470,7 +1471,15 @@ def run_scheduled_expiry(event: dict, context, *, origin: Literal["schedule", "s
             # Never an inline delete: that would be a second writer. Convergence closes the account at lease end.
             raise
     provider_revoke = None
-    if covering is None and not queued_for_pool:
+    # A grant refused or stopped before its create call owns no assignment: one found now is someone else's.
+    if (
+        request_before is not None
+        and request_before.status in ("processing", "failed")
+        and request_before.direct_assignment_check == DIRECT_ASSIGNMENT_REQUIRED
+    ):
+        logger.info("Skipped the provider revoke: nothing was granted (request_id=%s)", request_id)
+        provider_revoke = "nothing_granted"
+    elif covering is None and not queued_for_pool:
         # Issue #46: a failed delete is alerted. When the bounded retry flag
         # is on, the fenced schedule happens above; this branch alerts after
         # retries are unavailable, fail to schedule, or reach their budget.

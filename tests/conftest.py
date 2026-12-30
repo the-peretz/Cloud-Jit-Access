@@ -771,3 +771,10 @@ def azure_flag_state(request, monkeypatch):
     monkeypatch.setattr(flags, "_killed", killed_flags.__contains__)
     yield request.param
     kill_switches.reset_cache()
+
+
+@pytest.fixture(autouse=True)
+def _existing_assignment_check_off():
+    """Approval tests use stand-in providers with no assignment listing; the check has its own tests."""
+    with patch("src.services.direct_assignment.applies", return_value=False):
+        yield

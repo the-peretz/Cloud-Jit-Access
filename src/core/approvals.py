@@ -62,7 +62,7 @@ from src.services.dynamo import (
     update_approval_message_coordinates,
     update_request_schedule_metadata,
 )
-from src.services import lane_notices, lane_request_store
+from src.services import direct_assignment, lane_notices, lane_request_store
 from src.services.grant_execution import create_retry_fits_after, execute_assign_role
 from src.services.grant_reconciliation import (
     enqueue_grant_reconciliation,
@@ -380,6 +380,24 @@ def _get_validated_account(request):
         raise ValueError("account identifier does not match request")
     validate_role_policy(account, request.cloud_provider, request.permission)
     return account
+
+
+def _notify_existing_assignment(request, client) -> None:
+    """Tell the requester why nothing was granted. Never raises."""
+    if not request.slack_user_id:
+        return
+    try:
+        from src.services.notifications import send_lane_refusal_notice
+
+        message_id = uuid5(NAMESPACE_URL, f"cloud-access-existing-assignment:{request.request_id}")
+        send_lane_refusal_notice(
+            client,
+            slack_user_id=request.slack_user_id,
+            client_msg_id=str(message_id),
+            text=direct_assignment.ALREADY_ASSIGNED,
+        )
+    except Exception as error:
+        logger.error("Could not send the requester refusal notice (exception_class=%s)", type(error).__name__)
 
 
 def _record_provider_failure(
@@ -1979,6 +1997,7 @@ def approve(
             return
 
     if not reuse_safety:
+        check_existing = direct_assignment.applies(request.cloud_provider)
         grant_started_at = _utc_now().isoformat()
         request.grant_started_at = grant_started_at
         request.granted_at = grant_started_at
@@ -2001,6 +2020,7 @@ def approve(
                 scheduler_arn=request.scheduler_arn,
                 expires_at=request.expires_at,
                 **provider_kwargs,
+                **({"require_direct_assignment_check": True} if check_existing else {}),
             )
         except Exception as error:
             logger.error(
@@ -2025,6 +2045,8 @@ def approve(
         if not safety_persisted:
             presenter.render_status(request)
             return
+        if check_existing:
+            request.direct_assignment_check = request.direct_assignment_check or direct_assignment.REQUIRED
     elif prepared_snapshot:
         grant_started_at = _normalized_utc_timestamp(request.grant_started_at)
         if grant_started_at is None:
@@ -2170,7 +2192,9 @@ def approve(
         )
         refusal = result.get("error") if isinstance(result, dict) else None
         lane_refusal = refusal in LANE_DEFINITE_FAILURES and is_lane_provider(request.cloud_provider)
-        keep_schedule = failure_keeps_schedule(request)
+        # Refused before the create call: there is nothing for the schedule to remove, and it must not fire.
+        existing_refusal = refusal if refusal in direct_assignment.REFUSALS else None
+        keep_schedule = existing_refusal is None and failure_keeps_schedule(request)
         failed = _record_provider_failure(
             request_id,
             approver_id,
@@ -2179,14 +2203,17 @@ def approve(
             presenter,
             scheduler_arn=request.scheduler_arn,
             request=request,
-            actor_message=(
+            actor_message=existing_refusal
+            or (
                 DECLINED_AFTER_CREATE_MESSAGE
                 if keep_schedule
                 else "Access could not be granted. Retry approval or deny the request."
             ),
             schedule_kept=keep_schedule,
-            denial_reason=lane_notices.requester_refusal_text(request, refusal) if lane_refusal else None,
+            denial_reason=lane_notices.requester_refusal_text(request, refusal) if lane_refusal else existing_refusal,
         )
+        if failed and existing_refusal == direct_assignment.ALREADY_ASSIGNED:
+            _notify_existing_assignment(request, client)
         if failed and lane_refusal:
             lane_notices.notify_add_refusal(request, refusal, client=client)
         return

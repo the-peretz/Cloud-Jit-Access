@@ -18,6 +18,12 @@ Choose the hosting account and target accounts separately. Start with all reques
 
 For example, `jit_providers = ["aws"]` selects AWS from the base provider list. Check the independent GovCloud, Google, Oracle, Azure and GitHub switches as well.
 
+### Existing direct assignments
+
+AWS, GovCloud, Tencent and Alibaba keep one assignment per user, account and role. A request is refused if the requester already holds that assignment and no other request on this platform accounts for it, so that expiry never removes access the platform did not grant. To move standing access to temporary access, remove the direct assignment first.
+
+The lookup runs before the first grant attempt. If it cannot run, nothing is granted and the approval can be retried. The provider identity therefore needs `sso:ListAccountAssignments` on the AWS and GovCloud organization roles, `organization:ListRoleAssignments` for Tencent and `cloudsso:ListAccessAssignments` for Alibaba. Add these before upgrading.
+
 Tencent assigns and removes roles through asynchronous tasks. A grant or removal counts only when the task reports success. A grant that is still running is checked again, and a removal that is still running or failed is retried or reported to operators like any other failed removal. The platform key therefore also needs `organization:GetTaskStatus`. If a later retry reports that the assignment is already gone, confirm it in the console. `flag_revoke_tencent_absent_codes` lets the documented "already gone" codes count as removed.
 
 ## Terraform ownership

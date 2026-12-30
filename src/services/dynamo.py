@@ -2372,6 +2372,39 @@ def claim_request_processing(
         raise
 
 
+def mark_direct_assignment_checked(request_id: str, attempt_id: str) -> bool:
+    """Record, before the create call, that this attempt passed the existing-assignment check."""
+    try:
+        _get_dynamodb().Table(get_table_name("access_requests")).update_item(
+            Key={"request_id": request_id},
+            UpdateExpression="SET direct_assignment_check = :attempt_id",
+            ConditionExpression=(
+                "#status = :processing AND processing_attempt_id = :attempt_id AND direct_assignment_check = :required"
+            ),
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={":processing": "processing", ":attempt_id": attempt_id, ":required": "required"},
+        )
+    except ClientError as error:
+        if _is_conditional_failure(error):
+            return False
+        raise
+    return True
+
+
+def release_direct_assignment_check(request_id: str, attempt_id: str) -> None:
+    """Require the check again after ``attempt_id``, which passed it, definitely created nothing."""
+    try:
+        _get_dynamodb().Table(get_table_name("access_requests")).update_item(
+            Key={"request_id": request_id},
+            UpdateExpression="SET direct_assignment_check = :required",
+            ConditionExpression="direct_assignment_check = :attempt_id",
+            ExpressionAttributeValues={":attempt_id": attempt_id, ":required": "required"},
+        )
+    except ClientError as error:
+        if not _is_conditional_failure(error):
+            raise
+
+
 def stamp_sandbox_lease_id(request_id: str, lease_id: str) -> bool:
     """Bind a request to the sandbox lease it was authorized under (Plan 2, F2).
 
@@ -2407,6 +2440,7 @@ def persist_processing_grant_safety(
     expires_at: str | None = None,
     provider_principal_id: str | None = None,
     provider_permission_id: str | None = None,
+    require_direct_assignment_check: bool = False,
 ) -> bool:
     for field_name, value in (
         ("request_id", request_id),
@@ -2452,6 +2486,10 @@ def persist_processing_grant_safety(
         "AND (attribute_not_exists(grant_started_at) "
         "OR grant_started_at = :grant_started_at)"
     )
+    if require_direct_assignment_check:
+        # if_not_exists: a mark left by an attempt that already reached the provider is never reset here.
+        setters.append("direct_assignment_check = if_not_exists(direct_assignment_check, :required)")
+        values[":required"] = "required"
     if scheduler_arn is not None:
         setters.extend(
             [
@@ -5015,8 +5053,6 @@ def delete_workflow_item(workflow_id: str) -> bool:
         .delete_item(Key={"workflow_id": workflow_id}, ReturnValues="ALL_OLD")
     )
     return bool(response.get("Attributes"))
-
-
 
 
 def put_oauth_client_item(item: dict) -> None:

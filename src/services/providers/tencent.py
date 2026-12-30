@@ -239,6 +239,42 @@ class TencentProvider:
             if result["status"] != "pending" or time.monotonic() + POLL_INTERVAL_SECONDS > deadline:
                 return result
 
+    def has_direct_assignment(self, *, account_id: str, principal_id: str, permission_id: str) -> bool:
+        """Whether the user already holds the role configuration on the account. Raises when that cannot be read."""
+        zone_id = self._get_zone_id()
+        if zone_id is None:
+            raise ProviderOperationFailed("tencent", "list_role_assignments", "MissingZone", "missing_zone")
+        next_token = None
+        for _ in range(_LIST_MAX_PAGES):
+            req = org_models.ListRoleAssignmentsRequest()
+            req.ZoneId = zone_id
+            req.MaxResults = 100
+            req.PrincipalId = principal_id
+            req.PrincipalType = "User"
+            req.TargetUin = int(account_id)
+            req.TargetType = "MemberUin"
+            req.RoleConfigurationId = permission_id
+            if next_token:
+                req.NextToken = next_token
+            response = self._call("ListRoleAssignments", req)
+            truncated = response.IsTruncated
+            if not isinstance(truncated, bool):
+                raise ProviderOperationFailed("tencent", "list_role_assignments", "MalformedResponse", None)
+            for item in response.RoleAssignments or []:
+                if (
+                    item.PrincipalId == principal_id
+                    and item.PrincipalType == "User"
+                    and str(item.TargetUin) == str(int(account_id))
+                    and item.RoleConfigurationId == permission_id
+                ):
+                    return True
+            if not truncated:
+                return False
+            next_token = response.NextToken
+            if not next_token:
+                raise ProviderOperationFailed("tencent", "list_role_assignments", "MalformedResponse", None)
+        raise ProviderOperationFailed("tencent", "list_role_assignments", "PaginationLimit", "pagination_limit")
+
     def verify_user(self, email: str) -> bool:
         return self._get_user_id(email) is not None
 

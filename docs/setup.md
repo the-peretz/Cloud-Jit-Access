@@ -154,7 +154,7 @@ Only configure credentials for the providers you use. The Terraform sample enabl
 | AWS sandbox | Enable AWS first. Keep the ISB external ID private. Verify pool OU isolation, lease expiry and cleanup with the [sandbox runbook](runbooks/aws-sandbox-isb.md). |
 | GitHub (experimental) | Follow the [multi-organization and team guide](wiki/Providers.md#github-repository-and-team-access). Restrict the deployment identity and review shared image changes. Review the installation and duration catalogs with scripts/seed_protected_policy.py in dry-run mode. Provision workers first, verify membership, sync, authority, broker and cleanup, then separately enable grants and intake. Never repurpose an ordinary application deploy role to update privileged workers. |
 
-Use only synthetic identities in shared diagnostics. Check account sync, role visibility and directory matching before any grant. Verify rejection, approval, expiry, early revocation and audit for every enabled adapter. Confirm temporary access disappears at the provider and preexisting access survives. Simulated results do not establish live behavior.
+Use only synthetic identities in shared diagnostics. Check account sync, role visibility and directory matching before any grant. Verify rejection, approval, expiry, early revocation and audit for every enabled adapter. Confirm temporary access disappears at the provider and preexisting access survives. On AWS, GovCloud, Tencent and Alibaba, a request for a role the person already holds directly is refused; see [existing direct assignments](wiki/Providers.md#existing-direct-assignments) for the required list permissions. Simulated results do not establish live behavior.
 
 ### Verify the pilot
 
