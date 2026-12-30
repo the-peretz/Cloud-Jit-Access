@@ -1855,6 +1855,7 @@ def approve(
             approver_id=approver_id,
             attempt_id=attempt_id,
             lease_seconds=PROCESSING_LEASE_SECONDS,
+            approval_started_at=approval_started_at,
         )
     except Exception as error:
         logger.error(

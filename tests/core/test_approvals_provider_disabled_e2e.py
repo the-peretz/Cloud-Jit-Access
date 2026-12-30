@@ -651,3 +651,31 @@ def test_a_final_write_that_keeps_conflicting_alerts_operators(e2e, monkeypatch,
 
     assert alerts == [REQUEST_ID]
     assert _row(e2e).status != "approved"
+
+
+def test_a_retried_approval_is_judged_by_its_own_start(e2e, monkeypatch):
+    """The retry keeps the first attempt's expiry anchor. An offboarding between the two does not end it."""
+    from src.core import grants
+    from src.core.processing_lease import PROCESSING_LEASE_SECONDS
+
+    removals = []
+    monkeypatch.setattr(grants, "execute_revoke_role", lambda *a, **k: removals.append(a) or {"success": True})
+    first = e2e["now"]["value"]
+    _expect_create(e2e["stubber"])
+    with monkeypatch.context() as lost:
+
+        def answer_lost(*_a, **_k):
+            raise RuntimeError("answer lost")
+
+        lost.setattr(approvals, "execute_assign_role", answer_lost)
+        _approve(e2e)
+    assert _row(e2e).status == "processing"
+    anchor = _row(e2e).grant_started_at
+
+    _offboard_requester(first + timedelta(seconds=30))
+    e2e["now"]["value"] = first + timedelta(seconds=PROCESSING_LEASE_SECONDS + 60)
+    _approve(e2e)
+
+    assert removals == []
+    assert _row(e2e).status == "approved"
+    assert _row(e2e).grant_started_at == anchor

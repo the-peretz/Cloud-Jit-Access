@@ -191,14 +191,14 @@ def update_request_unless_offboarded(request_id: str, **update) -> bool:
     """``UpdateItem`` on one request row, refused when its requester was offboarded after the approval started.
 
     ``update`` holds ``update_item``'s expression arguments. False when the row's own condition fails. Raises
-    :class:`OffboardedSinceApproval` when only the de-provision marker refuses. The approval started at
-    ``grant_started_at``, or at ``created_at`` for a row without it.
+    :class:`OffboardedSinceApproval` when only the de-provision marker refuses. The current approval attempt
+    started at ``approval_started_at``; a row without it uses ``grant_started_at``, then ``created_at``.
     """
     row = dynamo.get_access_request(request_id, consistent=True)
     if row is None:
         return False
     started = None
-    for value in (row.grant_started_at, row.created_at):
+    for value in (row.approval_started_at, row.grant_started_at, row.created_at):
         try:
             started = _utc_isoformat(value, "approval start")
             break

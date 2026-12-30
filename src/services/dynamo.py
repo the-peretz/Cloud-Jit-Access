@@ -2298,6 +2298,7 @@ def claim_request_processing(
     approver_id: str,
     attempt_id: str,
     lease_seconds: int,
+    approval_started_at: Optional[str] = None,
 ) -> bool:
     for field_name, value in (
         ("request_id", request_id),
@@ -2319,7 +2320,7 @@ def claim_request_processing(
             UpdateExpression=(
                 "SET #status = :processing, status_updated_at = :now, "
                 "processing_started_at = :now, processing_attempt_id = :attempt_id, "
-                "approver_id = :approver_id "
+                "approver_id = :approver_id, approval_started_at = :approval_started_at "
                 "REMOVE resolved_at, denial_reason, provider_operation_id, grant_started_at, "
                 "granted_at, scheduler_arn, scheduler_name, expires_at, "
                 "provider_principal_id, provider_permission_id, "
@@ -2344,6 +2345,7 @@ def claim_request_processing(
                 ":now": now_iso,
                 ":attempt_id": attempt_id,
                 ":approver_id": approver_id,
+                ":approval_started_at": approval_started_at or now_iso,
             },
         )
         return True
@@ -2357,7 +2359,7 @@ def claim_request_processing(
             UpdateExpression=(
                 "SET #status = :processing, status_updated_at = :now, "
                 "processing_started_at = :now, processing_attempt_id = :attempt_id, "
-                "approver_id = :approver_id "
+                "approver_id = :approver_id, approval_started_at = :approval_started_at "
                 "REMOVE resolved_at, denial_reason, provider_operation_id, "
                 "superseded_by_request_id"
             ),
@@ -2373,6 +2375,7 @@ def claim_request_processing(
                 ":stale_before": stale_before,
                 ":attempt_id": attempt_id,
                 ":approver_id": approver_id,
+                ":approval_started_at": approval_started_at or now_iso,
             },
         )
         return True

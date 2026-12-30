@@ -55,6 +55,9 @@ class AccessRequest:
     # for every non-sandbox request.
     sandbox_lease_id: Optional[str] = None
     grant_started_at: Optional[str] = None
+    # When the current approval attempt began. A reclaim keeps ``grant_started_at`` (the expiry anchor) but
+    # restamps this; the offboarding check compares against it.
+    approval_started_at: Optional[str] = None
     # A queued retire/revoke met this row while its grant was still being made (core.sandbox.retire,
     # ruling R5-12). The intent is recorded here so convergence can finish it once the row settles; cleared
     # by every terminal revocation write. ``retire_enqueue_alerted_at`` makes the "could not queue the
@@ -265,6 +268,7 @@ class AccessRequest:
             provider_permission_id=item.get("provider_permission_id"),
             sandbox_lease_id=item.get("sandbox_lease_id"),
             grant_started_at=item.get("grant_started_at"),
+            approval_started_at=item.get("approval_started_at"),
             retire_requested_at=item.get("retire_requested_at"),
             retire_requested_by=item.get("retire_requested_by"),
             retire_actor_type=item.get("retire_actor_type"),
