@@ -50,7 +50,7 @@ from src.core import audit
 from src.core.agent_facts import build_request_facts, sha256_hex
 from src.core.agent_scope_catalog import CATALOG_VERSION, SCOPES, compile_session_policy, definition_sha256
 from src.core.config import get_admin_user_ids as get_admin_users
-from src.core.errors import InvalidState, NotAuthorized, NotFound, PolicyViolation
+from src.core.errors import InvalidState, NotAuthorized, NotFound, PolicyViolation, Transient
 from src.core.provider_gate import OP_AGENT_APPROVE, OP_AGENT_REQUEST, require_provider_enabled
 from src.core.provider_catalog import get as get_provider
 from src.core.policies import evaluate_request
@@ -920,26 +920,54 @@ def admin_decision(request_id: str, actor_slack_id: str, approve: bool) -> Acces
 
     now = _utc_now().isoformat()
     next_status = "approved" if approve else "denied"
+    denial_reason = None
     if approve:
         require_provider_enabled(request.cloud_provider, OP_AGENT_APPROVE)
+        # The rules can change while the request waits for an administrator. A
+        # deny closes the request, as it does at owner confirmation. Rules that
+        # cannot be read decide nothing: the request stays pending.
+        try:
+            _evaluate_scopes(
+                request.user_email,
+                request.cloud_provider,
+                request.account_id,
+                request.requested_scopes or [],
+            )
+        except PolicyViolation as violation:
+            next_status = "denied"
+            denial_reason = f"rule changed since request: {violation}"
+        except Exception as error:
+            logger.error(
+                "Could not read the access rules at administrator approval (request_id=%s, exception_class=%s)",
+                request_id,
+                type(error).__name__,
+            )
+            raise Transient(
+                "The access rules could not be read, so nothing was decided. Try again.",
+                reason_code="rules_unreadable",
+            ) from error
     ok = dynamo_service.transition_agent_admin_decision(
         request_id,
         expected_status="pending_admin_approval",
         next_status=next_status,
         admin_approver_id=actor_slack_id,
         admin_decided_at=now,
+        denial_reason=denial_reason,
     )
     if not ok:
         return admin_decision(request_id, actor_slack_id, approve)
 
     request = dynamo_service.get_access_request(request_id, consistent=True)
+    details = {"agent_initiated": True}
+    if denial_reason is not None:
+        details["reason"] = "rule_changed_since_request"
     audit.emit(
-        f"agent.admin.{'approved' if approve else 'denied'}",
+        f"agent.admin.{next_status}",
         actor_slack_id,
         "user",
         provider=request.cloud_provider,
         request_id=request_id,
-        details={"agent_initiated": True},
+        details=details,
     )
     return request
 

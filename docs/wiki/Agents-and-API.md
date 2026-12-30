@@ -36,7 +36,7 @@ The [agent tools](../../src/api/mcp_agent_tools.py) require an agent OAuth conne
 
 1. Use `list_agent_scopes` to inspect the permitted scope IDs for the target.
 2. Call `request_agent_access` with the account, the smallest useful set of scopes and a reason the owner can evaluate. The owner receives a Slack confirmation.
-3. Check `get_request_status`. A pending request still needs a decision. Reuse its ID.
+3. Check `get_request_status`. A pending request still needs a decision. Reuse its ID. The access rules are checked again when the owner confirms and when an administrator approves. A deny at either step closes the request with the reason. If the rules cannot be read at administrator approval, nothing is decided and the administrator can try again.
 4. Once approved, use `get_agent_session_credentials` only in the intended execution environment. Check expiration before starting a long task.
 
 Keep credential responses out of model transcripts, shell history, logs, screenshots and issue reports. If the client cannot keep credentials private, stop at request status. Test denial and expiry before allowing an agent to run unattended.

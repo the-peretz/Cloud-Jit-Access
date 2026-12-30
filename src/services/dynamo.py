@@ -2256,24 +2256,30 @@ def transition_agent_admin_decision(
     next_status: str,
     admin_approver_id: str,
     admin_decided_at: str,
+    denial_reason: str | None = None,
 ) -> bool:
+    update_expression = (
+        "SET #status = :next_status, status_updated_at = :now, resolved_at = :now, "
+        "admin_approver_id = :admin_approver_id, admin_decided_at = :admin_decided_at, "
+        "admin_decision_status = :next_status"
+    )
+    values = {
+        ":expected_status": expected_status,
+        ":next_status": next_status,
+        ":now": _utc_now().isoformat(),
+        ":admin_approver_id": admin_approver_id,
+        ":admin_decided_at": admin_decided_at,
+    }
+    if denial_reason is not None:
+        update_expression += ", denial_reason = :denial_reason"
+        values[":denial_reason"] = denial_reason
     try:
         _get_dynamodb().Table(get_table_name("access_requests")).update_item(
             Key={"request_id": request_id},
-            UpdateExpression=(
-                "SET #status = :next_status, status_updated_at = :now, resolved_at = :now, "
-                "admin_approver_id = :admin_approver_id, admin_decided_at = :admin_decided_at, "
-                "admin_decision_status = :next_status"
-            ),
+            UpdateExpression=update_expression,
             ConditionExpression="#status = :expected_status",
             ExpressionAttributeNames={"#status": "status"},
-            ExpressionAttributeValues={
-                ":expected_status": expected_status,
-                ":next_status": next_status,
-                ":now": _utc_now().isoformat(),
-                ":admin_approver_id": admin_approver_id,
-                ":admin_decided_at": admin_decided_at,
-            },
+            ExpressionAttributeValues=values,
         )
         return True
     except ClientError as error:
