@@ -93,7 +93,7 @@ for fn in "${MAIN:?}" "${PROJECT:?}-api" "$PROJECT-slack-boundary"; do
 done
 ```
 
-Count **all** existing requests, including abandoned releases. Add the incoming allocation for every version being published. For main and API keep the respective totals below their reserved limits (50 and 35 by default). Use the planned inputs, which default to 2 and 5. Slack boundary requests 5 from the regional unreserved pool. Check regional Lambda usage and other outstanding unreserved allocations with the account owner. Preserve at least 100 unreserved executions plus operating headroom after the new allocation. Stop if capacity is uncertain, any configuration is pending or failed, routing is weighted or a deployment is active. Reconcile prior releases first. Never remove serving capacity to make a plan fit.
+Count **all** existing requests, including abandoned releases. Add the incoming allocation for every version being published. For main and API keep the respective totals below their reserved limits (50 and 60 by default). Use the planned inputs, which default to 2 and 5. Slack boundary requests 5 from the regional unreserved pool. Check regional Lambda usage and other outstanding unreserved allocations with the account owner. Preserve at least 100 unreserved executions plus operating headroom after the new allocation. Stop if capacity is uncertain, any configuration is pending or failed, routing is weighted or a deployment is active. Reconcile prior releases first. Never remove serving capacity to make a plan fit.
 
 ### After successful promotion
 

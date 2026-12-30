@@ -404,7 +404,7 @@ variable "scim_liveness_alarm" {
     NOT a rollout flag and NOT in the flag registry. Set it true by a reviewed terraform.tfvars PR only
     AFTER the cloud_access.scim.request_authenticated line has been seen hourly for 48 h; the alarm treats
     missing data as breaching, so arming it before that would page on a metric with no history. A
-    `make kill` does not silence it (it reads this variable): set it back to false in a tfvars PR.
+    A kill switch does not silence it (it reads this variable): set it back to false in a tfvars PR.
   EOT
   type        = bool
   default     = false
@@ -457,12 +457,11 @@ variable "flag_github_jit_workers_enabled" {
                                            private key -- the ARN only; the PEM
                                            is stored out of band and never
                                            appears in Terraform)
-        image_digest                       sha256:<64 hex>, from `make github-digest`
+        image_digest                       sha256:<64 hex> of the published worker image
                                            (set via CI `-var image_digest=...`,
                                            never in terraform.tfvars)
 
-      See docs/github-jit-operations.md ("Deployment configuration values")
-      for how to obtain each one. Set the flag back to false to apply the
+      See docs/wiki/Providers.md for how to obtain each one. Set the flag back to false to apply the
       inert configuration.
     EOT
   }
@@ -657,12 +656,11 @@ variable "flag_github_jit_accept_requests" {
                                            private key -- the ARN only; the PEM
                                            is stored out of band and never
                                            appears in Terraform)
-        image_digest                       sha256:<64 hex>, from `make github-digest`
+        image_digest                       sha256:<64 hex> of the published worker image
                                            (set via CI `-var image_digest=...`,
                                            never in terraform.tfvars)
 
-      See docs/github-jit-operations.md ("Deployment configuration values")
-      for how to obtain each one. Set the flag back to false to apply the
+      See docs/wiki/Providers.md for how to obtain each one. Set the flag back to false to apply the
       inert configuration.
     EOT
   }
@@ -779,12 +777,11 @@ variable "flag_github_jit_grant_enabled" {
                                            private key -- the ARN only; the PEM
                                            is stored out of band and never
                                            appears in Terraform)
-        image_digest                       sha256:<64 hex>, from `make github-digest`
+        image_digest                       sha256:<64 hex> of the published worker image
                                            (set via CI `-var image_digest=...`,
                                            never in terraform.tfvars)
 
-      See docs/github-jit-operations.md ("Deployment configuration values")
-      for how to obtain each one. Set the flag back to false to apply the
+      See docs/wiki/Providers.md for how to obtain each one. Set the flag back to false to apply the
       inert configuration.
     EOT
   }

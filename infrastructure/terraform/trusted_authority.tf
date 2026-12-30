@@ -464,7 +464,7 @@ resource "aws_iam_role_policy" "slack_boundary_exec" {
       },
       {
         # Forwarding a verified request to the general handler. The alias, so
-        # it always resolves to whatever `make deploy` last repointed live to.
+        # it always resolves to whatever the last deploy repointed live to.
         Effect = "Allow"
         Action = ["lambda:InvokeFunction"]
         Resource = [

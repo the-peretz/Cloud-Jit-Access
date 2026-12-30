@@ -43,7 +43,7 @@ test("unauthenticated visitor lands on the sign-in screen", async ({ page }) => 
 
   await page.goto("/");
 
-  await expect(page.getByRole("button", { name: /sign in with jumpcloud/i })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^sign in$/i })).toBeVisible();
   // The shell never renders: no primary nav, and no page <h1> behind it.
   await expect(page.getByRole("navigation", { name: "Primary" })).toHaveCount(0);
   await expect(page.getByRole("heading", { level: 1, name: "Your access" })).toHaveCount(0);

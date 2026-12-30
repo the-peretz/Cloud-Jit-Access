@@ -61,7 +61,7 @@ Freeze changes. Verify locks are free, review the private plan for drift and con
   "state_backup": "verified-state-version",
   "reviewed": true,
   "capacity_ok": true,
-  "capacity": {"main": [50, 2, 2], "api": [35, 5, 5], "unreserved_after": 150},
+  "capacity": {"main": [50, 2, 2], "api": [60, 5, 5], "unreserved_after": 150},
   "providers": ["aws", "aws-gov", "tencent", "alicloud", "gcp", "oci", "azure-primary", "azure-dev", "azure-research", "github"],
   "lanes": ["gcp", "oci", "azure"]
 }
