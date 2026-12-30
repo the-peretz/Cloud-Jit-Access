@@ -28,6 +28,12 @@ def dynamodb():
             BillingMode="PAY_PER_REQUEST",
         )
         client.create_table(
+            TableName="CloudAccess-DeprovisionMarkers",
+            KeySchema=[{"AttributeName": "email", "KeyType": "HASH"}],
+            AttributeDefinitions=[{"AttributeName": "email", "AttributeType": "S"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        client.create_table(
             TableName="test-access-requests",
             KeySchema=[{"AttributeName": "request_id", "KeyType": "HASH"}],
             AttributeDefinitions=[
