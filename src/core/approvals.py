@@ -45,6 +45,7 @@ from src.core.sandbox_gate import (
     lease_end_for_grant,
     require_sandbox_access_allowed,
 )
+from src.services import direct_assignment
 from src.services.dynamo import (
     claim_request_finalization,
     claim_request_processing,
@@ -62,7 +63,7 @@ from src.services.dynamo import (
     update_approval_message_coordinates,
     update_request_schedule_metadata,
 )
-from src.services import direct_assignment, lane_notices, lane_request_store
+from src.services import lane_notices, lane_request_store
 from src.services.grant_execution import create_retry_fits_after, execute_assign_role
 from src.services.grant_reconciliation import (
     enqueue_grant_reconciliation,
@@ -1997,10 +1998,10 @@ def approve(
             return
 
     if not reuse_safety:
-        check_existing = direct_assignment.applies(request.cloud_provider)
         grant_started_at = _utc_now().isoformat()
         request.grant_started_at = grant_started_at
         request.granted_at = grant_started_at
+        check_existing = direct_assignment.applies(request.cloud_provider)
         if role_policy["time_limited"]:
             try:
                 maybe_schedule_revocation(request, validated_account, request.permission, **_cap_kwargs(lease_end_cap))
