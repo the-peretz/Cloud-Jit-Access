@@ -116,9 +116,9 @@ class TeamSnapshot:
         # Recomputed here too: the answer never rests on a reason someone stored.
         if block_reason(team_id, {key: entry.facts for key, entry in self.teams.items()}) is not None:
             return "team_blocked"
-        if team.member_ids is None:
-            return "team_unavailable"
-        if github_user_id in team.member_ids:
+        # Unknown members (more than one page, or left out of GitHub's answer)
+        # do not hide the team: the broker reads membership live before an add.
+        if team.member_ids is not None and github_user_id in team.member_ids:
             return "already_member"
         return None
 
@@ -181,6 +181,8 @@ def sync_teams(
         member_ids = members.get(team_id)
         if member_ids is not None:
             item["member_ids"] = sorted(member_ids)
+        else:
+            logger.info("github_jit.sync.team_members_unlisted team_id=%s", team_id)
         items.append(item)
 
     old_pointer = store.read_pointer(TEAMS_POINTER_SK, layout=layout)

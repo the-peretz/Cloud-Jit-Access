@@ -500,7 +500,8 @@ def test_blocked_teams_are_not_listed(flow):
 
     flow.team_inputs = _inputs(rules=EVERY_TEAM)
 
-    assert flow.options() == ["13", "7", "8"]
+    # Team 12 has unknown members, so it stays listed.
+    assert flow.options() == ["12", "13", "7", "8"]
     assert flow.options(query="team8") == ["8"]
 
 

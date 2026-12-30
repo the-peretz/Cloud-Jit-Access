@@ -180,8 +180,8 @@ def _options(snapshot, *, held=(), query="", user="42", opened=lambda _team_id: 
 def test_the_picker_lists_only_what_can_be_requested():
     snapshot = _snapshot((7, "Zeta", []), (8, "alpha", []), (9, "mine", ["42"]), (10, "unknown", None))
 
-    assert _options(snapshot) == [("8", "alpha"), ("7", "Zeta")]
-    assert _options(snapshot, held={"9"}) == [("8", "alpha"), ("9", "mine"), ("7", "Zeta")]
+    assert _options(snapshot) == [("8", "alpha"), ("10", "unknown"), ("7", "Zeta")]
+    assert _options(snapshot, held={"9"}) == [("8", "alpha"), ("9", "mine"), ("10", "unknown"), ("7", "Zeta")]
     assert _options(snapshot, query=" ZE ") == [("7", "Zeta")]
 
 
