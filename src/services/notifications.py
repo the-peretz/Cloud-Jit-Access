@@ -5,7 +5,7 @@ import uuid
 from urllib.parse import quote
 from datetime import datetime
 
-from src.models.request import AccessRequest
+from src.models.request import AccessRequest, chosen_duration_hours
 from src.core.provider_catalog import UnknownProvider, get as get_catalog_entry
 from src.core.provider_registry import all_providers, registered_ids
 
@@ -156,6 +156,31 @@ def format_duration_hours(hours) -> str:
     return f"{hours} hour" if hours == 1 else f"{hours} hours"
 
 
+def _read_account(account_id: str) -> dict | None:
+    from src.services.dynamo import get_account
+
+    return get_account(account_id)
+
+
+def format_grant_duration(request: AccessRequest) -> str:
+    """How long approving this request grants access for, for an approver to read."""
+    from src.services.revocation import effective_duration_hours, validate_role_policy
+
+    chosen = None
+    try:
+        chosen = chosen_duration_hours(request)
+        role = validate_role_policy(_read_account(request.account_id), request.cloud_provider, request.permission)
+        if role["time_limited"] is False:
+            return "No time limit"
+        hours = format_duration_hours(effective_duration_hours(request, role, request.permission))
+        return hours if chosen is not None else f"Role maximum ({hours})"
+    except Exception as error:
+        # A message builder must never be the thing that fails a notification.
+        logger.warning("Could not work out the grant duration (exception_class=%s)", type(error).__name__)
+        requested = format_duration_hours(chosen)
+        return f"{requested} or the role maximum, if lower" if requested else "Role maximum"
+
+
 _SOURCE_LABELS = {"mcp": "MCP", "web": "UI", "slack": "Slack", "api": "API", "scim": "SCIM", "sandbox": "Sandbox"}
 
 
@@ -222,6 +247,11 @@ def _build_request_summary_blocks(
         format_request_source(request),
         SLACK_SECTION_FIELD_TEXT_LIMIT,
     )
+    duration_text = _bounded_mrkdwn_value(
+        "*Duration:*\n",
+        format_grant_duration(request),
+        SLACK_SECTION_FIELD_TEXT_LIMIT,
+    )
     normalized_justification = _normalize_plain_summary(request.justification)
     justification_text = _truncate_plain_text(
         f"Justification: {normalized_justification}",
@@ -237,6 +267,7 @@ def _build_request_summary_blocks(
                 {"type": "mrkdwn", "text": account_text, "verbatim": True},
                 {"type": "mrkdwn", "text": permission_text, "verbatim": True},
                 {"type": "mrkdwn", "text": source_text, "verbatim": True},
+                {"type": "mrkdwn", "text": duration_text, "verbatim": True},
             ],
         },
         {
