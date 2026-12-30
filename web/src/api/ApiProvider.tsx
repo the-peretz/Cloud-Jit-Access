@@ -10,7 +10,7 @@ import { ApiError } from "./ApiError";
 import type { Me } from "./types";
 import type { AppConfig } from "../config/runtime";
 import { useAuth } from "../auth/useAuth";
-import { touchSession } from "../auth/sessionStore";
+import { useActivityTouch } from "../auth/useActivityTouch";
 
 const ApiContext = createContext<ApiClient | null>(null);
 
@@ -88,22 +88,15 @@ export function ApiProvider({
   const tokenRef = useRef<string | null>(accessToken);
   tokenRef.current = accessToken;
 
+  useActivityTouch();
+
   /**
-   * Every authenticated request reads the token through here, which makes this
-   * the app's one honest definition of "the user is active" — so it is where
-   * the session's 1-hour idle cap is reset.
+   * Every authenticated request reads the token through here. It is where an
+   * open tab notices that the session is gone: the token in memory outlives the
+   * stored one, so it is dropped instead of being sent.
    *
-   * It has to be an ACTIVITY signal rather than a timer: the scheduled silent
-   * renew fires against a 12h access token, far less often than the 1h cap, so
-   * without this the cap would behave as an ABSOLUTE hour and log someone out
-   * mid-task. Resetting on real API traffic is what makes it an idle timeout.
-   *
-   * `touchSession` extends a live session only; it never revives an expired
-   * one (see sessionStore.touchSession), so a request racing the deadline
-   * cannot keep a dead session alive.
-   *
-   * It is also where an open tab notices that the session is gone: the token in
-   * memory outlives the stored one, so it is dropped instead of being sent.
+   * A request does NOT extend the idle deadline: pages refetch on timers, so
+   * only `useActivityTouch` does.
    */
   const client = useMemo(
     () =>
@@ -111,7 +104,6 @@ export function ApiProvider({
         baseUrl: config.apiBaseUrl,
         getAccessToken: () => {
           if (endIfSessionGone()) return null;
-          touchSession();
           return tokenRef.current;
         },
       }),
