@@ -171,6 +171,7 @@ const BASE_PANEL = [
   "<option value=\"24\">24 hours</option>",
   "</select>",
   "</div>",
+  "<p data-testid=\"github-keep-work-warning\" class=\"text-xs text-ink-muted\">Before access ends, push your work to the original repository or keep a local clone, because GitHub can delete forks of private repositories.</p>",
   "<p data-testid=\"github-admin-scope-note\" class=\"border-t border-border-subtle pt-3 text-xs text-ink-muted\">Admin is granted temporarily and expiry does not remove permanent access you already had — it restores your existing direct permission rather than removing it.</p>",
   "</div>",
 ].join("");
@@ -441,6 +442,17 @@ describe("the durations follow the policy limit", () => {
     await waitFor(() => expect(posted).toHaveLength(1));
     expect(posted[0]).toMatchObject({ grant_mode: "temporary" });
     expect(posted[0]).not.toHaveProperty("duration_hours");
+  });
+});
+
+describe("the warning about forks", () => {
+  it("is shown for temporary access, not for a permanent membership", async () => {
+    const { user } = await openGitHub();
+    expect(screen.getByTestId("github-keep-work-warning")).toHaveTextContent("keep a local clone");
+    await pickTeam(user, "11");
+    expect(screen.getByTestId("github-keep-work-warning")).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText("Duration"), "permanent");
+    expect(screen.queryByTestId("github-keep-work-warning")).toBeNull();
   });
 });
 

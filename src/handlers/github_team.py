@@ -17,7 +17,11 @@ from src.core.provider_catalog import GITHUB_TEAM_RULE_PROVIDER
 from src.github_jit.config import GitHubJitConfig
 from src.core.duration_catalog import DurationPolicy
 from src.github_jit.policy import TEAM_ROLE, evaluate_github_eligibility
-from src.github_jit.policy_messages import TEAM_POLICY_BLOCKED_FALLBACK, policy_blocked_message
+from src.github_jit.policy_messages import (
+    KEEP_WORK_WARNING,
+    TEAM_POLICY_BLOCKED_FALLBACK,
+    policy_blocked_message,
+)
 from src.github_jit.target_kinds import TEAM
 from src.github_jit.team_authority import TeamRefused, create_team_request
 from src.github_jit.team_catalog import CatalogTeam, TeamListUnavailable, TeamSnapshot, list_failure_cause
@@ -203,6 +207,7 @@ def build_team_view(*, identity, private_metadata: str, policy: DurationPolicy |
                     "options": durations,
                 },
             },
+            {"type": "context", "elements": [{"type": "mrkdwn", "text": KEEP_WORK_WARNING}]},
             {
                 "type": "input",
                 "block_id": "justification_block",

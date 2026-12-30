@@ -180,6 +180,11 @@ export const ADMIN_SCOPE_NOTE =
   "Admin is granted temporarily and expiry does not remove permanent access you already had — " +
   "it restores your existing direct permission rather than removing it.";
 
+/** Mirrors Slack's form (`github_jit/policy_messages.py::KEEP_WORK_WARNING`). */
+export const KEEP_WORK_WARNING =
+  "Before access ends, push your work to the original repository or keep a local clone, " +
+  "because GitHub can delete forks of private repositories.";
+
 /** Convenience for the read screens: a row's target as label + id, both safe to render. */
 export function targetCell(row: RequestRecord | Grant): {
   kind: string;

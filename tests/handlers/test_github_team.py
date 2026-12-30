@@ -66,6 +66,7 @@ def test_the_team_view():
     assert len(view["title"]["text"]) <= 24
     blocks = _blocks(view)
     assert list(blocks) == ["team_block", "team_duration_block", "justification_block"]
+    assert "delete forks of private repositories" in json.dumps(view)
     team = blocks["team_block"]["element"]
     assert (team["type"], team["action_id"], team["min_query_length"]) == ("external_select", "github_team_select", 0)
     duration = blocks["team_duration_block"]["element"]

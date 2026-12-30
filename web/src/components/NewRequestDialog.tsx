@@ -40,7 +40,7 @@ import { GITHUB_PROVIDER_OPTION, PROVIDER_OPTIONS, groupedProviderOptions, type 
 import { useProviders } from "../hooks/useProviders";
 import { matchesAccountSearch } from "../lib/accountSearch";
 import { formatDate, formatDateTime } from "../lib/time";
-import { ADMIN_SCOPE_NOTE, GITHUB_IDENTITY_UNRESOLVED_HINT } from "../lib/githubDisplay";
+import { ADMIN_SCOPE_NOTE, GITHUB_IDENTITY_UNRESOLVED_HINT, KEEP_WORK_WARNING } from "../lib/githubDisplay";
 
 /**
  * Task 12: the fixed duration ladder, mirroring Slack's own picker
@@ -885,6 +885,11 @@ export function NewRequestDialog({
                 </>
               )}
 
+              {(!teamMode || teamDuration !== PERMANENT) && (
+                <p data-testid="github-keep-work-warning" className="text-xs text-ink-muted">
+                  {KEEP_WORK_WARNING}
+                </p>
+              )}
               {/* The Admin caveat is about repository roles. */}
               {!teamMode && (
                 <p

@@ -16,6 +16,12 @@ keeps working unchanged.
 
 from __future__ import annotations
 
+#: Shown wherever temporary access is asked for or described.
+KEEP_WORK_WARNING = (
+    "Before access ends, push your work to the original repository or keep a local clone, "
+    "because GitHub can delete forks of private repositories."
+)
+
 #: What each ``PolicyBlocked`` reason says to the REQUESTER, per reason.
 #:
 #: A MAP AND NOT ONE CATCH-ALL STRING, for the same argument that gave
