@@ -22,7 +22,7 @@ def revocation_schedule_exists(schedule_name: str) -> bool | None:
     """Return presence, absence, or uncertainty for one revoke schedule."""
     try:
         boto3.client("scheduler", region_name=os.environ.get("AWS_REGION", "us-east-1")).get_schedule(
-            Name=schedule_name, GroupName=SCHEDULE_GROUP
+            Name=schedule_name, GroupName=schedule_group()
         )
         return True
     except ClientError as error:
