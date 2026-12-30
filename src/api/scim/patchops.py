@@ -550,11 +550,23 @@ def _email_from(value) -> str:
     return _text(value, "emails")
 
 
+def _identity_entries(value) -> list[dict]:
+    """The entries of an added ``emails`` value which may be the identity address: primary or work ones."""
+    entries = value if isinstance(value, list) else [value]
+    return [
+        entry
+        for entry in entries
+        if isinstance(entry, dict)
+        and (str(entry.get("primary")).casefold() == "true" or str(entry.get("type")).casefold() == "work")
+    ]
+
+
 def parse_user_attribute_operations(body) -> dict:
     """The modelled User attributes a PatchOp body changes, keyed by store name.
 
     ``active`` is :func:`parse_active_operations`' job. Unmodelled attributes are
-    ignored, as are non-work email entries. Removing ``userName`` or the address
+    ignored, as are non-work email entries (an ``add`` to ``emails`` counts only
+    with an entry marked primary or work). Removing ``userName`` or the address
     is ignored too: a user row cannot be without them. Later operations win.
     """
     changes: dict = {}
@@ -563,6 +575,10 @@ def parse_user_attribute_operations(body) -> dict:
         if email is not None:
             selector = (email.group("attr"), email.group("match"))
             if op != "remove" and selector in {(None, None), ("type", "work"), ("primary", "true")}:
+                if op == "add" and selector == (None, None):
+                    value = _identity_entries(value)
+                    if not value:
+                        continue
                 changes["email"] = _email_from(value)
         elif path == "name":
             if op == "remove":

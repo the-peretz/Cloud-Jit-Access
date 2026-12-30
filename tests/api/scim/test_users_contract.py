@@ -784,6 +784,30 @@ class TestPatchAppliesProfileAttributes:
 
         assert response.json()["emails"][0]["value"] == "dana@acme.example"
 
+    @pytest.mark.parametrize(
+        "value",
+        [
+            [{"value": "d@home.example", "type": "home"}],
+            [{"value": "d@home.example"}],
+            {"value": "d@home.example", "type": "other"},
+            "d@home.example",
+        ],
+    )
+    def test_an_added_address_which_is_neither_primary_nor_work_is_ignored(self, client, value):
+        response, enqueue = self._patch(client, self._create(client), {"op": "add", "path": "emails", "value": value})
+
+        assert response.status_code == 200, response.text
+        assert response.json()["emails"][0]["value"] == "dana@acme.example"
+        enqueue.assert_not_called()
+
+    @pytest.mark.parametrize("marker", [{"type": "Work"}, {"primary": True}])
+    def test_the_added_primary_or_work_address_is_taken(self, client, marker):
+        value = [{"value": "d@home.example", "type": "home"}, {"value": "dana.new@acme.example", **marker}]
+
+        response, _ = self._patch(client, self._create(client), {"op": "add", "path": "emails", "value": value})
+
+        assert response.json()["emails"][0]["value"] == "dana.new@acme.example"
+
     def test_a_taken_address_is_409_and_nothing_changes(self, client):
         scim_id = self._create(client)
         client.post(
