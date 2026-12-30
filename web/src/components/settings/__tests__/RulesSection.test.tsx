@@ -476,6 +476,20 @@ describe("RulesSection", () => {
       await waitFor(() => expect(state.versionsSent).toEqual([RULESET.version, newer.version]));
     });
 
+    it("follows a newer version while there are no unsaved changes", async () => {
+      const state = serve();
+      const user = userEvent.setup();
+      const { queryClient } = renderApp(<RulesSection />);
+      await firstSwitch();
+      state.stored = newer;
+      await queryClient.invalidateQueries({ queryKey: ["rules"] });
+
+      await user.click(await firstSwitch());
+      await user.click(screen.getByRole("button", { name: /^save$/i }));
+
+      await waitFor(() => expect(state.versionsSent).toEqual([newer.version]));
+    });
+
     it("sends the draft's own version after a background refetch", async () => {
       const state = serve();
       const user = userEvent.setup();

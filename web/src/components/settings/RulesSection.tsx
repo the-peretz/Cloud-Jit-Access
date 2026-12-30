@@ -16,17 +16,17 @@
 // action would both spam the write endpoint AND fight the optimistic-
 // concurrency version token on every subsequent action.
 //
-// THE DRAFT IS SEEDED ONLY WHILE NULL, NEVER RE-SEEDED FROM A BACKGROUND
+// A DRAFT WITH UNSAVED CHANGES IS NEVER RE-SEEDED FROM A BACKGROUND
 // REFETCH. `useSaveRuleset`'s `onSettled` invalidates on BOTH success and
 // failure (see rules.ts's docblock), so a 409 conflict ALSO triggers a
 // refetch of the real document. If the draft were reseeded whenever
 // `query.data` changed, that refetch would silently clobber the very edits
 // the conflict alert promises are "still there until you Reload" — the
-// clobbering shape this comment exists to rule out. The draft is cleared
-// back to `null` (letting the NEXT render reseed from the fresh
-// `query.data`) in exactly two places: after a SUCCESSFUL save, and when the
-// admin explicitly clicks Reload on the conflict alert. Both are admin-
-// initiated; a bare background refetch never touches it. The draft keeps the
+// clobbering shape this comment exists to rule out. A draft with no changes
+// has nothing to lose, so it follows a newer `version` (unless a rule dialog
+// is open on it). Otherwise the draft is cleared back to `null` (letting the
+// NEXT render reseed from the fresh `query.data`) after a SUCCESSFUL save,
+// and when the admin clicks Reload on the conflict alert. The draft keeps the
 // `version` it was seeded from, so Save never pairs old rules with a newer
 // version number.
 //
@@ -190,9 +190,15 @@ export function RulesSection({ readOnly = false }: { readOnly?: boolean } = {}) 
 
   const loaded = query.data;
 
-  // Seed the draft the FIRST time the document loads, and re-seed only after
-  // it has been explicitly cleared (post-save, or Reload) — never merely
-  // because a background refetch resolved underneath an in-progress edit.
+  const isConflict = saveRuleset.isError && saveRuleset.error instanceof ApiError
+    && saveRuleset.error.code === "conflict";
+
+  const dirty = draft !== null
+    && JSON.stringify(draft) !== JSON.stringify(draftFrom(draft.base));
+
+  // Seed the draft the first time the document loads and after it has been
+  // cleared (post-save, or Reload). A draft with no changes also follows a
+  // newer version; one with changes, or with a dialog open on it, never does.
   //
   // A RENDER-PHASE update (React's documented "adjusting state when a prop
   // changes" pattern), NOT a `useEffect` keyed on `loaded`. A `useEffect`
@@ -205,15 +211,11 @@ export function RulesSection({ readOnly = false }: { readOnly?: boolean } = {}) 
   // Reading `draft === null` directly during render sidesteps that: it fires
   // exactly when the condition that matters is true, regardless of whether
   // `loaded` happens to be a new reference.
-  if (loaded && draft === null && !reloading && !query.isFetching) {
+  const outdated = draft !== null && !dirty && !dialogOpen && !deleteTarget
+    && loaded !== undefined && loaded.version !== draft.base.version;
+  if (loaded && (draft === null || outdated) && !reloading && !query.isFetching) {
     setDraft(draftFrom(loaded));
   }
-
-  const isConflict = saveRuleset.isError && saveRuleset.error instanceof ApiError
-    && saveRuleset.error.code === "conflict";
-
-  const dirty = draft !== null
-    && JSON.stringify(draft) !== JSON.stringify(draftFrom(draft.base));
 
   function updateDraft(fn: (prev: RulesetDraft) => RulesetDraft) {
     setDraft((prev) => (prev ? fn(prev) : prev));
