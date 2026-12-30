@@ -603,7 +603,8 @@ def _overdue_grant(entitlements, repository, *, late_by, held_for_review=False):
     from src.github_jit.models import ManagedGrant, OperationLifecycleState
 
     key = f"77/{repository}/4242"
-    granted_at, expires_at = NOW - timedelta(hours=8), NOW - late_by
+    expires_at = NOW - late_by
+    granted_at = expires_at - timedelta(hours=8)
     begun = entitlements.begin_operation(
         key,
         operation_id=f"op_{repository}",
@@ -681,12 +682,94 @@ def test_admission_stops_only_when_several_removals_are_stalled(entitlements, ov
     assert refusal.value.reason == "cleanup_overdue"
 
 
-def test_removals_held_for_review_do_not_stop_admission(entitlements):  # noqa: F811
+_OLD = timedelta(hours=25)
+
+
+def test_three_removals_failing_at_once_pause_new_grants(entitlements):  # noqa: F811
+    from src.github_jit.policy import PolicyBlocked
+    from src.github_jit.reconcile import assert_cleanup_healthy
+
     for repository in (1, 2, 3):
         _overdue_grant(entitlements, repository, late_by=_LATE, held_for_review=True)
 
     _sweep(entitlements, _Recorder())
 
+    assert entitlements.read_cleanup_status().stalled_count == 3
+    with pytest.raises(PolicyBlocked) as refusal:
+        assert_cleanup_healthy(entitlements, now=NOW)
+    assert refusal.value.reason == "cleanup_overdue"
+
+
+@pytest.mark.parametrize(
+    "late_by, held, stalled",
+    [
+        pytest.param(_OLD, True, 0, id="old-held"),
+        pytest.param(_OLD, False, 3, id="old-not-held"),
+        pytest.param(timedelta(hours=23), True, 3, id="held-within-a-day"),
+        pytest.param(timedelta(minutes=29), True, 0, id="held-not-late-enough"),
+    ],
+)
+def test_only_old_held_removals_stop_counting(entitlements, late_by, held, stalled):  # noqa: F811
+    from src.github_jit.reconcile import assert_cleanup_healthy
+
+    for repository in (1, 2, 3):
+        _overdue_grant(entitlements, repository, late_by=late_by, held_for_review=held)
+
+    _sweep(entitlements, _Recorder())
+
+    assert entitlements.read_cleanup_status().stalled_count == stalled
+    if stalled < 3:
+        assert_cleanup_healthy(entitlements, now=NOW)
+
+
+@pytest.mark.parametrize("late_by, stalled", [(_LATE, 1), (_OLD, 0)], ids=["recent", "old"])
+def test_a_removal_being_retried_counts_only_within_a_day(entitlements, late_by, stalled):  # noqa: F811
+    from src.github_jit.models import OperationLifecycleState
+
+    key = _overdue_grant(entitlements, 1, late_by=late_by, held_for_review=True)
+    held = entitlements.read_operation_for_action(key)
+    entitlements.advance_generation(
+        key,
+        operation_id=held.operation_id,
+        expected_generation=held.generation,
+        state=OperationLifecycleState.REVOCATION_PENDING,
+        outcome=ProviderOutcome.NOT_ATTEMPTED,
+        now=NOW,
+        lease_owner="worker-a",
+        lease_expires_at=NOW + timedelta(minutes=1),
+    )
+
+    _sweep(entitlements, _Recorder())
+
+    assert entitlements.read_cleanup_status().stalled_count == stalled
+
+
+def test_grants_held_after_an_invitation_do_not_count(entitlements):  # noqa: F811
+    from src.github_jit.models import OperationLifecycleState
+
+    for repository in (1, 2, 3):
+        key = f"77/{repository}/4242"
+        then = NOW - timedelta(hours=2)
+        operation = entitlements.begin_operation(
+            key,
+            operation_id=f"op_{repository}",
+            nonce=f"n-{repository}",
+            state=OperationLifecycleState.GRANT_PENDING,
+            now=then,
+        ).operation
+        entitlements.advance_generation(
+            key,
+            operation_id=operation.operation_id,
+            expected_generation=operation.generation,
+            state=OperationLifecycleState.GRANT_PENDING,
+            outcome=ProviderOutcome.UNKNOWN,
+            now=then,
+            manual_review=True,
+        )
+
+    result = _sweep(entitlements, _Recorder())
+
+    assert result.errors == 3
     assert entitlements.read_cleanup_status().stalled_count == 0
 
 

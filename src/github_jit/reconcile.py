@@ -380,23 +380,36 @@ def _count_stalled(entitlement_store: EntitlementStore, *, keys: set[str], now: 
 
 
 def _is_stalled(entitlement_store: EntitlementStore, *, entitlement_key: str, now: datetime) -> bool:
-    """Whether a removal is more than ``CLEANUP_STALL_AGE`` late with nothing
-    handling it: an unrevoked grant that far past its deadline, or a call of
-    unknown effect unchanged for that long.
+    """Whether a removal counts towards pausing every new grant.
 
-    Not counted: an entitlement held for manual review (an operator already
-    has it, and admission of its own grants is refused separately), one a
-    worker holds a live lease on, and a claim that never reached GitHub (such
-    as one whose operator page could not be delivered).
+    An unrevoked grant counts once its removal has been due for
+    ``CLEANUP_STALL_AGE``. Up to ``CLEANUP_HELD_STALL_LIMIT`` it counts whatever
+    is happening to it, held for manual review or being retried included: each
+    failed attempt sets that hold, so failures across many grants show here.
+    Older than that, it stops counting while held or being retried, so that
+    leftovers operators have already been told about cannot pause grants for
+    good.
+
+    A call of unknown effect with no such grant counts when it has been
+    unchanged for ``CLEANUP_STALL_AGE`` and is neither held nor being worked on.
+
+    Not counted: a claim that never reached GitHub, such as one whose operator
+    page could not be delivered.
     """
     operation = entitlement_store.read_operation_for_action(entitlement_key)
-    if operation is None or operation.manual_review or _lease_live(operation, now):
+    if operation is None:
         return False
     cutoff = now - CLEANUP_STALL_AGE
-    grants = entitlement_store.read_active_grants_for_action(entitlement_key)
-    if any(not grant.revoked and grant.expires_at < cutoff for grant in grants):
+    overdue = [
+        grant
+        for grant in entitlement_store.read_active_grants_for_action(entitlement_key)
+        if not grant.revoked and grant.expires_at < cutoff
+    ]
+    if any(grant.expires_at >= now - CLEANUP_HELD_STALL_LIMIT for grant in overdue):
         return True
-    return (
+    if operation.manual_review or _lease_live(operation, now):
+        return False
+    return bool(overdue) or (
         operation.state not in TERMINAL_STATES
         and operation.outcome is ProviderOutcome.UNKNOWN
         and operation.updated_at < cutoff
@@ -405,6 +418,9 @@ def _is_stalled(entitlement_store: EntitlementStore, *, entitlement_key: str, no
 
 #: How late a removal must be before it counts as stalled.
 CLEANUP_STALL_AGE = timedelta(minutes=30)
+
+#: How long after its removal fell due a grant held for review still counts.
+CLEANUP_HELD_STALL_LIMIT = timedelta(hours=24)
 
 #: How many stalled entitlements pause every new repository grant. Fewer pause
 #: only their own, through ``EntitlementStore._refuse_grant_admission``.
