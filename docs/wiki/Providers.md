@@ -18,6 +18,8 @@ Choose the hosting account and target accounts separately. Start with all reques
 
 For example, `jit_providers = ["aws"]` selects AWS from the base provider list. Check the independent GovCloud, Google, Oracle, Azure and GitHub switches as well.
 
+Tencent assigns and removes roles through asynchronous tasks. A grant or removal counts only when the task reports success. A grant that is still running is checked again, and a removal that is still running or failed is retried or reported to operators like any other failed removal. The platform key therefore also needs `organization:GetTaskStatus`. If a later retry reports that the assignment is already gone, confirm it in the console. `flag_revoke_tencent_absent_codes` lets the documented "already gone" codes count as removed.
+
 ## Terraform ownership
 
 | Root | Purpose |

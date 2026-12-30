@@ -1,4 +1,5 @@
 import logging
+import time
 from typing import Any
 
 from tencentcloud.common import credential
@@ -15,6 +16,10 @@ logger = logging.getLogger(__name__)
 _ROLE_CATALOG_MAX_PAGES = 50
 # 200 pages x 50 accounts = 10,000; 200 x 100 users = 20,000 (orgs today: low hundreds).
 _LIST_MAX_PAGES = 200
+
+# Assignment changes are asynchronous tasks. The wait is bounded so it fits inside the 29-30 s callers.
+POLL_INTERVAL_SECONDS = 2
+POLL_TIMEOUT_SECONDS = 12
 
 TENCENT_ABSENT_CODES_FLAG = "revoke.tencent_absent_codes"
 # RoleConfigurationAuthorizationNotFound is documented for DeleteRoleAssignment
@@ -207,6 +212,33 @@ class TencentProvider:
         role_config_ids = get_config_value("role_config_ids") or {}
         return role_config_ids.get(role_name)
 
+    def _task_status(self, zone_id: str, task_id: str) -> dict:
+        """One GetTaskStatus read. Anything short of a final answer is pending."""
+        result = {"status": "pending", "success": False, "error": None, "operation_id": task_id}
+        try:
+            req = org_models.GetTaskStatusRequest()
+            req.ZoneId = zone_id
+            req.TaskId = task_id
+            status = self._call("GetTaskStatus", req).TaskStatus.Status
+        except Exception as error:
+            logger.warning("Could not confirm Tencent task (exception_class=%s)", type(error).__name__)
+            return result
+        if status == "Success":
+            result.update(status="success", success=True)
+        elif status == "Failed":
+            # The provider's FailureReason is not passed on: it can carry identifiers.
+            logger.warning("Tencent task failed (task_id=%s)", task_id)
+            result.update(status="failure", error="Provider reported that the assignment task failed.")
+        return result
+
+    def _poll_task(self, zone_id: str, task_id: str) -> dict:
+        deadline = time.monotonic() + POLL_TIMEOUT_SECONDS
+        while True:
+            time.sleep(POLL_INTERVAL_SECONDS)
+            result = self._task_status(zone_id, task_id)
+            if result["status"] != "pending" or time.monotonic() + POLL_INTERVAL_SECONDS > deadline:
+                return result
+
     def verify_user(self, email: str) -> bool:
         return self._get_user_id(email) is not None
 
@@ -302,8 +334,8 @@ class TencentProvider:
                 assignment.TargetType = "MemberUin"
                 assignment.RoleConfigurationId = provider_permission_id
                 assign_req.RoleAssignmentInfo = [assignment]
-                self._call("CreateRoleAssignment", assign_req)
-                logger.info("Tencent role assignment completed")
+                response = self._call("CreateRoleAssignment", assign_req)
+                logger.info("Submitted Tencent role assignment")
             except TencentCloudSDKException as e:
                 # Both codes mean the user already holds this permission set on the
                 # account — treat as an idempotent success rather than a failure.
@@ -312,14 +344,18 @@ class TencentProvider:
                     "FailedOperation.RoleConfigurationAuthorizationAlreadyExist",
                 ):
                     raise
+                result = {"status": "success", "success": True, "error": None}
+            else:
+                tasks = getattr(response, "Tasks", None)
+                task_id = getattr(tasks[0], "TaskId", None) if tasks else None
+                if not isinstance(task_id, str) or not task_id:
+                    logger.warning("Tencent assignment returned no task to confirm")
+                    return {"status": "pending", "success": False, "error": None}
+                result = self._poll_task(zone_id, task_id)
 
-            return {
-                "status": "success",
-                "success": True,
-                "error": None,
-                "provider_principal_id": provider_principal_id,
-                "provider_permission_id": provider_permission_id,
-            }
+            result["provider_principal_id"] = provider_principal_id
+            result["provider_permission_id"] = provider_permission_id
+            return result
 
         except TencentCloudSDKException as e:
             if _is_definitive_assignment_error(e):
@@ -347,12 +383,15 @@ class TencentProvider:
             }
 
     def check_role_assignment(self, operation_id: str) -> dict:
-        return {
-            "status": "pending",
-            "success": False,
-            "error": None,
-            "operation_id": operation_id,
-        }
+        """One status read of the task; reconciliation does the waiting."""
+        try:
+            zone_id = self._get_zone_id()
+        except Exception as error:
+            logger.warning("Could not initialize Tencent operation check (exception_class=%s)", type(error).__name__)
+            zone_id = None
+        if zone_id is None:
+            return {"status": "pending", "success": False, "error": None, "operation_id": operation_id}
+        return self._task_status(zone_id, operation_id)
 
     def revoke_role(
         self,
@@ -385,8 +424,7 @@ class TencentProvider:
                 revoke_req.TargetUin = int(account_id)
                 revoke_req.TargetType = "MemberUin"
                 revoke_req.RoleConfigurationId = provider_permission_id
-                self._call("DeleteRoleAssignment", revoke_req)
-                logger.info(f"Revoked role {role_name} from {email} in account {account_id}")
+                response = self._call("DeleteRoleAssignment", revoke_req)
             except TencentCloudSDKException as e:
                 code = e.get_code()
                 absent_flag_on = is_enabled(TENCENT_ABSENT_CODES_FLAG)
@@ -410,8 +448,26 @@ class TencentProvider:
                     )
                 else:
                     raise
+                return {"success": True, "error": None}
 
-            return {"success": True, "error": None}
+            task_id = getattr(getattr(response, "Task", None), "TaskId", None)
+            if not isinstance(task_id, str) or not task_id:
+                logger.warning("Tencent removal returned no task to confirm (account_id=%s)", account_id)
+                return {
+                    "success": False,
+                    "error": "Provider revoke was not confirmed.",
+                    "error_code": "DeletionStatusUnavailable",
+                }
+            result = self._poll_task(zone_id, task_id)
+            if result["status"] == "success":
+                logger.info(f"Revoked role {role_name} from {email} in account {account_id}")
+                return {"success": True, "error": None}
+            if result["status"] == "failure":
+                result["error_code"] = "DeletionFailed"
+            else:
+                result["error"] = "Provider revoke was not confirmed."
+                result["error_code"] = "DeletionPending"
+            return result
 
         except TencentCloudSDKException as e:
             logger.error(f"Failed to revoke role {role_name} from {email} in account {account_id}: {e}")
