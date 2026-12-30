@@ -26,7 +26,6 @@ CANCELLATION_REASONS = frozenset(
         "dispatch_expired",
         "dispatch_exhausted",
         "granting_paused",
-        "cleanup_behind",
         "grant_failed",
     }
 )
