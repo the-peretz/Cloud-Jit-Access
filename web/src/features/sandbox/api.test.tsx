@@ -55,6 +55,7 @@ const mine = (lease: MySandbox["lease"]): MySandbox => ({
   teams: ["Team-RnD"],
   terms: TERMS,
   accepting: true,
+  default_role: null,
 });
 
 describe("useSandboxVisibility", () => {

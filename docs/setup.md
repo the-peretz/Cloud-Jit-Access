@@ -137,6 +137,18 @@ terraform -chdir=infrastructure/vendors/tencent apply
 
 The [platform inputs](../infrastructure/terraform/variables.tf) list accepted provider_settings. Each value is JSON encoded as a Terraform string. For example, use `oci_group_ids = "{\"ReadOnly\":{\"DEFAULT\":\"example-group-id\"}}"` with a verified group ID. Use no credentials here. GitHub workers require `github_organizations` with one entry per installation. Existing installations must review the [state migration](runbooks/upgrades.md#github-installation-migration) before planning changes. Review github_max_hours before first apply.
 
+`flag_provider_gcp` requires `gcp_excluded_folder_ids`, a list of the Google folder IDs that account sync must never list. Include the folder that holds the executor's own project. For example, `gcp_excluded_folder_ids = "[\"123456789012\"]"`. `flag_sandbox_leases` requires `sandbox_keep_permission_set_arns`; see the [sandbox settings](runbooks/aws-sandbox-isb.md#settings).
+
+### Settings already written to the config table
+
+Earlier releases did not accept `gcp_excluded_folder_ids`, `sandbox_keep_permission_set_arns`, `sandbox_pool_roles` or `sandbox_idle_check_mode`. A running installation that has these rows written by hand keeps working, but its next plan requires the settings above, and Terraform does not overwrite a row it did not create. Before that apply, for each row that exists:
+
+1. Read it: `aws dynamodb get-item --table-name CloudAccess-Config --key '{"config_key":{"S":"gcp_excluded_folder_ids"}}'`.
+2. Add the same value to `provider_settings`.
+3. Import it, with the same variables as your plan: `terraform -chdir=infrastructure/terraform import 'aws_dynamodb_table_item.operator["gcp_excluded_folder_ids"]' 'CloudAccess-Config,gcp_excluded_folder_ids'`.
+
+The plan then shows an in-place update to the value in `provider_settings`. Without the import the apply fails on that row. From then on Terraform owns the row, and removing the setting deletes it.
+
 ## Provider onboarding
 
 
@@ -148,10 +160,10 @@ Only configure credentials for the providers you use. The Terraform sample enabl
 | AWS GovCloud | Use separate partition credentials under aws-gov and partition-specific role mappings. Verify the partition before enabling flag_provider_aws_gov. |
 | Tencent Cloud | Set tencent-secret-id, tencent-secret-key and tencent-zone-id under /cloud-access-bot/. Verify user sync and a temporary CAM assignment. |
 | Alibaba Cloud | Set alicloud-access-key-id, alicloud-access-key-secret and alicloud-directory-id under the same prefix. Verify directory and permission mappings. |
-| Google Cloud | Enable provision_gcp_lane first. Bind federation to the executor role ID. Set organization ID, WIF audience, service account, member domains, gcp_role_ids and gcp_role_limits. Enable flag_provider_gcp after a readiness check. |
+| Google Cloud | Enable provision_gcp_lane first. Bind federation to the executor role ID. Set organization ID, WIF audience, service account, member domains, gcp_role_ids, gcp_role_limits and gcp_excluded_folder_ids. Enable flag_provider_gcp after a readiness check. |
 | Oracle Cloud | Enable provision_oci_lane first. Set tenancy SecureStrings under /cloud-access-bot/oci/tenancy/ for the configured DEFAULT and TEST keys. Supply oci_group_ids, verify SCIM group removal, then enable flag_provider_oci. |
 | Microsoft Azure | Follow [optional federation setup](../infrastructure/vendors/azure/README.md) and [tenant configuration](wiki/Providers.md#azure-subscriptions). Provision the shared lane first. Test consent, subscription boundaries and assignment removal before enabling each tenant. |
-| AWS sandbox | Enable AWS first. Keep the ISB external ID private. Verify pool OU isolation, lease expiry and cleanup with the [sandbox runbook](runbooks/aws-sandbox-isb.md). |
+| AWS sandbox | Enable AWS first. Set sandbox_keep_permission_set_arns. Keep the ISB external ID private. Verify pool OU isolation, lease expiry and cleanup with the [sandbox runbook](runbooks/aws-sandbox-isb.md). |
 | GitHub (experimental) | Follow the [multi-organization and team guide](wiki/Providers.md#github-repository-and-team-access). Restrict the deployment identity and review shared image changes. Review the installation and duration catalogs with scripts/seed_protected_policy.py in dry-run mode. Provision workers first, verify membership, sync, authority, broker and cleanup, then separately enable grants and intake. Never repurpose an ordinary application deploy role to update privileged workers. |
 
 Use only synthetic identities in shared diagnostics. Check account sync, role visibility and directory matching before any grant. Verify rejection, approval, expiry, early revocation and audit for every enabled adapter. Confirm temporary access disappears at the provider and preexisting access survives. Simulated results do not establish live behavior.

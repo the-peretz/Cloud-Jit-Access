@@ -119,6 +119,7 @@ run "all_vendors" {
     provider_settings = {
       azure_primary_role_ids    = jsonencode({ Reader = "acdd72a7-3385-48ef-bd42-f606fba81ae7" })
       azure_primary_role_limits = jsonencode({ Reader = { max_hours = 1 } })
+      gcp_excluded_folder_ids   = jsonencode(["1003"])
     }
     flag_github_jit_workers_enabled = true
     flag_github_jit_accept_requests = true

@@ -1,5 +1,5 @@
 export type Profile = "conservative" | "recommended";
-type Field = [key: string, label: string, pattern: RegExp, destination?: "setting" | "input" | "mapping"];
+type Field = [key: string, label: string, pattern: RegExp, destination?: "setting" | "list" | "input" | "mapping"];
 interface Provider {
   label: string;
   guide: string;
@@ -10,6 +10,12 @@ const numeric = /^[1-9]\d{0,19}$/;
 const role = /^arn:aws:iam::\d{12}:role\/[\w+=,.@/-]+$/;
 const store = /^(?:d-[a-f0-9]{10}|[a-f0-9-]{36})$/;
 const identifier = /^[a-f\d-]{32,36}$/i;
+const folderIds = /^\s*(?:folders\/)?\d+(?:\s*,\s*(?:folders\/)?\d+)*\s*$/;
+const permissionSetArns =
+  /^\s*arn:aws[a-z-]*:sso:::permissionSet\/ssoins-[0-9a-f]+\/ps-[0-9a-f]+(?:\s*,\s*arn:aws[a-z-]*:sso:::permissionSet\/ssoins-[0-9a-f]+\/ps-[0-9a-f]+)*\s*$/;
+// Optional: empty leaves the setting out. A permission set name may itself contain a comma, so names that
+// do are written directly in Terraform.
+const permissionSetNames = /^(?:\s*[\w+=.@-]{1,32}\s*(?:,\s*[\w+=.@-]{1,32}\s*)*)?$/;
 
 export const providers = {
   aws: {
@@ -49,6 +55,7 @@ export const providers = {
       ["gcp_wif_audience", "Federation audience", /^\/\/iam\.googleapis\.com\/projects\/\d+\/locations\/global\/workloadIdentityPools\/[\w-]+\/providers\/[\w-]+$/],
       ["gcp_service_account_email", "Executor email", /^[a-z][a-z0-9-]+@[a-z][a-z0-9-]+\.iam\.gserviceaccount\.com$/],
       ["domain", "Allowed member domain", /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/, "input"],
+      ["gcp_excluded_folder_ids", "Folder IDs sync must never list, including the executor project's (comma-separated)", folderIds, "list"],
     ],
   },
   oci: {
@@ -65,6 +72,9 @@ export const providers = {
       ["isb_api_url", "ISB HTTPS API URL", /^https:\/\/[a-z0-9.-]+\.[a-z]{2,}(?:\/[\w-]*)*$/, "setting"],
       ["isb_lease_template_id", "Lease template ID", identifier, "setting"],
       ["sandbox_pool_root_ou_id", "Pool organizational unit", /^ou-[a-z0-9]{4,32}-[a-z0-9]{8,32}$/, "setting"],
+      ["sandbox_keep_permission_set_arns", "Permission set ARNs cleanup must keep (comma-separated)", permissionSetArns, "list"],
+      ["sandbox_pool_roles", "Optional lease holder permission sets (comma-separated)", permissionSetNames, "list"],
+      ["sandbox_idle_check_mode", "Optional idle check mode (report or enforce)", /^(?:report|enforce)?$/, "setting"],
     ],
   },
   github: {
@@ -162,11 +172,12 @@ export function buildDraft(profile: Profile, selected: Vendor[], inputs: Record<
         errors.push(label);
         continue;
       }
-      if (id === "github" || id === "azure") continue;
+      if (id === "github" || id === "azure" || !value) continue;
       if (destination === "mapping") {
         values.flag_sync_provider_role_catalogs = false;
         settings[key] = JSON.stringify({ ReadOnly: value });
       } else if (destination === "setting") settings[key] = JSON.stringify(value);
+      else if (destination === "list") settings[key] = JSON.stringify(value.split(",").map(item => item.trim()));
       else if (key === "domain") values.gcp_allowed_member_domains = [value];
       else if (key === "oci_group") settings.oci_group_ids = JSON.stringify({ ReadOnly: { DEFAULT: value } });
       else values[key] = value;

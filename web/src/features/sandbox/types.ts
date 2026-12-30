@@ -84,6 +84,8 @@ export interface MySandbox {
   terms: SandboxTerms;
   /** Whether new requests are open (the flag); false = paused. */
   accepting: boolean;
+  /** The role to preselect for access on an active lease; null when not known. */
+  default_role: string | null;
 }
 
 export interface CreateSandboxLeaseBody {
