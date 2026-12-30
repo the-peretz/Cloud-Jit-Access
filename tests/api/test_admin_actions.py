@@ -92,6 +92,8 @@ def _record(**overrides):
         account_id="123456789012",
         permission="ReadOnly",
         user_email="alice@example.test",
+        issued_credentials_expire_at=None,
+        issued_credentials_unreadable=False,
     )
     defaults.update(overrides)
     mock = MagicMock()
@@ -378,6 +380,11 @@ class TestRevoke:
     def test_response_is_request_id_and_status(self, make_client, cores, real_audit):
         response = make_client(email="admin@acme.example", is_admin=True).post(REVOKE, json={})
         assert response.json() == {"request_id": "r-1", "status": "revoked"}
+
+    def test_response_reports_issued_agent_credentials(self, make_client, cores, real_audit):
+        cores["revoke"].return_value = _record(status="revoked", issued_credentials_expire_at="2026-01-01T01:00:00+00:00")
+        response = make_client(email="admin@acme.example", is_admin=True).post(REVOKE, json={})
+        assert response.json()["issued_credentials_expire_at"] == "2026-01-01T01:00:00+00:00"
 
     def test_missing_grant_is_404(self, make_client, cores, real_audit):
         cores["revoke"].side_effect = NotFound("no such grant")

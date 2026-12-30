@@ -4748,3 +4748,28 @@ class TestDuplicateGuardAgainstTheRealIndex:
         approved.status = "approved"
         self._store(approved)
         assert pending_request_for_account("dana@acme.example", "900000001002") is None
+
+
+def test_latest_agent_credential_expiry_takes_the_latest_across_the_ledger():
+    from moto import mock_aws
+
+    from src.services import dynamo
+
+    with mock_aws():
+        table = boto3.resource("dynamodb", region_name="us-east-1").create_table(
+            TableName=get_table_name("agent_issuances"),
+            KeySchema=[{"AttributeName": "request_id", "KeyType": "HASH"}, {"AttributeName": "issued_at", "KeyType": "RANGE"}],
+            AttributeDefinitions=[
+                {"AttributeName": "request_id", "AttributeType": "S"},
+                {"AttributeName": "issued_at", "AttributeType": "S"},
+            ],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        dynamo.reset_dynamodb()
+        try:
+            assert dynamo.latest_agent_credential_expiry("agent-1") is None
+            for issued_at, ttl in (("2026-01-01T00:00:00+00:00", 3600), ("2026-01-01T00:30:00+00:00", 900)):
+                table.put_item(Item={"request_id": "agent-1", "issued_at": issued_at, "ttl_seconds": ttl})
+            assert dynamo.latest_agent_credential_expiry("agent-1") == "2026-01-01T01:00:00+00:00"
+        finally:
+            dynamo.reset_dynamodb()

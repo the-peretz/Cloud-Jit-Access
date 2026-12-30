@@ -2288,6 +2288,24 @@ def transition_agent_admin_decision(
         raise
 
 
+def latest_agent_credential_expiry(request_id: str) -> Optional[str]:
+    """When the last credential recorded for ``request_id`` in the issuance ledger expires.
+
+    ``None`` when the ledger has no row for it. A read failure or a malformed row raises.
+    """
+    table = _get_dynamodb().Table(get_table_name("agent_issuances"))
+    query = {"KeyConditionExpression": Key("request_id").eq(request_id), "ConsistentRead": True}
+    latest = None
+    while True:
+        page = table.query(**query)
+        for item in page.get("Items", []):
+            expiry = datetime.fromisoformat(item["issued_at"]) + timedelta(seconds=int(item["ttl_seconds"]))
+            latest = expiry if latest is None else max(latest, expiry)
+        if not page.get("LastEvaluatedKey"):
+            return latest.isoformat() if latest else None
+        query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
 def claim_request_processing(
     request_id: str,
     *,

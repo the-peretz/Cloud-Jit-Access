@@ -2,7 +2,7 @@ import uuid
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Optional
+from typing import ClassVar, Optional
 
 
 def _optional_int(value) -> Optional[int]:
@@ -238,6 +238,11 @@ class AccessRequest:
             origin_source=origin_source,
             self_submitted=self_submitted,
         )
+
+    # Set in memory by core.grants.revoke_now on an agent session it revoked, for the caller's answer. ClassVar, so
+    # neither is a field: never stored or hydrated.
+    issued_credentials_expire_at: ClassVar[Optional[str]] = None
+    issued_credentials_unreadable: ClassVar[bool] = False
 
     def to_item(self) -> dict:
         return {k: v for k, v in asdict(self).items() if v is not None}

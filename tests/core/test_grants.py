@@ -1325,3 +1325,31 @@ def test_emit_text_fallback_mentions_slack_id_and_keeps_email_plain():
                 revoked_by=who,
             )
         assert f"revoked by {shown}: why." in client.chat_postMessage.call_args[1]["text"]
+
+
+@pytest.mark.parametrize(
+    "ledger, expected",
+    [
+        ({"return_value": "2026-01-01T01:00:00+00:00"}, {"issued_credentials_expire_at": "2026-01-01T01:00:00+00:00"}),
+        ({"side_effect": RuntimeError("denied")}, {"issued_credentials_unreadable": True}),
+    ],
+)
+def test_revoking_an_agent_session_reports_issued_credentials_and_never_fails_on_the_read(ledger, expected):
+    from src.core.grants import revoke
+
+    request = _active(status="approved")
+    request.grant_kind = "agent_session"
+    with (
+        patch("src.core.grants.get_access_request", return_value=request),
+        patch("src.core.grants.revoke_request_for_actor", return_value=True),
+        patch("src.core.grants.tombstone_grant"),
+        patch("src.core.grants.latest_agent_credential_expiry", **ledger),
+        patch("src.core.grants.audit.emit") as mock_audit,
+    ):
+        result = revoke("req-active", "UADMIN", "api", client=MagicMock())
+
+    assert result.status == "revoked"
+    assert expected.items() <= mock_audit.call_args[1]["details"].items()
+    for name, value in expected.items():
+        assert getattr(result, name) == value
+        assert name not in result.to_item()

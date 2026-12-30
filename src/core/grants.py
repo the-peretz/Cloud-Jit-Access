@@ -32,6 +32,7 @@ from src.core.sandbox import work_hook
 from src.core.sandbox.ownership import SETTLED
 from src.core.sources import REVOKE_ONLY_SOURCES, validate_source
 from src.services.dynamo import (
+    latest_agent_credential_expiry,
     REVOCATION_CLEARED_ATTRIBUTES,
     expire_request_for_matching_schedule,
     get_access_request,
@@ -537,14 +538,12 @@ def revoke_now(
             current_status=request.status,
         )
 
-    # Phase 1 agent_session grants never mint an actual cloud credential
-    # (vending_generation="none", see src/core/agent_grants.py) -- reaching
-    # "approved" only freezes the compiled session policy a LATER phase will
-    # hand to STS. There is therefore no live provider-side grant for
-    # get_provider(...).revoke_role to revoke, and request.permission on an
-    # agent_session row is a comma-joined scope list (e.g. "s3-read"), not a
-    # real IAM role name a provider adapter could act on. Route straight to
-    # the plain durable transition instead -- no provider call at all.
+    # An agent_session grant has no role assignment at the provider to remove:
+    # request.permission is a comma-joined scope list, not a role name. Revoking
+    # it records the transition and writes a tombstone, which refuses further
+    # credentials. Credentials already issued (src/core/vending.py) are not
+    # recalled and work until their own expiry, at most one hour after issue;
+    # the latest of those is reported to the caller and in the audit entry.
     if request.grant_kind == "agent_session":
         revoked_at = datetime.now(timezone.utc).isoformat()
         changed = revoke_request_for_actor(
@@ -561,6 +560,17 @@ def revoke_now(
             actor,
             source,
         )
+        issued = {}
+        try:
+            issued["issued_credentials_expire_at"] = latest_agent_credential_expiry(request_id)
+        except Exception as error:
+            # Informational only: the revocation above stands either way.
+            logger.error(
+                "Could not read the issued credentials of a revoked agent session (request_id=%s, exception_class=%s)",
+                request_id,
+                type(error).__name__,
+            )
+            issued["issued_credentials_unreadable"] = True
         try:
             audit.emit(
                 "grant.revoked",
@@ -576,6 +586,7 @@ def revoke_now(
                     "action_source": source,
                     "reason": reason,
                     "grant_kind": "agent_session",
+                    **issued,
                 },
             )
         except Exception:  # pragma: no cover - emit already swallows
@@ -614,6 +625,8 @@ def revoke_now(
         request.revoked_at = revoked_at
         for attribute in REVOCATION_CLEARED_ATTRIBUTES:
             setattr(request, attribute, None)
+        for name, value in issued.items():
+            setattr(request, name, value)
         return request
 
     role_name = request.permission

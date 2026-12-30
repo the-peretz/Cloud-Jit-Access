@@ -963,6 +963,24 @@ resource "aws_iam_role_policy" "api_agent_slot_release" {
   })
 }
 
+# Revoking an agent session reports when the credentials already issued for it expire
+# (src/services/dynamo.py latest_agent_credential_expiry). Query only, on the issuance ledger.
+resource "aws_iam_role_policy" "api_agent_issuances_read" {
+  name = "${var.project_name}-api-agent-issuances-read-policy"
+  role = aws_iam_role.api_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query"]
+        Resource = aws_dynamodb_table.agent_issuances.arn
+      },
+    ]
+  })
+}
+
 resource "aws_iam_role_policy" "api_worker_invoke" {
   name = "${var.project_name}-api-worker-invoke-policy"
   role = aws_iam_role.api_role.id

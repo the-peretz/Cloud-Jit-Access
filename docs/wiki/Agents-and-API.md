@@ -41,6 +41,8 @@ The [agent tools](../../src/api/mcp_agent_tools.py) require an agent OAuth conne
 
 Keep credential responses out of model transcripts, shell history, logs, screenshots and issue reports. If the client cannot keep credentials private, stop at request status. Test denial and expiry before allowing an agent to run unattended.
 
+Revoking an agent session refuses new credentials at once, but does not recall credentials already issued. They keep working until their own expiry: up to one hour after issue for read access and 30 minutes for write access. For an agent session, the revoke response and the `grant.revoked` audit entry carry `issued_credentials_expire_at`, the latest recorded expiry, which may already be past. It is absent when no issuance is recorded; a failed ledger write or a request still in progress at the moment of revocation is not included. `issued_credentials_unreadable` means the ledger could not be read, so assume the full lifetime.
+
 ## API key rotation
 
 API keys expire at most **90 days** after creation. An earlier stored expiry wins. Replace keys with missing or invalid dates. For delegated console issuance limit scopes to `requests:read` and `requests:create`. Provision the replacement privately, test the intended operation, then revoke the old key and confirm rejection. Review `flag_api_keys_revoke_on_offboarding` before enabling SCIM deactivation and deletion revocation. A group unbind can trigger removal and rebinding does not restore keys.
