@@ -3,7 +3,7 @@ import logging
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Literal, NamedTuple, Optional, Sequence
@@ -517,8 +517,11 @@ def initialize_submission_request(
     message_kind: str = "approval",
     approval_mode: str = None,
     approved_duration_hours: int = None,
+    slack_user_id: str = None,
 ) -> AccessRequest:
     """Atomically initialize a provisional row into an approval outbox.
+
+    ``slack_user_id`` replaces the provisional one when the requester was matched to a different account.
 
     ``approval_mode`` and ``approved_duration_hours`` are the DECISION the
     caller (submission_delivery._resolve_submission_snapshot) reached, written
@@ -555,6 +558,9 @@ def initialize_submission_request(
         raise ValueError("approved_duration_hours must be a positive integer when provided")
 
     condition, names, values = _submission_transition_condition(provisional)
+    initialized = provisional
+    if slack_user_id and slack_user_id != provisional.slack_user_id:
+        initialized = replace(provisional, slack_user_id=slack_user_id)
     values.update(
         {
             ":user_email": user_email,
@@ -562,7 +568,7 @@ def initialize_submission_request(
             ":approval_channel": approval_channel,
             ":admin_user_ids": admin_user_ids,
             ":message_kind": message_kind,
-            ":requester_target": provisional.slack_user_id,
+            ":requester_target": initialized.slack_user_id,
             ":delivery_pending": "pending",
             ":empty": [],
         }
@@ -577,6 +583,9 @@ def initialize_submission_request(
         "submission_delivery_status = :delivery_pending",
         "submission_delivered_destinations = :empty",
     ]
+    if initialized is not provisional:
+        assignments.append("slack_user_id = :slack_user_id")
+        values[":slack_user_id"] = initialized.slack_user_id
     if approval_mode is not None:
         assignments.append("approval_mode = :approval_mode")
         values[":approval_mode"] = approval_mode
@@ -598,7 +607,7 @@ def initialize_submission_request(
         )
         return AccessRequest.from_item(response["Attributes"])
     except Exception as error:
-        return _reconcile_submission_transition(provisional, error)
+        return _reconcile_submission_transition(initialized, error)
 
 
 def reject_submission_request(
