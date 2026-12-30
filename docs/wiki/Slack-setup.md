@@ -35,6 +35,10 @@ Stop on any error. Compare all four callback URLs in the checked JSON to the las
 
 Open **App Manifest** in the original app, paste the checked JSON, inspect the diff and save. Confirm **Event Subscriptions** reports a verified URL. Reinstall if Slack requests it, then confirm the stored bot token is current. The bot needs no Socket Mode token. Remove the temporary file when finished.
 
+## Update an existing installation
+
+An app installed without `groups:history` must be updated and reinstalled: apply the checked manifest as in step 2, choose **Reinstall to Workspace**, approve the new permission and confirm that the stored bot token is current. Until then a GitHub approval prompt whose first post failed cannot be recovered. A prompt already marked for an operator stays that way until you follow the [recovery runbook](../runbooks/github-jit-approval-post.md). The approval channel must be private.
+
 ## Optional Slack CLI checks
 
 The [get-manifest hook](../../.slack/hooks.json) runs a Python standard-library checker. It reads only the selected manifest. Run these commands at the repository root with the [Slack CLI](https://docs.slack.dev/tools/slack-cli/) installed.
@@ -65,6 +69,7 @@ unset SLACK_MANIFEST_FILE SLACK_DIR
 | `chat:write` | Confirm a test message reaches the private approval channel and an approver can update it. |
 | `users:read` and `users:read.email` | Verify directory lookup for a pilot user. |
 | `im:history` and `message.im` | Send a direct message to the bot and check the help response. |
+| `groups:history` | Lets the bot find a GitHub approval prompt in the private approval channel before posting again. See [approval prompt recovery](../runbooks/github-jit-approval-post.md). |
 | `app_home_opened` | Open the app’s Home tab and verify the dashboard appears. |
 
 If verification fails, compare the gateway URL and stage, then check that both parameters exist and the signing secret belongs to the same app. The boundary verifies Slack’s signature and timestamp before returning the [URL challenge](https://docs.slack.dev/apis/events-api/using-http-request-urls/). A 401 indicates a rejected request. Keep signature checks enabled. Investigate timeouts through gateway and boundary metrics without logging the request body or credentials. If the slash command is missing, check the full manifest, app installation and workspace. For channel errors, verify membership and the configured channel ID.
