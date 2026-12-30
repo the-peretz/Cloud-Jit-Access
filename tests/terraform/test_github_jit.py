@@ -5294,6 +5294,7 @@ _TEAM_GRANT_ENVIRONMENT = {
     "GITHUB_TEAM_GRANT_BROKER_FUNCTION_NAME",
     "GITHUB_TEAM_REVOKE_QUEUE_ARN",
     "GITHUB_TEAM_EXPIRY_SCHEDULER_ROLE_ARN",
+    "SCHEDULE_GROUP",
     "SLACK_GATEWAY_FUNCTION_NAME",
 }
 
@@ -5307,6 +5308,8 @@ def test_the_team_grant_worker_environment_is_exactly_what_it_reads():
     assert "SLACK_GATEWAY_FUNCTION_NAME" in required, "the walk no longer reaches the follow-up nudge"
     assert not required - RUNTIME_PROVIDED_ENV - _TEAM_GRANT_ENVIRONMENT
     assert env_names(_github_jit_tf(), "github_team_grant_worker") == _TEAM_GRANT_ENVIRONMENT
+    worker = _no_comments(_block(_github_jit_tf(), "aws_lambda_function", "github_team_grant_worker"))
+    assert re.search(r"^\s*SCHEDULE_GROUP\s*=\s*var\.project_name$", worker, re.M)
 
 
 def test_the_team_grant_worker_holds_exactly_what_its_code_calls():
@@ -5316,7 +5319,7 @@ def test_the_team_grant_worker_holds_exactly_what_its_code_calls():
         for s in _iam_statements(policy)
     }
     scheduler_arn = (
-        "arn:aws:scheduler:${var.aws_region}:${var.aws_account_id}:schedule/cloud-access-bot/github-team-expiry-*"
+        "arn:aws:scheduler:${var.aws_region}:${var.aws_account_id}:schedule/${var.project_name}/github-team-expiry-*"
     )
     queue_arn = "arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-team-grant"
 

@@ -2682,7 +2682,7 @@ resource "aws_iam_role_policy" "github_team_grant_worker_exec" {
           "scheduler:CreateSchedule",
           "scheduler:GetSchedule",
         ]
-        Resource = ["arn:aws:scheduler:${var.aws_region}:${var.aws_account_id}:schedule/cloud-access-bot/github-team-expiry-*"]
+        Resource = ["arn:aws:scheduler:${var.aws_region}:${var.aws_account_id}:schedule/${var.project_name}/github-team-expiry-*"]
       },
       {
         Effect   = "Allow"
@@ -2846,6 +2846,7 @@ resource "aws_lambda_function" "github_team_grant_worker" {
       GITHUB_TEAM_GRANT_BROKER_FUNCTION_NAME = "${var.project_name}-github-team-broker-grant"
       GITHUB_TEAM_REVOKE_QUEUE_ARN           = aws_sqs_queue.github_team_revoke[0].arn
       GITHUB_TEAM_EXPIRY_SCHEDULER_ROLE_ARN  = aws_iam_role.github_team_expiry_scheduler.arn
+      SCHEDULE_GROUP                         = var.project_name
       SLACK_GATEWAY_FUNCTION_NAME            = aws_lambda_function.slack_boundary.function_name
     }
   }

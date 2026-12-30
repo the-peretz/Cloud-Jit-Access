@@ -1,6 +1,6 @@
 # GitHub repository unfreeze
 
-Use only for a repository entitlement frozen for `pre_write_state_drifted`. Verify organization, repository and user numeric IDs against the incident. Confirm the target AWS account, table overrides and sync broker name in [the CLI](../../scripts/github_jit_unfreeze.py). Use an approved operator identity with STS caller identity, broker invocation and scoped DynamoDB access for inspection and the audited transaction. The broker token must be read-only. No GitHub role is changed by this command.
+Use only for a repository entitlement frozen for `pre_write_state_drifted`. Verify organization, repository and user numeric IDs against the incident. Confirm the target AWS account, table overrides and sync broker name in [the CLI](../../scripts/github_jit_unfreeze.py). With a custom Terraform `project_name`, set `JIT_RELEASE_PROJECT` or `TF_VAR_project_name` to it so the command calls that deployment's sync broker. Use an approved operator identity with STS caller identity, broker invocation and scoped DynamoDB access for inspection and the audited transaction. The broker token must be read-only. No GitHub role is changed by this command.
 
 1. Resolve outstanding operations and grants. Wait at least 15 minutes after the last change. Inspect the stored and observed direct role in a private dry run.
 2. Verify any difference with the repository owner. Confirm only the fingerprint returned by that run. Add `--accept-role-change` only after explicit approval to record a changed baseline.

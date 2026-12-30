@@ -35,6 +35,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from scripts.observe_kill_switch import project_name  # noqa: E402
 from src.config import get_table_name  # noqa: E402
 from src.github_jit.baseline import observe_direct_baseline  # noqa: E402
 from src.github_jit.broker import BASELINE_READ_PERMISSIONS  # noqa: E402
@@ -51,7 +52,6 @@ from src.github_jit.entitlement_store import (  # noqa: E402
 )
 from src.github_jit.models import ROLE_ORDER, TERMINAL_STATES, DirectBaseline  # noqa: E402
 
-SYNC_BROKER_FUNCTION = "cloud-access-bot-github-broker-sync"
 
 #: GitHub can apply a timed-out call after its operation finished, and
 #: ``updated_at`` is when the worker's run STARTED, so the 180-second
@@ -111,7 +111,7 @@ def mint_read_only_token(lambda_client, organization_id: str) -> str:
     """The sync broker's token. The only code here that obtains a credential."""
     try:
         response = lambda_client.invoke(
-            FunctionName=SYNC_BROKER_FUNCTION,
+            FunctionName=f"{project_name()}-github-broker-sync",
             InvocationType="RequestResponse",
             Payload=json.dumps({"organization_id": organization_id}).encode(),
         )
