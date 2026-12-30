@@ -1915,9 +1915,10 @@ def mark_grant_expiry_due(
         raise
 
 
-def hand_off_due_grant_pending_to_granted(
+def _hand_off_grant_pending_to_granted(
     request_id: str,
     *,
+    extra_condition: str,
     attempt_id: str,
     operation_id: str,
     reconciliation_generation: int,
@@ -1928,19 +1929,7 @@ def hand_off_due_grant_pending_to_granted(
     source: str,
     final_status: str,
 ) -> bool:
-    """Move a ``grant_pending`` row whose scheduled expiry is already due to ``granted``, under the
-    reconciliation fence, so a queued retire can act on it (Plan 2 Task 5a, rulings R5-15 and R5-19).
-
-    The provider confirmed the grant, so ``granted`` is true. The durable retire marker (the R5-12 attributes)
-    is written in the SAME conditional update, so the intent exists the instant the row leaves
-    ``grant_pending``: a crash before the enqueue still leaves a row that convergence retries from its marker.
-    The first request wins (``if_not_exists``: a marker an earlier deferred retire wrote is kept).
-
-    Nothing else changes: ``scheduler_name``, ``expires_at`` and ``grant_expiry_due_at`` stay, which is what
-    the retire's schedule-fenced expiry write needs and what makes ``finalize_approval`` refuse the row. The
-    normal ``grant_pending -> granted`` transition refuses a row with ``grant_expiry_due_at`` (expiry wins);
-    this is the one other writer, and it requires that attribute. False when the fence no longer holds.
-    """
+    """The fenced ``grant_pending -> granted`` write which carries the retire marker."""
     for field_name, value in (
         ("request_id", request_id),
         ("attempt_id", attempt_id),
@@ -1995,9 +1984,7 @@ def hand_off_due_grant_pending_to_granted(
                 "AND processing_attempt_id = :attempt_id "
                 "AND provider_operation_id = :operation_id "
                 "AND reconciliation_generation = :reconciliation_generation "
-                "AND reconciliation_owner = :reconciliation_owner "
-                "AND attribute_exists(grant_expiry_due_at) "
-                "AND attribute_exists(scheduler_name) AND attribute_exists(expires_at)"
+                "AND reconciliation_owner = :reconciliation_owner" + extra_condition
             ),
             ExpressionAttributeNames={"#status": "status"},
             ExpressionAttributeValues=values,
@@ -2007,6 +1994,83 @@ def hand_off_due_grant_pending_to_granted(
         if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
             return False
         raise
+
+
+def hand_off_due_grant_pending_to_granted(
+    request_id: str,
+    *,
+    attempt_id: str,
+    operation_id: str,
+    reconciliation_generation: int,
+    reconciliation_owner: str,
+    requested_by: str,
+    actor_type: str,
+    reason: str | None,
+    source: str,
+    final_status: str,
+) -> bool:
+    """Move a ``grant_pending`` row whose scheduled expiry is already due to ``granted``, under the
+    reconciliation fence, so a queued retire can act on it (Plan 2 Task 5a, rulings R5-15 and R5-19).
+
+    The provider confirmed the grant, so ``granted`` is true. The durable retire marker (the R5-12 attributes)
+    is written in the SAME conditional update, so the intent exists the instant the row leaves
+    ``grant_pending``: a crash before the enqueue still leaves a row that convergence retries from its marker.
+    The first request wins (``if_not_exists``: a marker an earlier deferred retire wrote is kept).
+
+    Nothing else changes: ``scheduler_name``, ``expires_at`` and ``grant_expiry_due_at`` stay, which is what
+    the retire's schedule-fenced expiry write needs and what makes ``finalize_approval`` refuse the row. The
+    normal ``grant_pending -> granted`` transition refuses a row with ``grant_expiry_due_at`` (expiry wins);
+    this is the one other writer, and it requires that attribute. False when the fence no longer holds.
+    """
+    return _hand_off_grant_pending_to_granted(
+        request_id,
+        extra_condition=(
+            " AND attribute_exists(grant_expiry_due_at) "
+            "AND attribute_exists(scheduler_name) AND attribute_exists(expires_at)"
+        ),
+        attempt_id=attempt_id,
+        operation_id=operation_id,
+        reconciliation_generation=reconciliation_generation,
+        reconciliation_owner=reconciliation_owner,
+        requested_by=requested_by,
+        actor_type=actor_type,
+        reason=reason,
+        source=source,
+        final_status=final_status,
+    )
+
+
+def hand_off_offboarded_grant_pending_to_granted(
+    request_id: str,
+    *,
+    attempt_id: str,
+    operation_id: str,
+    reconciliation_generation: int,
+    reconciliation_owner: str,
+    requested_by: str,
+    actor_type: str,
+    reason: str | None,
+    source: str,
+    final_status: str,
+) -> bool:
+    """:func:`hand_off_due_grant_pending_to_granted` for a requester who was offboarded: no expiry has to be due.
+
+    A queued retire cannot act on ``grant_pending``, and the de-provision marker refuses the normal
+    ``-> granted`` write. The retire marker written here keeps the row from being finalized.
+    """
+    return _hand_off_grant_pending_to_granted(
+        request_id,
+        extra_condition="",
+        attempt_id=attempt_id,
+        operation_id=operation_id,
+        reconciliation_generation=reconciliation_generation,
+        reconciliation_owner=reconciliation_owner,
+        requested_by=requested_by,
+        actor_type=actor_type,
+        reason=reason,
+        source=source,
+        final_status=final_status,
+    )
 
 
 def mark_invariant_alerted(

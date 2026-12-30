@@ -33,6 +33,7 @@ from src.services.dynamo import (
     get_grant_reconciliation_redrive_cursor,
     get_lane_adoption_cursor,
     hand_off_due_grant_pending_to_granted,
+    hand_off_offboarded_grant_pending_to_granted,
     list_grant_reconciliations_for_redrive,
     list_requests_by_status,
     mark_grant_reconciliation_alerted,
@@ -1250,11 +1251,95 @@ def _fail_definitively(request, result, client, *, presenter_factory) -> dict:
     return {"statusCode": 200, "result": "failed"}
 
 
+def _queue_offboarded_pool_removal(request, client) -> dict | None:
+    """Hand an offboarded requester's AWS pool row to the work queue. None means "remove it as any other row".
+
+    The retire consumer cannot act on ``grant_pending``, so the row is first moved to ``granted`` with the retire
+    marker, in one write under the reconciliation fence. No other row is moved.
+    """
+    if request.cloud_provider != sandbox_gate.SANDBOX_GATED_PROVIDER or not work_hook.queue_enabled():
+        return None
+    try:
+        if not sandbox_gate.is_sandbox_pool_account(request.account_id):
+            return None
+    except Transient as error:
+        # The ordinary removal reads it again, and alerts and retries if it still cannot.
+        logger.error("Pool check failed during an offboarded removal (exception_class=%s)", type(error).__name__)
+        return None
+
+    # Function-local, like the other imports of the offboarding path.
+    from src.services.deprovision_identity import DEPROVISION_ACTOR, DEPROVISION_ACTOR_TYPE, DEPROVISION_SOURCE
+
+    retire = {
+        "actor": DEPROVISION_ACTOR,
+        "actor_type": DEPROVISION_ACTOR_TYPE,
+        "source": DEPROVISION_SOURCE,
+        "reason": "access de-provisioned in the identity provider during approval",
+        "final_status": "revoked",
+    }
+    try:
+        handed_off = hand_off_offboarded_grant_pending_to_granted(
+            request.request_id,
+            attempt_id=request.processing_attempt_id,
+            operation_id=request.provider_operation_id,
+            reconciliation_generation=request.reconciliation_generation,
+            reconciliation_owner=request.reconciliation_owner,
+            requested_by=retire["actor"],
+            actor_type=retire["actor_type"],
+            reason=retire["reason"],
+            source=retire["source"],
+            final_status=retire["final_status"],
+        )
+    except Exception as error:
+        # The write may or may not have landed; anything unconfirmed raises, so the redrive tries again.
+        logger.error("Offboarded removal hand-off write was ambiguous (exception_class=%s)", type(error).__name__)
+        try:
+            current = get_access_request(request.request_id, consistent=True)
+        except Exception:
+            current = None
+        handed_off = bool(
+            current is not None
+            and current.status == "granted"
+            and current.retire_requested_at
+            and current.processing_attempt_id == request.processing_attempt_id
+        )
+        if not handed_off:
+            raise
+    if not handed_off:
+        return {"statusCode": 200, "result": "stale"}
+
+    try:
+        queued = work_hook.enqueue_retire_request(request.request_id, request.account_id, **retire)
+        error = None if queued else RuntimeError("the work queue was switched off during the hand-off")
+    except (Transient, RuntimeError) as raised:
+        error = raised
+    if error is None:
+        logger.info("Queued the removal of an offboarded sandbox pool grant (request_id=%s)", request.request_id)
+        return {"statusCode": 200, "result": "revoke_queued"}
+
+    alert_queue_failure_once(
+        client,
+        request_id=request.request_id,
+        account_id=request.account_id,
+        error=error,
+        what="offboarded removal",
+        detail=(
+            f"The removal of request {request.request_id} on sandbox pool account {request.account_id}, whose "
+            f"requester was offboarded, could not be queued ({type(error).__name__}). The access may still be live; "
+            "the row is marked and the marked-row retry (and convergence at lease end) will close it."
+        ),
+    )
+    return {"statusCode": 200, "result": "revoke_queue_failed"}
+
+
 def _end_offboarded_reconciliation(request, client, *, claimed_generation: int, presenter_factory) -> dict:
     """The requester was offboarded after approval: remove the access, or keep the row pending and try again."""
     # Function-local: core.grants imports this module's collaborators.
     from src.core.grants import ACCESS_REMOVED, end_offboarded_grant
 
+    queued_result = _queue_offboarded_pool_removal(request, client)
+    if queued_result is not None:
+        return queued_result
     if end_offboarded_grant(request.request_id, client=client, alert_once=True) == ACCESS_REMOVED:
         request.status = "revoked"
         _render_terminal(_terminal_presenter(request, presenter_factory), request)
