@@ -366,6 +366,11 @@ def _self_heal_stale_slot(user_email: str) -> bool:
         return False
 
     holder = dynamo_service.get_access_request(held_by, consistent=True)
+    if holder is not None and holder.status != "pending_owner_confirmation":
+        # The confirmation is already over but its release never happened.
+        # The delete is conditional on the slot still naming this request.
+        dynamo_service.release_agent_dm_slot(user_email, held_by)
+        return True
     if holder is None:
         # The holder's own request row is missing. This is ambiguous on its
         # own: claim_agent_dm_slot's PutItem and create_agent_request's later
@@ -778,6 +783,8 @@ def owner_decision(request_id: str, actor_slack_id: str, approve: bool) -> Acces
     # report success on an untransitioned row.
     _OWNER_OUTCOME_STATUSES = ("approved", "denied", "pending_admin_approval")
     if request.status != "pending_owner_confirmation":
+        if request.status == "owner_confirmation_timeout":
+            dynamo_service.release_agent_dm_slot(request.user_email, request_id)
         if request.status not in _OWNER_OUTCOME_STATUSES:
             raise InvalidState(
                 f"request {request_id!r} is {request.status!r}, not an owner-decidable state",
@@ -943,8 +950,9 @@ def timeout_owner_confirmation(request_id: str) -> bool:
     False when the owner's click already won the race -- the caller (Task 8's
     scheduler) treats that as a no-op, not an error. Releases the DM slot on
     either outcome the row actually terminals through here: a genuine timeout
-    releases directly; a lost race releases nothing new because
-    owner_decision already released it on its own transition.
+    releases directly, and a row found already timed out releases again, in
+    case the earlier release failed. A lost race to the owner's click releases
+    nothing because owner_decision releases on its own transition.
     """
     request = dynamo_service.get_access_request(request_id, consistent=True)
     if request is None or request.grant_kind != "agent_session":
@@ -957,6 +965,9 @@ def timeout_owner_confirmation(request_id: str) -> bool:
         resolved=True,
     )
     if not ok:
+        current = dynamo_service.get_access_request(request_id, consistent=True)
+        if current is not None and current.status == "owner_confirmation_timeout":
+            dynamo_service.release_agent_dm_slot(current.user_email, request_id)
         return False
 
     dynamo_service.release_agent_dm_slot(request.user_email, request_id)

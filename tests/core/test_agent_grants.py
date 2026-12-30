@@ -710,6 +710,19 @@ class TestTimeout:
         assert fake_dynamo.requests[req.request_id].status == "owner_confirmation_timeout"
         assert f"agent-slot#{BASE['user_email']}" not in fake_dynamo.slots
 
+    @pytest.mark.parametrize("path", ["timeout", "click"])
+    def test_finding_a_request_already_timed_out_releases_its_slot(self, fake_dynamo, path):
+        req = agent_grants.create_agent_request(**BASE)
+        fake_dynamo.requests[req.request_id].status = "owner_confirmation_timeout"
+
+        if path == "timeout":
+            assert agent_grants.timeout_owner_confirmation(req.request_id) is False
+        else:
+            with pytest.raises(InvalidState):
+                agent_grants.owner_decision(req.request_id, "U1", approve=True)
+
+        assert f"agent-slot#{BASE['user_email']}" not in fake_dynamo.slots
+
     def test_click_past_the_deadline_self_materializes_the_timeout(self, fake_dynamo):
         """(c): a click that arrives at minute 16 must not be processed as a
         normal decision -- owner_decision self-materializes the timeout
@@ -848,6 +861,25 @@ class TestStaleSlotSelfHeal:
         # landed in owner_confirmation_timeout, not just a deleted slot row.
         assert second.status == "pending_owner_confirmation"
         assert fake_dynamo.requests[first.request_id].status == "owner_confirmation_timeout"
+        assert fake_dynamo.slots[f"agent-slot#{BASE['user_email']}"]["held_by"] == second.request_id
+
+    def test_an_already_timed_out_holder_is_released_on_the_next_claim(self, fake_dynamo):
+        first = agent_grants.create_agent_request(**BASE)
+        holder = fake_dynamo.requests[first.request_id]
+        holder.created_at = (datetime.fromisoformat(holder.created_at) - timedelta(minutes=16)).isoformat()
+        holder.status = "owner_confirmation_timeout"  # closed, but the slot row stayed behind
+
+        second = agent_grants.create_agent_request(**{**BASE, "scopes": ["ec2-inventory-core"]})
+
+        assert fake_dynamo.slots[f"agent-slot#{BASE['user_email']}"]["held_by"] == second.request_id
+
+    def test_releasing_a_timed_out_request_never_touches_a_newer_claim(self, fake_dynamo):
+        first = agent_grants.create_agent_request(**BASE)
+        agent_grants.timeout_owner_confirmation(first.request_id)
+        second = agent_grants.create_agent_request(**{**BASE, "scopes": ["ec2-inventory-core"]})
+
+        assert agent_grants.timeout_owner_confirmation(first.request_id) is False
+
         assert fake_dynamo.slots[f"agent-slot#{BASE['user_email']}"]["held_by"] == second.request_id
 
     def test_fresh_holder_claim_still_refuses(self, fake_dynamo):
