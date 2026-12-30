@@ -4267,7 +4267,7 @@ resource "aws_cloudwatch_log_metric_filter" "github_grant_blocked_by_stale_opera
   count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
 
   name           = "${var.project_name}-github-grant-blocked-by-stale-operation"
-  log_group_name = "/aws/lambda/${var.project_name}-github-grant-worker"
+  log_group_name = aws_cloudwatch_log_group.github_grant_worker[0].name
   pattern        = "\"github_jit.grant.blocked_by_stale_operation\""
 
   metric_transformation {
@@ -4526,7 +4526,7 @@ resource "aws_cloudwatch_log_metric_filter" "github_sync_partial_failure" {
 
   name = "${var.project_name}-github-sync-partial-failure"
   # Match the sync function’s log group for this deployment.
-  log_group_name = "/aws/lambda/${var.project_name}-github-sync"
+  log_group_name = aws_cloudwatch_log_group.github_sync[0].name
   # Either lane's fixed failure token. CloudWatch Logs filter-pattern OR
   # syntax: matches a line containing EITHER quoted term. Deliberately the
   # ONCE-PER-RUN summary tokens (`*.sync_failed`), not a per-page enumeration
@@ -4572,7 +4572,7 @@ resource "aws_cloudwatch_log_metric_filter" "github_sync_teams_failed" {
   count = var.flag_github_jit_workers_enabled ? 1 : 0
 
   name           = "${var.project_name}-github-sync-teams-failed"
-  log_group_name = "/aws/lambda/${var.project_name}-github-sync"
+  log_group_name = aws_cloudwatch_log_group.github_sync[0].name
   pattern        = "?\"github_jit.sync.teams_failed\" ?\"github_jit.sync.pinned_team_changed\" ?\"github_jit.sync.teams_skipped reason=budget\""
 
   metric_transformation {
@@ -4608,12 +4608,12 @@ resource "aws_cloudwatch_metric_alarm" "github_sync_teams_failed" {
 # organization list has parsed) and records a STATUS row, then returns
 # normally -- so Lambda Errors never fires. A refusal means a misconfigured
 # organization, App or key (docs/github-jit-operations.md 8.5.5a). Same
-# constructed github-sync log group as github_sync_partial_failure above.
+# github-sync log group as github_sync_partial_failure above.
 resource "aws_cloudwatch_log_metric_filter" "github_sync_refused" {
   count = var.flag_github_jit_workers_enabled ? 1 : 0
 
   name           = "${var.project_name}-github-sync-refused"
-  log_group_name = "/aws/lambda/${var.project_name}-github-sync"
+  log_group_name = aws_cloudwatch_log_group.github_sync[0].name
   pattern        = "\"github_jit.sync.refused\""
 
   metric_transformation {
@@ -4647,13 +4647,13 @@ resource "aws_cloudwatch_metric_alarm" "github_sync_refused" {
 # THE CATALOG WALK IS RUNNING OUT OF HEADROOM. enumerate_repositories logs the
 # WARNING when a page reaches 70% of the 1 MiB response cap or the walk reaches
 # 70% of the sync lane's 60 s budget. Either is a cliff: past it the walk is
-# incomplete and the catalog stops publishing. Same constructed github-sync
+# incomplete and the catalog stops publishing. Same github-sync
 # log group as github_sync_partial_failure above.
 resource "aws_cloudwatch_log_metric_filter" "github_catalog_walk_headroom" {
   count = var.flag_github_jit_workers_enabled ? 1 : 0
 
   name           = "${var.project_name}-github-catalog-walk-headroom"
-  log_group_name = "/aws/lambda/${var.project_name}-github-sync"
+  log_group_name = aws_cloudwatch_log_group.github_sync[0].name
   pattern        = "\"github_jit.catalog.walk_headroom_low\""
 
   metric_transformation {
@@ -4691,12 +4691,12 @@ resource "aws_cloudwatch_metric_alarm" "github_catalog_walk_headroom" {
 # github_jit.identity.prune_failed and github_jit.teams.prune_failed (one
 # prune_generations format, kind substituted) and
 # github_jit.catalog.prune_incomplete (delete_generation_rows).
-# Same constructed github-sync log group as github_sync_partial_failure above.
+# Same github-sync log group as github_sync_partial_failure above.
 resource "aws_cloudwatch_log_metric_filter" "github_snapshot_prune_failed" {
   count = var.flag_github_jit_workers_enabled ? 1 : 0
 
   name           = "${var.project_name}-github-snapshot-prune-failed"
-  log_group_name = "/aws/lambda/${var.project_name}-github-sync"
+  log_group_name = aws_cloudwatch_log_group.github_sync[0].name
   pattern        = "?\"github_jit.catalog.prune_failed\" ?\"github_jit.identity.prune_failed\" ?\"github_jit.catalog.prune_incomplete\" ?\"github_jit.teams.prune_failed\""
 
   metric_transformation {

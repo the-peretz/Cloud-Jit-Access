@@ -4858,20 +4858,15 @@ def test_the_pass_degraded_pattern_matches_the_token_the_handler_logs():
 
 
 def test_the_stale_blocker_filters_are_gated_and_on_the_right_groups():
-    """The GRANT worker's log group exists live but is NOT declared in
-    terraform (declaring it would fail apply with ResourceAlreadyExists), so
-    the grant filter names it as a constructed string -- the
-    ``github_sync_partial_failure`` precedent -- and is gated exactly like the
-    function it watches. The revoke filter uses the DECLARED revoke-worker
-    group."""
+    """Each filter names its declared log group by reference, so Terraform
+    creates the group first, and is gated like the function it watches."""
     tf = _github_jit_tf()
     grant = _no_comments(_block(tf, "aws_cloudwatch_log_metric_filter", "github_grant_blocked_by_stale_operation"))
     revoke = _no_comments(_block(tf, "aws_cloudwatch_log_metric_filter", "github_revoke_blocked_by_stale_operation"))
 
     grant_counts = [line.strip() for line in grant.splitlines() if line.strip().startswith("count")]
     assert grant_counts == ["count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0"]
-    assert 'log_group_name = "/aws/lambda/${var.project_name}-github-grant-worker"' in grant
-    assert "aws_cloudwatch_log_group.github_grant_worker" not in grant, "the grant worker's log group is undeclared"
+    assert "log_group_name = aws_cloudwatch_log_group.github_grant_worker[0].name" in grant
 
     revoke_counts = [line.strip() for line in revoke.splitlines() if line.strip().startswith("count")]
     assert revoke_counts == ["count = var.flag_github_jit_workers_enabled ? 1 : 0"]
@@ -4881,6 +4876,13 @@ def test_the_stale_blocker_filters_are_gated_and_on_the_right_groups():
         assert "default_value = 0" in block
         assert 'name          = "GitHubBlockedByStaleOperation"' in block
         assert 'namespace     = "CloudAccessBot/GitHubJit"' in block
+
+
+def test_every_log_metric_filter_refers_to_its_log_group_resource():
+    names = re.findall(r"^\s*log_group_name\s*=\s*(.+)$", _no_comments(_github_jit_tf()), re.M)
+
+    assert names
+    assert not [name for name in names if not name.startswith("aws_cloudwatch_log_group.")]
 
 
 def test_the_pass_degraded_filter_is_on_the_declared_reconcile_group():

@@ -156,7 +156,7 @@ def test_github_catalog_walk_headroom_alarm_shape():
     )
     assert re.search(r"count\s*=\s*var\.flag_github_jit_workers_enabled \? 1 : 0", f)
     assert re.search(r"count\s*=\s*var\.flag_github_jit_workers_enabled \? 1 : 0", a)
-    assert re.search(r'log_group_name\s*=\s*"/aws/lambda/\$\{var\.project_name\}-github-sync"', f)
+    assert re.search(r"log_group_name\s*=\s*aws_cloudwatch_log_group\.github_sync\[0\]\.name", f)
     assert re.search(r'pattern\s*=\s*"\\"github_jit\.catalog\.walk_headroom_low\\""', f)
     assert re.search(r'name\s*=\s*"GitHubCatalogWalkHeadroomLow"', f)
     assert re.search(r'namespace\s*=\s*"CloudAccessBot/GitHubJit"', f)
@@ -231,7 +231,7 @@ def test_github_snapshot_prune_failed_alarm_shape():
     assert f.count('?\\"') == 4  # OR-ed terms, one per emitted token
     assert re.search(r"count\s*=\s*var\.flag_github_jit_workers_enabled \? 1 : 0", f)
     assert re.search(r"count\s*=\s*var\.flag_github_jit_workers_enabled \? 1 : 0", a)
-    assert re.search(r'log_group_name\s*=\s*"/aws/lambda/\$\{var\.project_name\}-github-sync"', f)
+    assert re.search(r"log_group_name\s*=\s*aws_cloudwatch_log_group\.github_sync\[0\]\.name", f)
     assert re.search(r'name\s*=\s*"GitHubSnapshotPruneFailed"', f)
     assert re.search(r'namespace\s*=\s*"CloudAccessBot/GitHubJit"', f)
     assert re.search(r'value\s*=\s*"1"', f)
@@ -267,7 +267,7 @@ def test_github_sync_refused_alarm_shape():
         assert terms[0] in line
     assert re.search(r"count\s*=\s*var\.flag_github_jit_workers_enabled \? 1 : 0", f)
     assert re.search(r"count\s*=\s*var\.flag_github_jit_workers_enabled \? 1 : 0", a)
-    assert re.search(r'log_group_name\s*=\s*"/aws/lambda/\$\{var\.project_name\}-github-sync"', f)
+    assert re.search(r"log_group_name\s*=\s*aws_cloudwatch_log_group\.github_sync\[0\]\.name", f)
     assert re.search(r'name\s*=\s*"GitHubSyncRefused"', f)
     assert re.search(r'namespace\s*=\s*"CloudAccessBot/GitHubJit"', f)
     assert re.search(r'value\s*=\s*"1"', f)
