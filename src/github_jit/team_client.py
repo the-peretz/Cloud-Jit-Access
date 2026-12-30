@@ -243,22 +243,6 @@ def is_direct_member(
     return False if _read_team(client, organization_id, team.team_id) is not None else None
 
 
-def is_id_missing_from_team(
-    client: GitHubApiClient, *, organization_login: str, team: TeamFacts, user_id: str
-) -> bool:
-    """For an account that no longer exists, so there is no login to look up:
-    True only when a complete member list that shows someone lacks the id."""
-    if _numeric_id(user_id) is None:
-        return False
-    found = _team_members(client, organization_login, team)
-    if found is None:
-        return False
-    ids, everyone = found
-    if not all(_is_id(count) and count >= len(ids) for count in everyone):
-        return False
-    return user_id not in ids and bool(ids or min(everyone) > 0)
-
-
 def all_direct_members(client: GitHubApiClient, *, organization_login: str) -> dict[int, frozenset[str] | None] | None:
     """Direct members of every team GitHub returns, in one walk, or ``None``
     unless it is whole. A team with more than one page of members, or whose list

@@ -33,14 +33,7 @@ from src.github_jit.client import CallOutcome, GitHubApiClient
 from src.github_jit.config import GitHubJitConfig
 from src.github_jit.identity import ORGANIZATION_MISMATCH, resolve_identity_fresh
 from src.github_jit.org_config import GitHubApp, OrganizationConfig
-from src.github_jit.team_client import (
-    is_direct_member,
-    is_id_missing_from_team,
-    list_teams,
-    membership_state,
-    parse_team,
-    team_with_ancestors,
-)
+from src.github_jit.team_client import is_direct_member, list_teams, membership_state, parse_team, team_with_ancestors
 from src.github_jit.team_models import PERMANENT, TEMPORARY, TeamIntent, team_grant_id
 from src.github_jit.team_policy import TEAM_ORGANIZATION_ID, TeamFacts, block_reason
 
@@ -531,14 +524,6 @@ class TeamRevokeBroker(_TeamBroker):
 
             team_id = int(grant.team_id)
             client, organization_login = self._client(Lane.REVOKE, REMOVE_PERMISSIONS)
-            if client.get_user_by_id(user_id=grant.github_user_id).status == 404:
-                # A deleted account. There is no login to send a DELETE for.
-                _, team = self._read_team(client, team_id)
-                if team is not None and is_id_missing_from_team(
-                    client, organization_login=organization_login, team=team, user_id=grant.github_user_id
-                ):
-                    return "absent", None
-                return _unavailable()
             username = self._current_login(client, grant.github_user_id)
             # Invitations before the DELETE: someone who accepts in between is
             # then still seen as a member.

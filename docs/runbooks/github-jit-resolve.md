@@ -1,9 +1,8 @@
 # Close a GitHub grant whose access is already gone
 
 An expired or cancelled repository grant is closed only when GitHub proves the
-access is gone. Cleanup closes it itself when it restores the role, finds the
-role already restored, or finds that the person's GitHub account was deleted.
-Otherwise the grant stays "being removed", every sweep retries it, and new
+access is gone. Cleanup closes it itself when it restores the role or finds the
+role already restored. Otherwise the grant stays "being removed", every sweep retries it, and new
 grants for that person and repository are refused until it is closed.
 
 Use this command when:
@@ -11,7 +10,8 @@ Use this command when:
 - an administrator removed the person's direct access by hand and the person
   had a standing role before the grant (`pre_write_state_drifted`), or
 - the repository was deleted or left the organization
-  (`repository_unresolvable`, or `broker_...` reasons for that repository).
+  (`repository_unresolvable`, or `broker_...` reasons for that repository), or
+- the person's GitHub account was deleted (`identity_unresolvable`).
 
 The operations channel is told once for each grant and reason. The
 `github_jit.revoke.cleanup_alert` log line is written on every attempt and
@@ -53,10 +53,25 @@ cleanup then finishes on its own.
 Then add `--repository-gone` to both runs. It is refused while the repository is
 still visible in the organization.
 
+## An account that is gone
+
+Cleanup never closes a grant because GitHub does not show the account. A hidden
+or suspended account answers the same way as a deleted one, disappears from
+lists, and can return with its access. Confirm that the account is deleted for
+good, for example in the organization audit log. If it may only be suspended or
+hidden, leave the grant open: cleanup removes the access once the account is
+visible again.
+
+Then add `--account-gone` to both runs. It is refused while GitHub still shows
+the account.
+
 ## Team grants
 
-Cleanup itself closes a temporary team membership of a deleted account when
-the team still shows other members. This command does not apply to teams.
+A temporary team membership of such an account stays in removal, and
+`github_jit.team_revoke.cleanup_alert` is logged. Close it with the same two
+runs, the key `team/<org id>/<team id>/<user id>` and `--account-gone`. Also set
+`GITHUB_TEAM_ENTITLEMENTS_TABLE`. The command ends the grant at once and stores
+your ARN and reason on it. No other team case is handled here.
 
 ## Refusals
 
@@ -73,6 +88,8 @@ the team still shows other members. This command does not apply to teams.
 | `token_not_read_only` | The token was not read-only. |
 | `repository_unresolved` | The repository could not be read. |
 | `repository_still_present` | `--repository-gone` was given, but it is still there. |
+| `account_still_present` | `--account-gone` was given, but GitHub still shows the account. |
+| `account_gone_required` | A team key was given without `--account-gone`. |
 | `user_unresolved` | The GitHub account could not be read. |
 | `live_role_unresolved` | The live direct role could not be established. |
 | `access_still_present` | The live role is above the saved role. |

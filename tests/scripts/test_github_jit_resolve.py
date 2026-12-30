@@ -9,8 +9,11 @@ from datetime import timedelta
 import pytest
 from scripts import github_jit_resolve as resolve
 from src.github_jit.config import GitHubJitConfig
-from src.github_jit.models import OperationLifecycleState
+from src.github_jit.models import OperationLifecycleState, VerifiedGitHubIdentity
 from src.github_jit.reconcile import reconcile_due_work
+from src.github_jit.team_entitlement_store import TeamEntitlementStore
+from src.github_jit.team_models import TeamIntent, team_grant_id
+from src.github_jit.team_policy import TEAM_ORGANIZATION_ID
 
 from tests.github_jit.test_reconcile import dynamodb, entitlements  # noqa: F401 -- pytest fixtures
 from tests.scripts.test_github_jit_unfreeze import KEY, NOW, SEEDED_AT, World, _baseline
@@ -177,7 +180,119 @@ def test_a_repository_cannot_be_declared_gone_while_it_may_be_there(world, capsy
     assert code == 2 and refusal in output.err
 
 
+def test_a_gone_account_needs_the_operators_statement(world, capsys):
+    world.opener.user = (404, {"message": "Not Found"})
+
+    code, output = world.run(capsys=capsys)
+    assert code == 2 and "user_unresolved" in output.err
+
+    fingerprint = _fingerprint(world, capsys, "--account-gone")
+    assert world.run("--account-gone", "--confirm", fingerprint, capsys=capsys)[0] == 0
+    [marker] = world.store.read_resolutions(KEY)
+    assert marker["evidence_ref"] == "operator-attested://account-gone/4242"
+    world.sweep()
+    assert world.grant().revoked
+
+
+@pytest.mark.parametrize(
+    ("user", "refusal"),
+    [((200, {"id": 4242, "login": "someone"}), "account_still_present"), ((500, {}), "user_unresolved")],
+)
+def test_an_account_cannot_be_declared_gone_while_it_may_be_there(world, capsys, user, refusal):
+    world.opener.user = user
+
+    code, output = world.run("--account-gone", capsys=capsys)
+
+    assert code == 2 and refusal in output.err
+
+
+@pytest.fixture
+def team_store(dynamodb):  # noqa: F811
+    keys = (("pk", "S"), ("sk", "S"))
+    dynamodb.create_table(
+        TableName="team-entitlements",
+        BillingMode="PAY_PER_REQUEST",
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+        AttributeDefinitions=[{"AttributeName": name, "AttributeType": kind} for name, kind in keys],
+    )
+    return TeamEntitlementStore(table_name="team-entitlements", dynamodb_client=dynamodb)
+
+
+def _team_grant(team_store, *, removing=True):
+    intent = TeamIntent(
+        intent_id="t1",
+        identity=VerifiedGitHubIdentity(
+            actor_id="U1", github_user_id="4242", github_login="someone", evidence_ref="saml:s"
+        ),
+        actor_id="U1",
+        organization_id=TEAM_ORGANIZATION_ID,
+        team_id="123",
+        grant_mode="temporary",
+        requested_duration_hours=4,
+        justification="t",
+        requested_at=SEEDED_AT,
+    )
+    key, grant_id = intent.entitlement_key(), team_grant_id("t1")
+    team_store.reserve(intent=intent, hours=4, now=SEEDED_AT)
+    team_store.record_schedule(key, grant_id, schedule_name="s", now=SEEDED_AT)
+    team_store.mark_adding(key, grant_id, observed_absent=True, now=SEEDED_AT)
+    team_store.record_active(key, grant_id, now=SEEDED_AT)
+    if removing:
+        team_store.begin_removal(key, grant_id, reason="expired", early=True, now=SEEDED_AT)
+    return key, grant_id
+
+
+def _run_team(world, team_store, capsys, key, *extra):
+    code = resolve.main(
+        ["--key", key, "--reason", "account deleted", *extra],
+        team_store=team_store,
+        lambda_client=world.lambda_client,
+        sts_client=world.sts,
+        opener=world.opener,
+        now=NOW,
+    )
+    return code, capsys.readouterr()
+
+
+def test_a_team_grant_of_a_gone_account_is_ended(world, team_store, capsys):
+    key, grant_id = _team_grant(team_store)
+    world.opener.user = (404, {"message": "Not Found"})
+
+    code, output = _run_team(world, team_store, capsys, key, "--account-gone")
+    assert code == 0, output.err
+    assert team_store.read_grant(key, grant_id).state == "removing"
+
+    fingerprint = json.loads(output.out)["fingerprint"]
+    code, output = _run_team(world, team_store, capsys, key, "--account-gone", "--confirm", fingerprint)
+
+    assert code == 0, output.err
+    assert team_store.read_grant(key, grant_id).state == "ended"
+    assert team_store.read_current(key) == {}
+    stored = team_store._item(key, f"GRANT#{grant_id}")
+    assert stored["resolved_by"] == {"S": world.caller_arn}
+    assert stored["resolution_note"] == {"S": "account deleted"}
+
+
+@pytest.mark.parametrize(
+    ("removing", "user", "flags", "refusal"),
+    [
+        (True, (404, {}), (), "account_gone_required"),
+        (True, (200, {"id": 4242, "login": "someone"}), ("--account-gone",), "account_still_present"),
+        (False, (404, {}), ("--account-gone",), "no_pending_removal"),
+    ],
+)
+def test_a_team_grant_is_otherwise_left_alone(world, team_store, capsys, removing, user, flags, refusal):
+    key, grant_id = _team_grant(team_store, removing=removing)
+    before = team_store.read_grant(key, grant_id)
+    world.opener.user = user
+
+    code, output = _run_team(world, team_store, capsys, key, *flags)
+
+    assert code == 2 and refusal in output.err
+    assert team_store.read_grant(key, grant_id) == before
+
+
 def test_the_runbook_names_every_refusal():
     text = (REPO_ROOT / "docs/runbooks/github-jit-resolve.md").read_text()
-    for token in ("github_jit_resolve", "--confirm", "--repository-gone", *resolve.REFUSAL_REASONS):
+    for token in ("github_jit_resolve", "--confirm", "--repository-gone", "--account-gone", *resolve.REFUSAL_REASONS):
         assert token in text

@@ -501,19 +501,6 @@ def execute_revoke(
     # from the walk and a 404 from the write.
     login = _resolve_login(client, entitlement_key=entitlement_key)
     if login is None:
-        if _account_is_gone(client, entitlement_key=entitlement_key, organization_login=organization_login):
-            # Nothing is left to remove, and there is no login to address.
-            return _settle(
-                entitlement_store,
-                entitlement_key=entitlement_key,
-                grant_id=grant_id,
-                generation=generation,
-                surviving=[grant for grant in grants if grant.grant_id != grant_id],
-                now=now,
-                reason="account_gone",
-                target=None,
-                pending=_pending,
-            )
         # A 404 is UNKNOWN. Falling back to a stored login would address
         # whoever holds that NAME today, possibly a different person.
         return _pending("identity_unresolvable")
@@ -878,26 +865,6 @@ def _user_id_from(entitlement_key: str) -> str:
     user id is read from here rather than from any stored login.
     """
     return str(entitlement_key).split("/")[2]
-
-
-def _account_is_gone(client: GitHubApiClient, *, entitlement_key: str, organization_login: str) -> bool:
-    """Whether GitHub proves the account no longer holds anything on the repository.
-
-    Both are needed: a 404 for the immutable id, and a complete, non-empty
-    collaborator list of the repository (itself read by id) without that id.
-    """
-    user_id = _user_id_from(entitlement_key)
-    if client.get_user_by_id(user_id=user_id).status != 404:
-        return False
-    repository = _resolve_repository(client, entitlement_key=entitlement_key, organization_login=organization_login)
-    if repository is None:
-        return False
-    walk = client.list_paginated(path=f"/repos/{organization_login}/{repository[0]}/collaborators?affiliation=all")
-    # Organization owners are always listed, so an empty list was not shown to us.
-    if walk.outcome is not CallOutcome.SUCCESS or not walk.complete or not walk.items:
-        return False
-    ids = [row.get("id") if isinstance(row, dict) else None for row in walk.items]
-    return all(type(value) is int for value in ids) and int(user_id) not in ids
 
 
 def _resolve_login(client: GitHubApiClient, *, entitlement_key: str) -> str | None:

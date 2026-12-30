@@ -2864,49 +2864,26 @@ def test_a_revoke_behind_a_live_lease_does_not_alert(revoke_env, caplog):
     assert not [r for r in caplog.records if "blocked_by_stale_operation" in r.getMessage()]
 
 
-# -- a deleted account, and one page per incident -----------------------------
+# -- an account GitHub does not show, and one page per incident ---------------
 
 
-_COLLABORATORS = f"GET /repos/{ORG_LOGIN}/{REPO_NAME}/collaborators"
-
-
-def _deleted_account(listing, *, user=404):
+def _unshown_account(*, user=404):
+    """No account for the id, and a collaborator list without it."""
     return _RouteOpener(
         {
-            f"GET /user/{GH_USER_ID}": [_json(user, {"message": "Not Found"}), _json(user, {"message": "Not Found"})],
+            f"GET /user/{GH_USER_ID}": [_json(user, {"message": "Not Found"})],
             _repo_by_id_route(): [_repo_by_id_payload()],
-            _COLLABORATORS: [listing],
+            f"GET /repos/{ORG_LOGIN}/{REPO_NAME}/collaborators": [_json(200, [{"id": 1, "login": "owner"}])],
         }
     )
 
 
-def test_a_deleted_account_missing_from_the_collaborator_list_closes_the_grant(revoke_env):
-    _save_baseline(revoke_env.entitlements, state=DirectBaseline.State.PRESENT, role="read")
-    _land(revoke_env.entitlements, grant_id="g-1", role="write", expires_in_hours=1, nonce="n1")
-    opener = _deleted_account(_json(200, [{"id": 1, "login": "owner"}]))
-
-    result = _run(revoke_env, opener, now=_aware(2))
-
-    assert result.outcome == "revoked"
-    assert revoke_env.entitlements.read_active_grants_for_action(RKEY)[0].revoked
-    assert revoke_env.alerts == []
-
-
-@pytest.mark.parametrize(
-    ("listing", "user"),
-    [
-        pytest.param(_json(200, [{"id": int(GH_USER_ID)}]), 404, id="still-listed"),
-        pytest.param(_json(200, []), 404, id="empty-list"),
-        pytest.param(_json(200, [{"login": "owner"}]), 404, id="no-ids"),
-        pytest.param(_json(500, {}), 404, id="list-unread"),
-        pytest.param(_json(200, [{"id": 1}]), 500, id="account-unread"),
-    ],
-)
-def test_without_proof_that_an_account_is_gone_the_grant_stays_open(revoke_env, listing, user):
+def test_an_account_github_does_not_show_leaves_the_grant_open(revoke_env):
+    """Hidden and suspended accounts look the same and can come back."""
     _save_baseline(revoke_env.entitlements, state=DirectBaseline.State.PRESENT, role="read")
     _land(revoke_env.entitlements, grant_id="g-1", role="write", expires_in_hours=1, nonce="n1")
 
-    result = _run(revoke_env, _deleted_account(listing, user=user), now=_aware(2))
+    result = _run(revoke_env, _unshown_account(), now=_aware(2))
 
     assert (result.outcome, result.reason) == ("pending", "identity_unresolvable")
     assert not revoke_env.entitlements.read_active_grants_for_action(RKEY)[0].revoked
@@ -2929,7 +2906,7 @@ def test_repeated_attempts_post_to_operators_once_and_log_every_time(revoke_env,
     monkeypatch.setattr(revoke, "_post_to_operators", post)
     with caplog.at_level(logging.ERROR):
         for attempt in range(4):
-            _run(revoke_env, _deleted_account(_json(500, {}), user=500), now=_aware(2 + attempt), alert=None)
+            _run(revoke_env, _unshown_account(user=500), now=_aware(2 + attempt), alert=None)
 
     # The first post failed, so the second attempt posts it; the rest are quiet.
     assert len(posts) == 1

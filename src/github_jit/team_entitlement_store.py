@@ -487,7 +487,21 @@ class TeamEntitlementStore:
         ]
         return self._commit(entitlement_key, grant_id, why, writes)
 
-    def record_ended(self, entitlement_key: str, grant_id: str, *, reason: str, now: datetime) -> TeamGrant:
+    def record_ended(
+        self,
+        entitlement_key: str,
+        grant_id: str,
+        *,
+        reason: str,
+        now: datetime,
+        resolved_by: str | None = None,
+        resolution_note: str | None = None,
+    ) -> TeamGrant:
+        """``resolved_by`` and ``resolution_note`` record an operator who ended it."""
+        operator = {}
+        if resolved_by is not None:
+            operator = {"resolved_by": resolved_by, "resolution_note": resolution_note or ""}
+
         def why(grant, current):
             return _state_refusal(grant, _REMOVING) or _lock_refusal(current, grant_id)
 
@@ -506,11 +520,12 @@ class TeamEntitlementStore:
                 grant_id,
                 now,
                 condition="#state = :removing",
-                sets="#state = :ended, #reason = :reason",
+                sets=", ".join(["#state = :ended, #reason = :reason", *(f"#{name} = :{name}" for name in operator)]),
                 removes="#due_at, #due_shard",
                 removing=_REMOVING,
                 ended=_ENDED,
                 reason=reason,
+                **operator,
             ),
             self._update(
                 entitlement_key, _CURRENT, condition=condition, expression=f"REMOVE {removes}", grant=grant_id

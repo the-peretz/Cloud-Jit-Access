@@ -2,14 +2,17 @@
 
     python scripts/github_jit_resolve.py --key <org>/<repo>/<user> --reason "<why>"
     python scripts/github_jit_resolve.py ... --confirm <fingerprint>
+    python scripts/github_jit_resolve.py --key team/<org>/<team>/<user> --account-gone ...
 
 For a removal that cannot finish on its own: direct access removed by hand
-while a grant sat on top of a standing role, or a repository that no longer
-exists in the organization (``--repository-gone``).
+while a grant sat on top of a standing role, a repository that no longer exists
+in the organization (``--repository-gone``), or an account that no longer
+exists (``--account-gone``, repository and team grants).
 
-RUNS UNDER THE OPERATOR'S OWN CREDENTIALS. It records a ``verify`` resolution,
-which the next reconcile sweep applies; nothing here writes to GitHub. The
-stored resolution, with the operator's ARN and reason, is the audit entry.
+RUNS UNDER THE OPERATOR'S OWN CREDENTIALS, and nothing here writes to GitHub.
+For a repository it records a ``verify`` resolution, which the next reconcile
+sweep applies. A team grant has no sweep resolution, so it is ended directly.
+Either way the operator's ARN and reason are stored as the audit entry.
 
 A DRY RUN IS THE DEFAULT. An apply reads everything again and writes only if
 the fingerprint of what it read is the one the operator confirmed.
@@ -25,6 +28,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 
@@ -38,10 +42,13 @@ if REPO_ROOT not in sys.path:
 from scripts import github_jit_unfreeze as unfreeze  # noqa: E402
 from src.config import get_table_name  # noqa: E402
 from src.github_jit.audit import VERIFY, ResolveReviewRefused, resolve_review  # noqa: E402
-from src.github_jit.client import GitHubApiClient  # noqa: E402
+from src.github_jit.client import CallOutcome, GitHubApiClient  # noqa: E402
 from src.github_jit.config import GitHubJitConfig  # noqa: E402
 from src.github_jit.entitlement_store import EntitlementStore, StoredOperation  # noqa: E402
 from src.github_jit.models import DirectBaseline, ManagedGrant, OperationLifecycleState  # noqa: E402
+from src.github_jit.team_entitlement_store import TeamEntitlementStore, TeamStateConflict  # noqa: E402
+
+_TEAM_KEY = re.compile(r"team/([1-9][0-9]*)/[1-9][0-9]*/([1-9][0-9]*)")
 
 #: Every refusal the command can name. The runbook lists each one.
 REFUSAL_REASONS = (
@@ -56,6 +63,8 @@ REFUSAL_REASONS = (
     "token_not_read_only",
     "repository_unresolved",
     "repository_still_present",
+    "account_still_present",
+    "account_gone_required",
     "user_unresolved",
     "live_role_unresolved",
     "access_still_present",
@@ -82,6 +91,7 @@ class ResolvePlan:
     grants: tuple[ManagedGrant, ...]
     observed: DirectBaseline
     repository_gone: bool
+    account_gone: bool
     fingerprint: str
 
 
@@ -91,6 +101,7 @@ def build_plan(
     lambda_client,
     entitlement_key: str,
     repository_gone: bool,
+    account_gone: bool = False,
     now: datetime,
     opener=None,
 ) -> ResolvePlan:
@@ -110,7 +121,9 @@ def build_plan(
     if any(grant.expires_at > now for grant in grants):
         raise ResolveRefused("grant_active", "another grant on this entitlement has not expired")
 
-    if repository_gone:
+    if account_gone:
+        observed = _attest_account_gone(lambda_client, entitlement_key, now=now, opener=opener)
+    elif repository_gone:
         observed = _attest_repository_gone(lambda_client, entitlement_key, now=now, opener=opener)
     else:
         observed = _observe(store, lambda_client, entitlement_key, now=now, opener=opener)
@@ -127,8 +140,54 @@ def build_plan(
         grants=grants,
         observed=observed,
         repository_gone=repository_gone,
-        fingerprint=hashlib.sha256(json.dumps(seen, sort_keys=True).encode()).hexdigest()[:16],
+        account_gone=account_gone,
+        fingerprint=_digest(seen),
     )
+
+
+def _digest(seen: dict) -> str:
+    return hashlib.sha256(json.dumps(seen, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _client(lambda_client, organization_id: str, *, opener) -> GitHubApiClient:
+    try:
+        token = unfreeze.mint_read_only_token(lambda_client, organization_id)
+    except unfreeze.UnfreezeRefused as refused:
+        raise ResolveRefused(refused.reason, refused.detail) from None
+    return GitHubApiClient(
+        config=GitHubJitConfig(clock_allowance_seconds=5, ambiguous_call_quarantine_seconds=180),
+        token=token,
+        opener=opener,
+    )
+
+
+def _require_account_gone(client: GitHubApiClient, user_id: str) -> None:
+    """Refused while GitHub still shows the account. A 404 alone is not proof,
+    because a hidden or suspended account answers the same way: the operator's
+    statement is what closes the grant."""
+    found = client.get_user_by_id(user_id=user_id)
+    if found.status == 404:
+        return
+    if found.outcome is CallOutcome.SUCCESS:
+        raise ResolveRefused("account_still_present")
+    raise ResolveRefused("user_unresolved", found.reason or "")
+
+
+def _absent(evidence_ref: str, *, now: datetime) -> DirectBaseline:
+    return DirectBaseline(
+        state=DirectBaseline.State.ABSENT,
+        direct_role=None,
+        source=DirectBaseline.Source.PERMISSION_SOURCES,
+        observed_at=now,
+        evidence_ref=evidence_ref,
+        reason=None,
+    )
+
+
+def _attest_account_gone(lambda_client, entitlement_key: str, *, now: datetime, opener) -> DirectBaseline:
+    organization_id, _repository_id, user_id = entitlement_key.split("/")
+    _require_account_gone(_client(lambda_client, organization_id, opener=opener), user_id)
+    return _absent(f"operator-attested://account-gone/{user_id}", now=now)
 
 
 def _observe(store, lambda_client, entitlement_key: str, *, now: datetime, opener) -> DirectBaseline:
@@ -152,15 +211,7 @@ def _attest_repository_gone(lambda_client, entitlement_key: str, *, now: datetim
     still shows it in the organization. GitHub answers 404 for a repository the
     App merely cannot see, so this cannot be established from here."""
     organization_id, repository_id, _user_id = entitlement_key.split("/")
-    try:
-        token = unfreeze.mint_read_only_token(lambda_client, organization_id)
-    except unfreeze.UnfreezeRefused as refused:
-        raise ResolveRefused(refused.reason, refused.detail) from None
-    client = GitHubApiClient(
-        config=GitHubJitConfig(clock_allowance_seconds=5, ambiguous_call_quarantine_seconds=180),
-        token=token,
-        opener=opener,
-    )
+    client = _client(lambda_client, organization_id, opener=opener)
     found = client.get_repository_by_id(repository_id=repository_id)
     if found.status != 404:
         owner = found.data.get("owner") if isinstance(found.data, dict) else None
@@ -168,30 +219,91 @@ def _attest_repository_gone(lambda_client, entitlement_key: str, *, now: datetim
             raise ResolveRefused("repository_unresolved", found.reason or "")
         if str(owner["id"]) == organization_id:
             raise ResolveRefused("repository_still_present")
-    return DirectBaseline(
-        state=DirectBaseline.State.ABSENT,
-        direct_role=None,
-        source=DirectBaseline.Source.PERMISSION_SOURCES,
-        observed_at=now,
-        evidence_ref=f"operator-attested://repository-gone/{repository_id}",
-        reason=None,
-    )
+    return _absent(f"operator-attested://repository-gone/{repository_id}", now=now)
 
 
-def _run(args, *, store, lambda_client, sts_client, opener, now: datetime) -> dict:
+_ACCOUNT_WARNING = (
+    "CHECK IN GITHUB FIRST: the account is deleted for good. A hidden or suspended account looks the "
+    "same from here and keeps its access when it returns."
+)
+
+
+def _run_team(args, *, reason: str, team_store, lambda_client, sts_client, opener, now: datetime) -> dict:
+    """A temporary team membership stuck in removal because the account is gone."""
+    matched = _TEAM_KEY.fullmatch(args.key)
+    if not matched:
+        raise ResolveRefused("invalid_entitlement_key", "expected team/<organization id>/<team id>/<user id>")
+    if not args.account_gone or args.repository_gone:
+        raise ResolveRefused("account_gone_required", "a team grant is closed only with --account-gone")
+    if team_store is None:
+        team_store = TeamEntitlementStore(table_name=get_table_name("github_team_entitlements"))
+    current = team_store.read_current(args.key)
+    grant = None
+    if current.get("busy_kind") == "remove":
+        grant = team_store.read_grant(args.key, current["busy_grant_id"])
+    if grant is None or grant.state != "removing":
+        raise ResolveRefused("no_pending_removal")
+    organization_id, user_id = matched.groups()
+    _require_account_gone(_client(lambda_client, organization_id, opener=opener), user_id)
+
+    fingerprint = _digest({"key": args.key, "grant_id": grant.grant_id, "account_gone": True})
+    result = {
+        "applied": False,
+        "entitlement_key": args.key,
+        "grants": [{"grant_id": grant.grant_id}],
+        "account_gone": True,
+        "fingerprint": fingerprint,
+    }
+    if not args.confirm:
+        print(_ACCOUNT_WARNING, file=sys.stderr)
+        print("DRY RUN: nothing was written. Apply with --confirm <fingerprint>.", file=sys.stderr)
+        return result
+    if args.confirm != fingerprint:
+        raise ResolveRefused("plan_changed", "run the dry run again")
+    try:
+        actor = unfreeze._caller_arn(sts_client)
+    except unfreeze.UnfreezeRefused as refused:
+        raise ResolveRefused(refused.reason, refused.detail) from None
+    try:
+        team_store.record_ended(
+            args.key,
+            grant.grant_id,
+            reason="account_gone",
+            resolved_by=actor,
+            resolution_note=reason,
+            now=now,
+        )
+    except TeamStateConflict as conflict:
+        raise ResolveRefused("resolution_refused", conflict.reason) from None
+    print("CLOSED.", file=sys.stderr)
+    return {**result, "applied": True}
+
+
+def _run(args, *, store, team_store, lambda_client, sts_client, opener, now: datetime) -> dict:
     reason = args.reason.strip()
     if not reason:
         raise ResolveRefused("reason_required")
-    if store is None:
-        store = EntitlementStore(table_name=get_table_name("github_entitlements"))
     if lambda_client is None:
         lambda_client = boto3.client("lambda", config=BotoConfig(read_timeout=35, retries={"max_attempts": 0}))
+    if args.key.startswith("team/"):
+        return _run_team(
+            args,
+            reason=reason,
+            team_store=team_store,
+            lambda_client=lambda_client,
+            sts_client=sts_client,
+            opener=opener,
+            now=now,
+        )
+    if store is None:
+        store = EntitlementStore(table_name=get_table_name("github_entitlements"))
 
     plan = build_plan(
         store=store,
         lambda_client=lambda_client,
         entitlement_key=args.key,
         repository_gone=args.repository_gone,
+        account_gone=args.account_gone,
         now=now,
         opener=opener,
     )
@@ -202,6 +314,7 @@ def _run(args, *, store, lambda_client, sts_client, opener, now: datetime) -> di
         "grants": [{"grant_id": grant.grant_id, "role": grant.role} for grant in plan.grants],
         "live_role": plan.observed.direct_role,
         "repository_gone": plan.repository_gone,
+        "account_gone": plan.account_gone,
         "fingerprint": plan.fingerprint,
     }
     if not args.confirm:
@@ -210,6 +323,8 @@ def _run(args, *, store, lambda_client, sts_client, opener, now: datetime) -> di
                 "CHECK IN GITHUB FIRST: the repository is deleted, or nobody added by this grant can still reach it.",
                 file=sys.stderr,
             )
+        if plan.account_gone:
+            print(_ACCOUNT_WARNING, file=sys.stderr)
         print("DRY RUN: nothing was written. Apply with --confirm <fingerprint>.", file=sys.stderr)
         return result
     if args.confirm != plan.fingerprint:
@@ -239,6 +354,7 @@ def main(
     argv: list[str] | None = None,
     *,
     store=None,
+    team_store=None,
     lambda_client=None,
     sts_client=None,
     opener=None,
@@ -247,16 +363,21 @@ def main(
     parser = argparse.ArgumentParser(
         description="Close a GitHub repository grant whose access was already removed.", allow_abbrev=False
     )
-    parser.add_argument("--key", required=True, help="<organization id>/<repository id>/<user id>")
+    parser.add_argument(
+        "--key", required=True, help="<organization id>/<repository id>/<user id>, or team/<org>/<team>/<user>"
+    )
     parser.add_argument("--reason", required=True, help="why; recorded with the resolution")
     parser.add_argument("--confirm", metavar="FINGERPRINT", help="apply the plan a dry run showed")
-    parser.add_argument("--repository-gone", action="store_true", help="state that the repository no longer exists")
+    gone = parser.add_mutually_exclusive_group()
+    gone.add_argument("--repository-gone", action="store_true", help="state that the repository no longer exists")
+    gone.add_argument("--account-gone", action="store_true", help="state that the GitHub account no longer exists")
     args = parser.parse_args(argv)
 
     try:
         result = _run(
             args,
             store=store,
+            team_store=team_store,
             lambda_client=lambda_client,
             sts_client=sts_client,
             opener=opener,
