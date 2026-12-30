@@ -998,7 +998,8 @@ def timeout_owner_confirmation(request_id: str) -> bool:
             dynamo_service.release_agent_dm_slot(current.user_email, request_id)
         return False
 
-    dynamo_service.release_agent_dm_slot(request.user_email, request_id)
+    # Before the release: if that fails, a later call finds the row already
+    # timed out and emits nothing.
     audit.emit(
         "agent.request.timeout",
         audit.SYSTEM_ACTOR,
@@ -1007,4 +1008,5 @@ def timeout_owner_confirmation(request_id: str) -> bool:
         request_id=request_id,
         details={"agent_initiated": True},
     )
+    dynamo_service.release_agent_dm_slot(request.user_email, request_id)
     return True

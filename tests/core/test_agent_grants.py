@@ -741,6 +741,18 @@ class TestTimeout:
         assert fake_dynamo.requests[req.request_id].status == "owner_confirmation_timeout"
         assert f"agent-slot#{BASE['user_email']}" not in fake_dynamo.slots
 
+    def test_a_timeout_is_audited_even_if_releasing_the_slot_fails(self, fake_dynamo):
+        req = agent_grants.create_agent_request(**BASE)
+
+        with (
+            patch.object(agent_grants.dynamo_service, "release_agent_dm_slot", side_effect=RuntimeError("throttled")),
+            patch.object(agent_grants.audit, "emit") as emit,
+            pytest.raises(RuntimeError),
+        ):
+            agent_grants.timeout_owner_confirmation(req.request_id)
+
+        assert emit.call_args.args[0] == "agent.request.timeout"
+
     @pytest.mark.parametrize("path", ["timeout", "click"])
     def test_finding_a_request_already_timed_out_releases_its_slot(self, fake_dynamo, path):
         req = agent_grants.create_agent_request(**BASE)
