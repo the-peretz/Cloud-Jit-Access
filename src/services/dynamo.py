@@ -5175,10 +5175,12 @@ def scan_oauth_token_items() -> list[dict]:
     """Every token row. Used ONLY by the two revoke-sweep paths (session-family
     kill on refresh reuse, and SCIM de-provision by email) -- never on the
     request hot path, where verification is a single keyed GetItem. See
-    dynamodb.tf on why no GSI backs these two reads."""
+    dynamodb.tf on why no GSI backs these two reads.
+
+    Strongly consistent: a revoke must see a token issued just before it."""
     table = _get_dynamodb().Table(get_table_name("oauth_tokens"))
     items: list[dict] = []
-    kwargs: dict = {}
+    kwargs: dict = {"ConsistentRead": True}
     while True:
         response = table.scan(**kwargs)
         items.extend(response.get("Items", []))

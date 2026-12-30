@@ -76,7 +76,9 @@ sweep already re-evaluates each grant individually. Logging the person out of
 the platform entirely for a group change would be a different, wrong action.
 
 It runs BEFORE the grant walk, deliberately: kill authentication first, so a
-walk that fails or truncates still leaves the departed user locked out. It
+walk that fails or truncates still leaves the departed user locked out. The
+closure (session families and unfinished sign-ins) is recorded before the token
+rows are listed, and the refresh and code grants check it. It
 is also failure-isolated exactly like every revoke below -- a broken token
 store must not abort the grant sweep.
 
@@ -819,9 +821,38 @@ def process_scim_deprovision(
 
 
 def _end_sessions(address: str, *, user_scim_id: str, reason: str, result: dict) -> None:
-    """Revoke the OAuth tokens held under ``address`` and close their sessions. Never raises."""
-    # Failure-isolated: a broken token store must not abort the grant sweep,
-    # which is the half that stops live cloud access.
+    """End every session under ``address``: close first, then revoke. Never raises.
+
+    A refresh or code redemption running alongside checks the closure after it
+    issues, so whatever the revoke does not list is refused there.
+    """
+    # Unfinished sign-ins first, then the session families: see the module
+    # docstring's "Token-family tombstoning" section.
+    try:
+        tombstones_service.close_sign_ins(address, reason="scim deprovision sweep")
+    except Exception as error:
+        logger.error(
+            "%s stage=sign_ins reason=%s; unfinished sign-ins were not closed (user_scim_id=%s, exception_class=%s)",
+            DEPROVISION_LOST_EVENT,
+            reason,
+            user_scim_id,
+            type(error).__name__,
+            extra=ALARM_TOKEN_EXTRA,
+        )
+
+    # Failure-isolated: a broken tombstone table must not abort anything else in
+    # this sweep, and vice versa.
+    try:
+        result["token_families_tombstoned"] += _tombstone_token_families_for_email(address)
+    except Exception as error:
+        logger.error(
+            "Token-family tombstoning failed during de-provisioning (user_scim_id=%s, exception_class=%s)",
+            user_scim_id,
+            type(error).__name__,
+        )
+
+    # A broken token store must not abort the grant sweep, which is the half
+    # that stops live cloud access.
     try:
         result["oauth_tokens_revoked"] += revoke_oauth_tokens_for_email(address)
     except Exception as error:
@@ -835,19 +866,6 @@ def _end_sessions(address: str, *, user_scim_id: str, reason: str, result: dict)
             extra=ALARM_TOKEN_EXTRA,
         )
         result["oauth_revocation_failed"] = True
-
-    # Task 18: token-family tombstoning -- see the module docstring's
-    # "Token-family tombstoning" section. Isolated from the row
-    # revocation just above: a broken tombstone table must not abort
-    # anything else in this sweep, and vice versa.
-    try:
-        result["token_families_tombstoned"] += _tombstone_token_families_for_email(address)
-    except Exception as error:
-        logger.error(
-            "Token-family tombstoning failed during de-provisioning (user_scim_id=%s, exception_class=%s)",
-            user_scim_id,
-            type(error).__name__,
-        )
 
 
 def _sweep_grants(

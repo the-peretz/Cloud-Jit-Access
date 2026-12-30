@@ -233,14 +233,16 @@ def _offboard_keys(request: Request, *, reason: str, email: str | None) -> None:
         )
 
 
-def _earlier_addresses(row: dict) -> list[str]:
+def _earlier_addresses(row: dict, *, reason: str) -> list[str]:
     """``store.earlier_addresses``, never raising: a failed read logs the lost token."""
     try:
         return store.earlier_addresses(row)
     except Exception:
         logger.error(
-            "%s stage=previous_addresses; earlier addresses were not checked; the SCIM response is unaffected",
+            "%s stage=previous_addresses reason=%s; earlier addresses were not checked; "
+            "the SCIM response is unaffected",
             DEPROVISION_LOST_EVENT,
+            reason,
             extra=ALARM_TOKEN_EXTRA,
         )
         return []
@@ -253,7 +255,7 @@ def _offboard(request: Request, row: dict, *, reason: str) -> None:
     missing) key hook is logged with the lost-event token and the sweep still runs.
     Keys are held under the address they were created with, so earlier ones are covered too.
     """
-    for address in _earlier_addresses(row):
+    for address in _earlier_addresses(row, reason=reason):
         _offboard_keys(request, reason=reason, email=address)
     _offboard_keys(request, reason=reason, email=row.get("email"))
     # The worker decides again which earlier addresses are still this person's.
@@ -450,7 +452,7 @@ def delete_user(scim_id: str, request: Request, principal=Depends(require_scim_p
     # Marker first, then delete: a deleted user must read as "present and
     # inactive" to the API-key mint check, not as "absent". Best effort; never
     # fails the IdP's response.
-    for address in [email, *_earlier_addresses(existing)]:
+    for address in [email, *_earlier_addresses(existing, reason="deleted")]:
         try:
             store.write_user_tombstone(address)
         except Exception:

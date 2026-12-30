@@ -837,6 +837,7 @@ def _sweep_by_address(payload, grants_by_address):
         patch.object(scim_deprovision, "revoke", side_effect=lambda request_id, *a, **k: revoked.append(request_id)),
         patch.object(scim_deprovision, "revoke_oauth_tokens_for_email", side_effect=lambda e: tokens.append(e) or 0),
         patch.object(scim_deprovision, "list_oauth_token_records", return_value=[]),
+        patch.object(scim_deprovision.tombstones_service, "close_sign_ins"),
         patch.object(scim_deprovision.lane_request_store, "put_deprovision_marker"),
         patch.object(scim_deprovision.dynamo_service, "list_requests_by_status", return_value=([], None)),
         patch.object(scim_deprovision.dynamo_service, "query_requests_by_status", return_value=([], None)),

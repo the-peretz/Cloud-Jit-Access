@@ -28,6 +28,7 @@ logical names ``"grant_tombstones"`` / ``"token_family_tombstones"``, exactly
 like every other DynamoDB access in this codebase.
 """
 
+import hashlib
 import logging
 from datetime import UTC, datetime
 
@@ -132,3 +133,33 @@ def is_token_family_tombstoned(family_id: str) -> bool:
         .get("Item")
     )
     return item is not None
+
+
+# --- sign-ins of a person who was offboarded ---------------------------------
+#
+# Kept on the token-family table under a key no family id can take ('#' is not in
+# the token_urlsafe alphabet). Unlike a family tombstone it is compared by time,
+# so that a person who is reactivated can sign in again.
+
+
+def _sign_in_key(email: str) -> str:
+    _require_id(email, name="email")
+    return "signin#" + hashlib.sha256(email.strip().casefold().encode()).hexdigest()
+
+
+def close_sign_ins(email: str, *, reason: str) -> None:
+    """Refuse every sign-in for ``email`` that was started before now."""
+    _get_dynamodb().Table(get_table_name("token_family_tombstones")).put_item(
+        Item={"family_id": _sign_in_key(email), "reason": reason, "tombstoned_at": _utc_now_iso()}
+    )
+
+
+def sign_ins_closed_at(email: str) -> str | None:
+    """When sign-ins for ``email`` were last closed, or ``None``. Consistent read."""
+    item = (
+        _get_dynamodb()
+        .Table(get_table_name("token_family_tombstones"))
+        .get_item(Key={"family_id": _sign_in_key(email)}, ConsistentRead=True)
+        .get("Item")
+    )
+    return None if item is None else item["tombstoned_at"]

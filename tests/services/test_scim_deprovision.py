@@ -66,6 +66,7 @@ def _stub_agent_sweep_dependencies():
         patch.object(scim_deprovision.dynamo_service, "query_requests_by_status", return_value=([], None)) as query,
         patch.object(scim_deprovision.tombstones_service, "tombstone_grant") as tombstone_grant,
         patch.object(scim_deprovision.tombstones_service, "tombstone_token_family") as tombstone_family,
+        patch.object(scim_deprovision.tombstones_service, "close_sign_ins"),
         patch.object(scim_deprovision, "list_oauth_token_records", return_value=[]) as list_tokens,
         patch.object(scim_deprovision, "list_active_grants", return_value=([], None)) as human_walk,
         # Task 10: an offboarding also writes the Oracle Cloud marker, walks ``processing`` rows and reads the

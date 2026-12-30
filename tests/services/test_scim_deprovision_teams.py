@@ -45,6 +45,12 @@ def _snapshot(_store, *, organization_id):
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_session_closing(monkeypatch):
+    """No token tables here; closing sessions is covered in tests/api/oauth/test_oauth_offboarding.py."""
+    monkeypatch.setattr("src.services.tombstones.close_sign_ins", lambda *args, **kwargs: None)
+
+
 @pytest.fixture
 def world(monkeypatch):
     monkeypatch.setattr(followup_nudge, "nudge", lambda intent_id, **kwargs: None)

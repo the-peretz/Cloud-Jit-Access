@@ -23,7 +23,7 @@ import logging
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from src.services import dynamo
+from src.services import dynamo, tombstones
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +71,19 @@ def get_oauth_token_record(token_id: str) -> dict | None:
 
 def revoke_oauth_token_record(token_id: str, revoked_at: str) -> bool:
     return dynamo.revoke_oauth_token_item(token_id, revoked_at)
+
+
+def sign_in_closed(*, session_id: str | None = None, email: str | None = None, started_at: str | None = None) -> bool:
+    """Whether offboarding has closed this session, or this unfinished sign-in.
+
+    Pass ``session_id`` for a session, or ``email`` with ``started_at`` (the
+    flow's ``created_at``) for a sign-in that has no session yet. Read errors
+    propagate: the caller issues nothing it could not check.
+    """
+    if session_id is not None:
+        return tombstones.is_token_family_tombstoned(session_id)
+    closed_at = tombstones.sign_ins_closed_at(email)
+    return closed_at is not None and not (started_at and started_at > closed_at)
 
 
 def list_oauth_token_records() -> list[dict]:

@@ -429,6 +429,7 @@ def _register_and_issue_token(monkeypatch) -> tuple[str, str]:
     )
     monkeypatch.setattr(store._oauth_core, "get_oauth_client_record", clients.get)
     monkeypatch.setattr("src.api.oauth.config.get_config_value", lambda key, **kwargs: {"api_base_url": BASE}.get(key))
+    monkeypatch.setattr("src.api.routers.oauth.sign_in_closed", lambda **kwargs: False)
 
     class _Authority:
         def admin_emails(self):
