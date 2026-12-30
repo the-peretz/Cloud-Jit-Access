@@ -2292,8 +2292,9 @@ def latest_agent_credential_expiry(request_id: str) -> Optional[str]:
     """When the last credential recorded for ``request_id`` in the issuance ledger expires.
 
     ``None`` when the ledger has no row for it. A read failure or a malformed row raises.
+    Read with short timeouts and no SDK retries: a revocation waits on the answer.
     """
-    table = _get_dynamodb().Table(get_table_name("agent_issuances"))
+    table = get_interaction_dynamodb().Table(get_table_name("agent_issuances"))
     query = {"KeyConditionExpression": Key("request_id").eq(request_id), "ConsistentRead": True}
     latest = None
     while True:

@@ -1262,6 +1262,33 @@ def test_revoke_agent_session_grant_raises_loudly_when_tombstone_write_fails(
     mock_write.assert_called_once()
 
 
+def test_revoking_an_agent_session_tombstones_before_reading_the_ledger_and_audits_a_failed_tombstone():
+    from src.core.grants import revoke
+
+    request = _active(status="approved")
+    request.grant_kind = "agent_session"
+    order = []
+
+    def tombstone(*_args, **_kwargs):
+        order.append("tombstone")
+        raise RuntimeError("dynamodb unavailable")
+
+    with (
+        patch("src.core.grants.get_access_request", return_value=request),
+        patch("src.core.grants.revoke_request_for_actor", return_value=True),
+        patch("src.core.grants.tombstone_grant", side_effect=tombstone),
+        patch("src.core.grants.latest_agent_credential_expiry", side_effect=lambda _id: order.append("ledger")),
+        patch("src.core.grants.audit.emit", side_effect=lambda *_a, **_k: order.append("audit")) as mock_audit,
+        pytest.raises(RuntimeError, match="dynamodb unavailable"),
+    ):
+        revoke("req-active", "UADMIN", "api", client=MagicMock())
+
+    assert order == ["tombstone", "ledger", "audit"]
+    details = mock_audit.call_args[1]["details"]
+    assert "issued_credentials_expire_at" not in details
+    assert "issued_credentials_unreadable" not in details
+
+
 @patch("src.core.grants.list_requests_by_status_newest_first")
 def test_list_active_grants_excludes_agent_session_rows(mock_list):
     from src.core.grants import list_active_grants

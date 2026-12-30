@@ -560,9 +560,37 @@ def revoke_now(
             actor,
             source,
         )
+        # Tombstone straight AFTER the status transition succeeded, never before:
+        # a transition that failed must not leave a tombstone behind for a grant
+        # that (as far as the durable record is concerned) was never revoked.
+        # Ordering here is transition -> tombstone -> ledger read -> audit.
+        #
+        # If the tombstone write fails, this must FAIL LOUDLY (raise) rather than
+        # swallow like the audit emit below: an operator who gets a success
+        # response must be able to trust the grant can no longer be vended. The
+        # status transition has already committed, so a retry or the vending
+        # path's own status check sees a dead grant; the exception means the
+        # additional, existence-based tombstone defense (spec 3.9) is missing.
+        # It is held until the revocation is in the audit log.
+        tombstone_error = None
+        try:
+            tombstone_grant(request_id, reason=f"revoked by {actor}")
+        except Exception as error:
+            logger.exception(
+                "Tombstone write failed after a successful agent_session revoke "
+                "transition (request_id=%s, actor=%s) -- status is already "
+                "revoked, but the existence-based tombstone defense is missing "
+                "and needs operator attention",
+                request_id,
+                actor,
+            )
+            tombstone_error = error
+
         issued = {}
         try:
-            issued["issued_credentials_expire_at"] = latest_agent_credential_expiry(request_id)
+            expires_at = latest_agent_credential_expiry(request_id)
+            if expires_at is not None:
+                issued["issued_credentials_expire_at"] = expires_at
         except Exception as error:
             # Informational only: the revocation above stands either way.
             logger.error(
@@ -592,33 +620,8 @@ def revoke_now(
         except Exception:  # pragma: no cover - emit already swallows
             logger.warning("Audit emission raised unexpectedly for grant.revoked")
 
-        # Tombstone AFTER the status transition succeeded, never before: a
-        # transition that failed must not leave a tombstone behind for a
-        # grant that (as far as the durable record is concerned) was never
-        # revoked. Ordering here is transition -> audit -> tombstone -> return.
-        #
-        # If the tombstone write itself fails, this must FAIL LOUDLY (raise)
-        # rather than swallow like the audit emit above: an operator who
-        # calls revoke() and gets a success response must be able to trust
-        # the grant can no longer be vended. It is safe to raise here even
-        # though the status transition already committed -- request.status is
-        # already "revoked" in the durable record, so a caller retrying (or
-        # the vending path's own status check) sees a dead grant either way;
-        # this exception only means the *additional*, existence-based
-        # tombstone defense (spec 3.9) did not get laid down and needs
-        # operator attention.
-        try:
-            tombstone_grant(request_id, reason=f"revoked by {actor}")
-        except Exception:
-            logger.exception(
-                "Tombstone write failed after a successful agent_session revoke "
-                "transition (request_id=%s, actor=%s) -- status is already "
-                "revoked, but the existence-based tombstone defense is missing "
-                "and needs operator attention",
-                request_id,
-                actor,
-            )
-            raise
+        if tombstone_error is not None:
+            raise tombstone_error
 
         request.status = "revoked"
         request.revoked_by = actor
