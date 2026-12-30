@@ -39,6 +39,8 @@ The console manages one active provider. It supports compatible OIDC discovery e
 4. Open **Users** or **Groups** and select **Refresh directory** to reload stored records. Search by email, group name or identifier. Expand a row to inspect membership. This is a read-only view of the directory.
 5. Use **Settings → Access rules** to pair the synchronized group with the permitted accounts and roles. Test a removed membership and a deactivated user before enabling wider access.
 
+A directory may send profile changes as PUT or PATCH. PATCH applies userName, emails (the work or primary address), displayName, the given and family names and externalId, and a group's name. Other attributes are ignored. When the stored address is the userName, a new userName moves the address unless the same request names one.
+
 When a person's address changes, their sessions under the old address end and they sign in again. The directory row keeps up to 20 earlier addresses. Deactivation, deletion and group removal cover access recorded under any of them, except an address which another directory user now holds. Addresses changed before this version were not recorded: review that person's grants by hand.
 
 For rotation, mint a replacement token, update the connector, verify a successful push and revoke the old token. **View provisioning events** opens the audit log with the SCIM actor filter. Do not paste tokens into issues or screenshots.

@@ -62,7 +62,11 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from src.api.scim import store
 from src.api.scim.auth import require_scim_principal
 from src.api.scim.errors import ScimError
-from src.api.scim.patchops import iter_operations, parse_member_operations
+from src.api.scim.patchops import (
+    iter_operations,
+    parse_group_attribute_operations,
+    parse_member_operations,
+)
 from src.api.scim.responses import scim_json
 from src.api.scim.schemas import (
     group_location,
@@ -378,12 +382,20 @@ async def patch_group(scim_id: str, request: Request, principal=Depends(require_
     # iter_operations validates the envelope (Operations present, a list, every
     # element an object); parse_member_operations folds the list into intent.
     ops = parse_member_operations(iter_operations(payload))
+    attributes = {
+        name: value
+        for name, value in parse_group_attribute_operations(payload).items()
+        if value != existing.get(name)
+    }
     current = list(existing.get("member_ids") or [])
     to_add, to_remove = _resolve_target_membership(current, ops)
 
     _require_known_users([member_id for member_id in to_add if member_id not in current])
 
-    if _apply_membership(scim_id, to_add, to_remove, principal):
+    if attributes and store.replace_group_attributes(scim_id, **attributes) is None:
+        raise ScimError(404, "group not found")
+
+    if _apply_membership(scim_id, to_add, to_remove, principal) or attributes:
         _audit("scim.group_updated", principal, group_id=scim_id)
 
     refreshed = store.get_group(scim_id)

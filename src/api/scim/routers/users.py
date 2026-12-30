@@ -51,7 +51,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from src.api.scim import store
 from src.api.scim.auth import require_scim_principal
 from src.api.scim.errors import ScimError
-from src.api.scim.patchops import parse_active_operations
+from src.api.scim.patchops import parse_active_operations, parse_user_attribute_operations
 from src.api.scim.responses import scim_json
 from src.api.scim.schemas import list_response, parse_eq_filter, user_location, user_to_scim
 from src.api.scim.wirelog import log_scim_operation
@@ -165,6 +165,22 @@ def _active_from_payload(payload: dict, default: bool) -> bool:
         if folded in {"true", "1", "yes", "on"}:
             return True
     raise ScimError(400, "active must be a boolean", "invalidValue")
+
+
+def _patched_attributes(existing: dict, changes: dict) -> dict:
+    """What a PATCH really changes on ``existing``.
+
+    When the stored address is the userName, a new userName that is an address
+    moves it too, unless the same PATCH names an address of its own.
+    """
+    updates = dict(changes)
+    user_name = updates.get("user_name")
+    old_user_name = str(existing.get("user_name") or "").strip().lower()
+    if "email" not in updates and user_name and "@" in user_name and old_user_name == existing.get("email"):
+        updates["email"] = user_name
+    if "email" in updates:
+        updates["email"] = updates["email"].strip().lower()
+    return {name: value for name, value in updates.items() if value != existing.get(name)}
 
 
 def _audit(action: str, principal, *, scim_id: str, details: dict | None = None) -> None:
@@ -390,18 +406,28 @@ async def patch_user(scim_id: str, request: Request, principal=Depends(require_s
     if existing is None:
         raise ScimError(404, "user not found")
 
-    # Raises on a malformed PatchOp; returns None ("no change") for a PATCH that
-    # only touches attributes we do not model -- which is a no-op 200, not an
-    # error, and specifically NOT a deactivation.
+    # Raises on a malformed PatchOp. Attributes we do not model are a no-op
+    # 200, not an error, and specifically NOT a deactivation.
     requested_active = parse_active_operations(payload)
-    was_active = bool(existing.get("active"))
+    updates = _patched_attributes(existing, parse_user_attribute_operations(payload))
+    if requested_active is not None and requested_active != bool(existing.get("active")):
+        updates["active"] = requested_active
 
-    if requested_active is None or requested_active == was_active:
+    if not updates:
         # Nothing modeled changed: no mutation, no audit row for a non-event,
         # no enqueue. The resource is echoed back unchanged.
         return scim_json(user_to_scim(existing))
 
-    row = store.set_user_active(scim_id, requested_active)
+    # One write, so the profile and ``active`` change together or not at all.
+    try:
+        if set(updates) == {"active"}:
+            row = store.set_user_active(scim_id, updates["active"])
+        else:
+            row = store.replace_user(scim_id, **updates)
+    except store.DuplicateUserName:
+        raise ScimError(409, "a user with this userName already exists", "uniqueness") from None
+    except ValueError as error:
+        raise ScimError(400, str(error), "invalidValue") from None
     if row is None:
         raise ScimError(404, "user not found")
 

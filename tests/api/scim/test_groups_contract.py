@@ -417,7 +417,8 @@ class TestPatchContract:
         response = _patch(client, group_id, {"op": "replace", "path": "displayName", "value": "Data Team"})
         assert response.status_code == 200
         assert store.get_group(group_id)["member_ids"] == [user_id]
-        assert _actions(stub_audit) == []
+        assert store.get_group(group_id)["display_name"] == "Data Team"
+        assert _actions(stub_audit) == ["scim.group_updated"]
 
     def test_an_unparseable_member_filter_is_400_invalidPath(self, client):
         user_id = _make_user(client, "dana")
@@ -726,3 +727,28 @@ class TestRepeatedRequestsRepairTheUserRow:
 
         assert response.status_code == 200
         assert store.get_user(user_id)["group_ids"] == [group_id]
+
+
+class TestPatchRenamesTheGroup:
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            {"op": "Replace", "path": "displayName", "value": "prod-readers"},
+            {"op": "replace", "value": {"id": "x", "displayName": "prod-readers"}},
+            {"op": "replace", "path": f"{GROUP_SCHEMA}:displayName", "value": "prod-readers"},
+        ],
+    )
+    def test_the_new_name_is_stored_and_audited(self, client, stub_audit, operation):
+        group_id = _make_group(client)
+
+        response = _patch(client, group_id, operation)
+
+        assert response.json()["displayName"] == "prod-readers"
+        assert client.get(f"/scim/v2/Groups/{group_id}", headers=AUTH).json()["displayName"] == "prod-readers"
+        assert "scim.group_updated" in _actions(stub_audit)
+
+    def test_a_blank_name_is_400_invalidValue(self, client):
+        response = _patch(client, _make_group(client), {"op": "replace", "path": "displayName", "value": " "})
+
+        assert response.status_code == 400
+        assert response.json()["scimType"] == "invalidValue"
