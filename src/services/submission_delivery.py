@@ -1,11 +1,11 @@
 """Durable, idempotent delivery for Slack access-request submissions."""
 
+import dataclasses
 import json
 import logging
 import os
 import re
 import uuid
-from dataclasses import replace
 from decimal import Decimal
 
 import boto3
@@ -460,7 +460,7 @@ def _rematch_requester(client, request: AccessRequest, address: str) -> tuple[Ac
         raise _SubmissionInitializationTransient("profile_email_unavailable")
     if user_email.strip().casefold() != address.casefold():
         raise _SubmissionInitializationRejected("requester_address_mismatch")
-    return replace(request, slack_user_id=slack_user_id), user_email
+    return dataclasses.replace(request, slack_user_id=slack_user_id), user_email
 
 
 def _resolve_submission_snapshot(client, request: AccessRequest) -> dict:

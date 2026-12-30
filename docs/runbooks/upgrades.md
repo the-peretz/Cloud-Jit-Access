@@ -37,14 +37,6 @@ The scan reports all severities and fails on high or critical findings. The imag
 
 Scan the Terraform CLI, each unpacked provider and CI scanners separately with `trivy rootfs --scanners vuln --ignorefile /dev/null <directory>`. Record the platform, binary version, affected component, advisory and available fixes. A clean Lambda scan covers only the contents of that image.
 
-## Existing-assignment check
-
-Releases that refuse a request for an already assigned role need the following before and during the upgrade.
-
-* Add the provider permissions first: `sso:ListAccountAssignments` on the AWS and GovCloud organization roles, `organization:ListRoleAssignments` and `organization:GetTaskStatus` on the Tencent platform identity, and `cloudsso:ListAccessAssignments` on the Alibaba platform identity. Without the list permission nothing is granted on that provider. Without `organization:GetTaskStatus` no Tencent grant or removal is confirmed.
-* If you apply the [Tencent vendor root](../../infrastructure/vendors/tencent/main.tf), add the `trusted_owner_uin` input, the UIN of the main account that owns `trusted_uin`, before its next plan. See [setup](../setup.md).
-* Update the grant worker before the main and API functions. The promotion in [scripts/release.py](../../scripts/release.py) shifts the grant worker first and starts the others only after it succeeds. When shifting aliases by hand or with `--only`, keep that order, and roll back in the reverse order: main and API before the grant worker. An older worker grants without the check, and an expiry can then leave that grant in place.
-
 ## Prepare a release
 
 Use a full, reviewed local checkout of main with all release tags. Reserve v-prefixed tags for stable vMAJOR.MINOR.PATCH releases. The default increments the highest patch in the latest series, starting at v0.0.1. A divergent highest tag, malformed version, empty range or shallow history blocks generation.
@@ -84,6 +76,14 @@ python -m scripts.upgrade preflight "$REVIEW"
 ```
 
 Before change, run live smoke below with the last successful record to rule out existing drift. Follow [Approve and release](../release.md#approve-and-release). Dispatch [Terraform release](../../.github/workflows/release.yml) manually on protected main with platform scope and the reviewed digest. Reject a changed SHA or scope before environment approval. Wait for the saved-plan apply and all CodeDeploy operations to succeed. Keep GitHub worker changes separate under the documented worker approval and rollback procedure.
+
+## Existing-assignment check
+
+Releases that refuse a request for an already assigned role need the following before and during the upgrade.
+
+* Add the provider permissions first: `sso:ListAccountAssignments` on the AWS and GovCloud organization roles, `organization:ListRoleAssignments` and `organization:GetTaskStatus` on the Tencent platform identity, and `cloudsso:ListAccessAssignments` on the Alibaba platform identity. Without the list permission nothing is granted on that provider. Without `organization:GetTaskStatus` no Tencent grant or removal is confirmed.
+* If you apply the [Tencent vendor root](../../infrastructure/vendors/tencent/main.tf), add the `trusted_owner_uin` input, the UIN of the main account that owns `trusted_uin`, before its next plan. See [setup](../setup.md).
+* Update the grant worker before the main and API functions. The promotion in [scripts/release.py](../../scripts/release.py) shifts the grant worker first and starts the others only after it succeeds. When shifting aliases by hand or with `--only`, keep that order, and roll back in the reverse order: main and API before the grant worker. An older worker grants without the check, and an expiry can then leave that grant in place.
 
 ## Verify or recover
 
