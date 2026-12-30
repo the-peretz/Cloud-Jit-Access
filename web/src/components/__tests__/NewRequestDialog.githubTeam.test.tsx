@@ -37,7 +37,10 @@ const TEAMS: GitHubTeam[] = [
   { team_id: "33", name: "Data", slug: "data", temporary_until: "2001-01-01T00:00:00+00:00" },
 ];
 
+const LIMITS = { maximum_hours: 168, default_hours: 9 };
+
 let identity: GitHubIdentity;
+let limits: { maximum_hours: number; default_hours: number } | null;
 let teams: GitHubTeam[];
 let teamCalls: number;
 let teamsFailing: boolean;
@@ -58,6 +61,7 @@ afterAll(() => server.close());
 beforeEach(() => {
   identity = { web_requests_enabled: true, teams_enabled: true, organizations: [ORG] };
   teams = TEAMS;
+  limits = LIMITS;
   teamCalls = 0;
   teamsFailing = false;
   teamsGate = undefined;
@@ -108,7 +112,12 @@ beforeEach(() => {
       teamCalls += 1;
       await teamsGate;
       if (teamsFailing) return failure(503, "github_catalog_unavailable", "The team list is not available right now.");
-      return HttpResponse.json({ organization_id: TEAM_ORG, teams, published_at: "2026-12-24T00:00:00Z" });
+      return HttpResponse.json({
+        organization_id: TEAM_ORG,
+        teams,
+        published_at: "2026-12-24T00:00:00Z",
+        duration_limits: limits,
+      });
     }),
     http.post(`${API_BASE}/v1/github/requests`, async ({ request }) => {
       const text = await request.text();
@@ -289,11 +298,11 @@ describe("the team fields", () => {
 
     const duration = screen.getByLabelText("Duration");
     expect(Array.from(duration.querySelectorAll("option")).map((o) => [o.value, o.textContent])).toEqual([
-      ["9", "9 hours (default)"],
       ["1", "1 hour"],
       ["2", "2 hours"],
       ["4", "4 hours"],
       ["8", "8 hours"],
+      ["9", "9 hours (default)"],
       ["12", "12 hours"],
       ["24", "1 day"],
       ["48", "2 days"],
@@ -401,6 +410,37 @@ describe("the team fields", () => {
     await chooseTeam(user);
     expect(await screen.findByRole("alert")).toHaveTextContent("The team list could not be loaded.");
     expect(teamCalls).toBe(1);
+  });
+});
+
+describe("the durations follow the policy limit", () => {
+  const choices = () =>
+    Array.from(screen.getByLabelText("Duration").querySelectorAll("option")).map((o) => o.value);
+
+  it("offers nothing above the limit and preselects the default", async () => {
+    limits = { maximum_hours: 1, default_hours: 1 };
+    const { user } = await openGitHub();
+    await pickTeam(user, "11");
+
+    expect(choices()).toEqual(["1", "permanent"]);
+    expect(screen.getByLabelText("Duration")).toHaveValue("1");
+    await user.type(screen.getByLabelText("Justification"), "audit");
+    await user.click(submit());
+    await waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted[0]).toMatchObject({ grant_mode: "temporary", duration_hours: 1 });
+  });
+
+  it("offers the role default, and sends no duration, when the policy is unknown", async () => {
+    limits = null;
+    const { user } = await openGitHub();
+    await pickTeam(user, "11");
+
+    expect(choices()).toEqual(["", "permanent"]);
+    await user.type(screen.getByLabelText("Justification"), "audit");
+    await user.click(submit());
+    await waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted[0]).toMatchObject({ grant_mode: "temporary" });
+    expect(posted[0]).not.toHaveProperty("duration_hours");
   });
 });
 

@@ -745,7 +745,7 @@ def submit_lazy(body: dict, client=None, _deps=None) -> None:
         )
     except PolicyBlocked as blocked:
         logger.info("github_jit.submit.policy_blocked reason=%s", blocked.reason)
-        _dm(client, fields["slack_user_id"], policy_blocked_message(blocked.reason))
+        _dm(client, fields["slack_user_id"], policy_blocked_message(blocked.reason, maximum_hours=blocked.maximum_hours))
 
 
 def _create_record(fields: dict, *, identity, requester_email: str, deps, now: datetime):

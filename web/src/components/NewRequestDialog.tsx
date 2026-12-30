@@ -35,7 +35,7 @@ import {
   useGitHubRepositories,
   useGitHubTeams,
 } from "../api/github";
-import type { GitHubRequestCreated, GitHubRole, Provider } from "../api/types";
+import type { GitHubRequestCreated, GitHubRole, GitHubTeams, Provider } from "../api/types";
 import { GITHUB_PROVIDER_OPTION, PROVIDER_OPTIONS, groupedProviderOptions, type GroupedProviderOption } from "../lib/searchParams";
 import { useProviders } from "../hooks/useProviders";
 import { matchesAccountSearch } from "../lib/accountSearch";
@@ -55,20 +55,33 @@ const GITHUB_ROLES: readonly GitHubRole[] = ["read", "triage", "write", "maintai
 const GITHUB_JUSTIFICATION_MAX = 1000;
 
 const PERMANENT = "permanent";
-/** Mirrors Slack's team picker (`handlers/github_team.py::_DURATIONS`), default first. */
-const TEAM_DURATIONS = [
-  ["9", "9 hours (default)"],
-  ["1", "1 hour"],
-  ["2", "2 hours"],
-  ["4", "4 hours"],
-  ["8", "8 hours"],
-  ["12", "12 hours"],
-  ["24", "1 day"],
-  ["48", "2 days"],
-  ["72", "3 days"],
-  ["168", "7 days"],
-  [PERMANENT, "Permanent (always needs approval)"],
-] as const;
+/** Mirrors Slack's team form (`handlers/github_team.py::duration_choices`). */
+const TEAM_HOURS_LADDER = [1, 2, 4, 8, 12, 24, 48, 72, 168];
+const TEAM_LONGEST_HOURS = 168;
+/** Sends no duration, so the policy's default applies. */
+const ROLE_DEFAULT = "";
+
+function durationLabel(hours: number): string {
+  if (hours % 24 === 0) return `${hours / 24} day${hours === 24 ? "" : "s"}`;
+  return `${hours} hour${hours === 1 ? "" : "s"}`;
+}
+
+/** The team choices within the policy's limit, and the one to preselect. */
+function teamDurationChoices(limits: GitHubTeams["duration_limits"]): {
+  choices: [string, string][];
+  initial: string;
+} {
+  const permanent: [string, string] = [PERMANENT, "Permanent (always needs approval)"];
+  if (!limits) return { choices: [[ROLE_DEFAULT, "Role default"], permanent], initial: ROLE_DEFAULT };
+  const limit = Math.min(limits.maximum_hours, TEAM_LONGEST_HOURS);
+  const fallback = limits.default_hours;
+  const choices: [string, string][] = [...new Set([...TEAM_HOURS_LADDER, fallback, limit])]
+    .filter((hours) => hours <= limit)
+    .sort((a, b) => a - b)
+    .map((hours) => [String(hours), durationLabel(hours) + (hours === fallback ? " (default)" : "")]);
+  if (fallback > limit) return { choices: [[ROLE_DEFAULT, "Role default"], ...choices, permanent], initial: ROLE_DEFAULT };
+  return { choices: [...choices, permanent], initial: String(fallback) };
+}
 const TEAM_HINT_ID = "new-request-github-team-until";
 
 /**
@@ -255,7 +268,12 @@ export function NewRequestDialog({
   const githubTeams = useGitHubTeams(teamsEnabled);
   const [githubKind, setGithubKind] = useState<"repository" | "team">("repository");
   const [githubTeamId, setGithubTeamId] = useState("");
-  const [teamDuration, setTeamDuration] = useState<string>(TEAM_DURATIONS[0][0]);
+  // `null` until the person picks one: the preselection follows the list's policy.
+  const [teamDurationChoice, setTeamDuration] = useState<string | null>(null);
+  const teamDurations = teamDurationChoices(githubTeams.data?.duration_limits);
+  const teamDuration = teamDurations.choices.some(([value]) => value === teamDurationChoice)
+    ? teamDurationChoice!
+    : teamDurations.initial;
   // Only the list names the organization that takes team requests. A list that could not be loaded
   // names none, so the choice stays to show the error and the retry.
   const teamsFailed = githubTeams.data === undefined && githubTeams.errorUpdateCount > 0;
@@ -490,7 +508,7 @@ export function NewRequestDialog({
     setGithubRole("");
     setGithubKind("repository");
     setGithubTeamId("");
-    setTeamDuration(TEAM_DURATIONS[0][0]);
+    setTeamDuration(null);
   }
 
   function changeProvider(next: string) {
@@ -535,7 +553,10 @@ export function NewRequestDialog({
           team_id: githubTeam!.team_id,
           ...(teamDuration === PERMANENT
             ? { grant_mode: "permanent" as const }
-            : { grant_mode: "temporary" as const, duration_hours: Number(teamDuration) }),
+            : {
+                grant_mode: "temporary" as const,
+                ...(teamDuration === ROLE_DEFAULT ? {} : { duration_hours: Number(teamDuration) }),
+              }),
           justification: justified,
           ...shown,
         }
@@ -707,7 +728,7 @@ export function NewRequestDialog({
                       setGithubRepoSearch("");
                       setGithubKind("repository");
                       setGithubTeamId("");
-                      setTeamDuration(TEAM_DURATIONS[0][0]);
+                      setTeamDuration(null);
                     }}
                   >
                     {identityOrgs.map((o) => (
@@ -854,7 +875,7 @@ export function NewRequestDialog({
                       value={teamDuration}
                       onChange={(e) => onFieldChange<string>(setTeamDuration)(e.target.value)}
                     >
-                      {TEAM_DURATIONS.map(([value, label]) => (
+                      {teamDurations.choices.map(([value, label]) => (
                         <option key={value} value={value}>
                           {label}
                         </option>

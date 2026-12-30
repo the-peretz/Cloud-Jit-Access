@@ -556,7 +556,7 @@ def _create_and_refuse(request, services, create, slack_user_id, release, transp
         logger.info("github_jit.email_submission.policy_blocked reason=%s", blocked.reason)
         release("policy_blocked")
         kind = TEAM if _is_team(request) else REPOSITORY
-        return _refusal(blocked.reason, policy_blocked_message(blocked.reason, target_kind=kind))
+        return _refusal(blocked.reason, policy_blocked_message(blocked.reason, target_kind=kind, maximum_hours=blocked.maximum_hours))
     except (AuthorityRefused, CoreError):
         logger.warning("github_jit.email_submission.authority_refused surface=%s", surface)
         release("authority_refused")

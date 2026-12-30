@@ -871,6 +871,8 @@ export interface GitHubTeams {
   organization_id: string;
   teams: GitHubTeam[];
   published_at: string;
+  /** The team duration policy; `null` or absent when it could not be read. */
+  duration_limits?: { maximum_hours: number; default_hours: number } | null;
 }
 
 /** One row of `GET /v1/github/team-catalog`, for the rule editor. Blocked teams are included, hidden ones are not. */

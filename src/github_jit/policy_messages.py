@@ -46,6 +46,8 @@ POLICY_BLOCKED_MESSAGES = {
         "An operator needs to correct the seeded duration catalog."
     ),
     "unknown_role": ("That GitHub role is not one this system can grant. Please pick a different role."),
+    "invalid_duration": "That duration can't be used. Choose one from the list.",
+    "duration_above_maximum": "That is longer than the policy allows for this role. Choose a shorter duration.",
     "ineligible_request": (
         "You are not eligible for this repository access under the current access rules. "
         "If you need it, ask an administrator to review the GitHub access rules."
@@ -91,8 +93,15 @@ TEAM_POLICY_BLOCKED_MESSAGES = {
 TEAM_POLICY_BLOCKED_FALLBACK = "This request was refused."
 
 
-def policy_blocked_message(reason: str, *, target_kind: str = "repository") -> str:
+def policy_blocked_message(reason: str, *, target_kind: str = "repository", maximum_hours: int | None = None) -> str:
     """The requester-facing text for one ``PolicyBlocked`` reason code."""
+    if reason == "duration_above_maximum" and maximum_hours is not None:
+        target = "team" if target_kind == "team" else "role"
+        unit = "hour" if maximum_hours == 1 else "hours"
+        return (
+            f"That is longer than the policy allows for this {target}. The longest that can be requested "
+            f"is {maximum_hours} {unit}. Choose a shorter duration."
+        )
     if target_kind == "team":
         return TEAM_POLICY_BLOCKED_MESSAGES.get(reason, TEAM_POLICY_BLOCKED_FALLBACK)
     return POLICY_BLOCKED_MESSAGES.get(reason) or POLICY_BLOCKED_FALLBACK.format(reason=reason)

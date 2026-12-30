@@ -86,10 +86,12 @@ class PolicyBlocked(Exception):
     a caller maps it to a response and an alert without parsing prose.
     """
 
-    def __init__(self, reason: str, message: str) -> None:
+    def __init__(self, reason: str, message: str, *, maximum_hours: int | None = None) -> None:
         super().__init__(message)
         self.reason = reason
         self.message = message
+        #: The limit a ``duration_above_maximum`` refusal is about.
+        self.maximum_hours = maximum_hours
 
 
 @dataclasses.dataclass(frozen=True)
@@ -145,6 +147,7 @@ def validate_requested_duration(requested, policy: DurationPolicy) -> int:
         raise PolicyBlocked(
             "duration_above_maximum",
             f"requested duration exceeds this role's maximum of {policy.maximum_hours} hours",
+            maximum_hours=policy.maximum_hours,
         )
     return requested
 

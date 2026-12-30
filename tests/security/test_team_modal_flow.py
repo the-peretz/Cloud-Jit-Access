@@ -298,11 +298,11 @@ def _text(response) -> str:
     return _view(response)["blocks"][0]["text"]["text"]
 
 
-def _error(response) -> str:
+def _error(response, block="team_block") -> str:
     document = json.loads(response["body"])
     assert document["response_action"] == "errors", document
-    assert list(document["errors"]) == ["team_block"]
-    return document["errors"]["team_block"]
+    assert list(document["errors"]) == [block]
+    return document["errors"][block]
 
 
 def _turn_off(flow, monkeypatch, how):
@@ -398,6 +398,22 @@ def test_team_choice_opens_the_team_form(flow):
     metadata = json.loads(view["private_metadata"])
     assert (metadata["organization_id"], metadata["target_kind"]) == (ORG, "team")
     assert "`octo` (GitHub id `42`)" in json.dumps(view)
+
+
+def test_the_team_form_offers_what_the_stored_policy_allows(flow):
+    flow.policy.put(
+        "duration_catalog#github-team",
+        {"member": {"maximum_hours": 4, "default_hours": 2}},
+        expected_version=None,
+        updated_by="admin",
+        now=flow.now,
+    )
+
+    view = _view(flow.pick_kind("team"))
+
+    element = next(b for b in view["blocks"] if b.get("block_id") == "team_duration_block")["element"]
+    assert [option["value"] for option in element["options"]] == ["1", "2", "4", "permanent"]
+    assert element["initial_option"]["value"] == "2"
 
 
 @pytest.mark.parametrize("state", ["never_enabled", "killed"])
@@ -622,7 +638,7 @@ def _refusal(flow, monkeypatch, case):
         "bad_catalog": "duration_catalog_invalid",
         "above_maximum": "duration_above_maximum",
     }[case]
-    return policy_message(reason)
+    return policy_message(reason, maximum_hours=2 if case == "above_maximum" else None)
 
 
 @pytest.mark.parametrize(
@@ -643,7 +659,8 @@ def _refusal(flow, monkeypatch, case):
 def test_refusal_texts_fit_a_team(flow, monkeypatch, case):
     expected = _refusal(flow, monkeypatch, case)
 
-    text = _error(flow.submit_team())
+    field = "team_duration_block" if case == "above_maximum" else "team_block"
+    text = _error(flow.submit_team(), field)
 
     assert text == expected
     assert "repositor" not in text.lower()

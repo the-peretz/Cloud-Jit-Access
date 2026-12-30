@@ -33,6 +33,15 @@ def _policy_authority_store():
     )
 
 
+def read_duration_policy(*, role: str, provider: str, store):
+    """One role's duration policy, without the rest of a policy load. For forms."""
+    from src.github_jit.policy import resolve_duration_policy
+    from src.security.policy_authority import DURATION_CATALOG_PREFIX
+
+    document = store.read_optional(f"{DURATION_CATALOG_PREFIX}{provider}")
+    return resolve_duration_policy(role=role, catalog_document=document, provider=provider)
+
+
 class PolicyInputs:
     """Every policy input one evaluation consumes, read ONCE.
 
