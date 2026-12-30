@@ -577,12 +577,19 @@ def execute_grant(
     # REMOVE access it never granted.
     #
     # A STORED BASELINE IS NOT PROOF OF ACCESS TODAY. It is kept from the first
-    # request, and the role can be removed on GitHub at any time after. So when
-    # the baseline alone would answer "sufficient", the direct role is read
-    # live first. With no unrevoked grant in the way, a weaker live role
-    # replaces the baseline, which is also what expiry will then restore.
+    # request, and the role can be removed or lowered on GitHub at any time
+    # after. So a reused baseline is compared with the live direct role: with
+    # no unrevoked grant in the way, a weaker live role replaces it, which is
+    # also what expiry will then restore. A stronger live role is left to the
+    # pre-write comparison below. With an unrevoked grant, the read happens only
+    # when the baseline alone would answer "sufficient".
     existing_grants = entitlement_store.read_active_grants_for_action(entitlement_key)
-    if capture.reused and baseline.direct_role is not None and _at_least(baseline.direct_role, intent.role):
+    all_revoked = all(grant.revoked for grant in existing_grants)
+    if (
+        capture.reused
+        and baseline.direct_role is not None
+        and (all_revoked or _at_least(baseline.direct_role, intent.role))
+    ):
         live = observe_direct_baseline(
             client=client,
             repository_node_id=repository.node_id,
@@ -601,7 +608,7 @@ def execute_grant(
                 now=now,
             )
         weaker = live.direct_role is None or not _at_least(live.direct_role, baseline.direct_role)
-        if weaker and all(grant.revoked for grant in existing_grants):
+        if weaker and all_revoked:
             try:
                 entitlement_store.refresh_baseline(
                     entitlement_key,

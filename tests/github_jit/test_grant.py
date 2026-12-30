@@ -1416,6 +1416,46 @@ def test_a_stored_role_removed_on_github_is_refreshed_and_the_grant_proceeds(har
     assert refreshed.direct_role is None
 
 
+def test_a_stored_role_lowered_below_the_request_is_refreshed_and_the_grant_proceeds(harness):
+    """Stored ``read``, nothing live, ``write`` requested."""
+    key = _store_baseline(harness, "read")
+    harness.publish_snapshots()
+    opener = RouteOpener(
+        {
+            _repo_route(): [_repo_payload(), _repo_payload()],
+            _put_route(): _json(204, {}),
+            _permission_route(): _json(200, {"permission": "write", "role_name": "write"}),
+        },
+        graphql=[_saml_page(), _baseline_absent(), _baseline_absent(), _collaborators_page([_direct_edge("write")])],
+    )
+
+    result = _run(harness, opener)
+
+    assert result.outcome == "active", result.reason
+    assert harness.entitlements.read_baseline_for_action(key).direct_role is None
+    assert not harness.entitlements.read_operation_for_action(key).frozen
+
+
+def test_a_live_role_stronger_than_the_stored_one_still_freezes(harness):
+    key = _store_baseline(harness, "read")
+    harness.publish_snapshots()
+    opener = RouteOpener(
+        {_repo_route(): _repo_payload()},
+        graphql=[
+            _saml_page(),
+            _collaborators_page([_direct_edge("admin")]),
+            _collaborators_page([_direct_edge("admin")]),
+        ],
+    )
+
+    result = _run(harness, opener)
+
+    assert result.reason == "pre_write_state_drifted"
+    assert _put_route() not in opener.calls
+    assert harness.entitlements.read_operation_for_action(key).frozen
+    assert harness.entitlements.read_baseline_for_action(key).direct_role == "read"
+
+
 def test_a_weaker_live_role_that_still_covers_the_request_becomes_the_baseline(harness):
     key = _store_baseline(harness, "admin")
     harness.publish_snapshots()
@@ -2093,7 +2133,9 @@ def test_a_role_that_appeared_out_of_band_before_the_write_is_never_overwritten(
         },
         graphql=[
             _saml_page(),
-            # THE DRIFT: an admin granted out of band since the baseline.
+            # THE DRIFT: an admin granted out of band since the baseline, seen
+            # by the baseline re-check and again before the write.
+            _collaborators_page([_direct_edge("admin")]),
             _collaborators_page([_direct_edge("admin")]),
         ],
     )
