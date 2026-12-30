@@ -690,6 +690,58 @@ def process_scim_deprovision(
 
     revoke_everything = reason in OFFBOARDING_REASONS
     revoke_reason = f"access de-provisioned in the identity provider ({reason})"
+
+    # The delayed pass looks only at ``processing`` rows claimed before the offboarding.
+    before = event.get("processing_pass_before") if revoke_everything else None
+
+    def _sweep_processing_row(row, history=None) -> None:
+        if before and not (row.processing_started_at or row.created_at or "") < before:
+            return
+        if not _is_theirs(history, row.request_id, row.created_at, left):
+            return
+        try:
+            revocable = lane_deprovision.make_revocable(row)
+        except Exception as error:
+            logger.error(
+                "Could not take over a processing request (request_id=%s, exception_class=%s)",
+                row.request_id,
+                type(error).__name__,
+            )
+            result["failed"] += 1
+            _alert_operators(client)
+            return
+        if not revocable:
+            if before:
+                left.append(f"request {row.request_id} (still being approved)")
+            return
+        _sweep_one_grant(
+            row,
+            client=client,
+            revoke_everything=True,
+            email=email,
+            revoke_reason=revoke_reason,
+            result=result,
+            followup_target_arn=followup_target_arn,
+            in_revoke_worker=in_revoke_worker,
+            deadline_ms=deadline_ms,
+        )
+
+    def _sweep_processing() -> None:
+        for address, history in scopes:
+            if lane_deprovision.sweep_processing_rows(
+                address, sweep_one=partial(_sweep_processing_row, history=history), max_pages=MAX_DEPROVISION_PAGES
+            ):
+                result["truncated"] = True
+                _alert_operators(client)
+
+    if before:
+        _sweep_processing()
+        if left:
+            lane_deprovision.report_left_for_review(client, user_scim_id, left)
+        if address_error is not None:
+            raise address_error
+        return result
+
     deprovisioned_at = None
     marker_error: Exception | None = None
 
@@ -775,29 +827,9 @@ def process_scim_deprovision(
                 result["github_team_cleanup_failed"] = True
 
     if revoke_everything:
-        # The Oracle Cloud reads live in lane_deprovision, not here: this module is part of the boundary's env-pin
-        # walk (it only enqueues there), and a dynamo reader called from it would pin public tables on the boundary.
-        def _sweep_lane_row(row, history=None) -> None:
-            if not _is_theirs(history, row.request_id, row.created_at, left):
-                return
-            _sweep_one_grant(
-                row,
-                client=client,
-                revoke_everything=True,
-                email=email,
-                revoke_reason=revoke_reason,
-                result=result,
-                followup_target_arn=followup_target_arn,
-                in_revoke_worker=in_revoke_worker,
-                deadline_ms=deadline_ms,
-            )
-
-        for address, history in scopes:
-            if lane_deprovision.sweep_processing_rows(
-                address, sweep_one=partial(_sweep_lane_row, history=history), max_pages=MAX_DEPROVISION_PAGES
-            ):
-                result["truncated"] = True
-                _alert_operators(client)
+        # The reads live in lane_deprovision, not here: this module is part of the boundary's env-pin walk (it only
+        # enqueues there), and a dynamo reader called from it would pin public tables on the boundary.
+        _sweep_processing()
 
     for address, history in scopes:
         _sweep_grants(
@@ -822,6 +854,25 @@ def process_scim_deprovision(
                 ownership = {"user_scim_id": user_scim_id, "previous_emails": event.get("previous_emails")}
             lane_deprovision.schedule_second_pass_if_configured(
                 address, deprovisioned_at, client=client, target_arn=followup_target_arn, ownership=ownership
+            )
+
+    if revoke_everything:
+        # An approval whose provider answer is lost stays ``processing``: look again once its lease has lapsed.
+        payload = {
+            key: event[key] for key in ("action", "user_scim_id", "reason", "previous_emails") if event.get(key)
+        }
+        payload.update(action=SCIM_DEPROVISION_ACTION, email=email, processing_pass_before=deprovisioned_at)
+        try:
+            lane_deprovision.schedule_processing_pass(user_scim_id, payload, target_arn=followup_target_arn)
+        except Exception as error:
+            logger.error(
+                "%s stage=processing_pass reason=%s; the delayed de-provision pass was not scheduled "
+                "(user_scim_id=%s, exception_class=%s)",
+                DEPROVISION_LOST_EVENT,
+                reason,
+                user_scim_id,
+                type(error).__name__,
+                extra=ALARM_TOKEN_EXTRA,
             )
 
     # Task 18: the agent-session half, unconditionally (regardless of

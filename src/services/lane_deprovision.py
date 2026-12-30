@@ -21,9 +21,11 @@ from datetime import datetime, timezone
 
 from src.core.errors import InvalidState, NotFound
 from src.core.grant_coverage import COVERAGE_LOOKBACK
+from src.core.github_requests import is_github_provider
 from src.core.grants import revoke
 from src.core.lanes import is_lane_provider, lane_alert_names, lane_display_name, lane_provider_ids, lane_timing
 from src.core.oci import marker_key
+from src.core.processing_lease import PROCESSING_LEASE_SECONDS, processing_lease_is_live
 from src.core.provider_catalog import get as get_catalog_entry, permission_config_key
 from src.core.scim_store import earlier_ownership
 from src.services import dynamo, lane_cleanup
@@ -111,8 +113,41 @@ def report_left_for_review(client, user_scim_id: str, items: list[str]) -> None:
         logger.error("Could not alert operators (exception_class=%s)", type(error).__name__)
 
 
+def make_revocable(row) -> bool:
+    """Whether a ``processing`` row can be revoked now, moving it to ``granted`` where the revoke path needs that.
+
+    A lane row is revocable as it is. Any other provider's row is left while its approval still holds the lease:
+    that approval's own write is refused by the de-provision marker. Once the lease has lapsed the provider's
+    answer was lost, and the access may exist.
+    """
+    if is_lane_provider(row.cloud_provider):
+        return True
+    if processing_lease_is_live(row, now=datetime.now(timezone.utc)):
+        return False
+    return dynamo.transition_request_status(row.request_id, expected_statuses=("processing",), status="granted")
+
+
+def schedule_processing_pass(user_scim_id: str, payload: dict, *, target_arn: str | None) -> None:
+    """One delayed look at the departed user's ``processing`` rows, after their leases have lapsed. Raises."""
+    target = target_arn or os.environ.get("REVOKE_LAMBDA_ARN", "")
+    if not target:
+        # Only outside the revoke Lambda, which always has its own ARN to hand.
+        logger.warning("No target for the delayed de-provision pass; not scheduled")
+        return
+    digest = hashlib.sha256(user_scim_id.encode("utf-8")).hexdigest()[:24]
+    epoch = int(_parse(payload["processing_pass_before"]).timestamp())
+    create_one_shot_schedule(
+        name=f"scim-processing-pass-{digest}-{epoch}",
+        delay_seconds=PROCESSING_LEASE_SECONDS + 60,
+        target_arn=target,
+        scheduler_role_arn=os.environ["SCHEDULER_ROLE_ARN"],
+        payload=payload,
+        caller="scim_processing_pass",
+    )
+
+
 def sweep_processing_rows(email: str, *, sweep_one: Callable, max_pages: int) -> bool:
-    """Offboarding reaches lane rows still in ``processing``: the lane may already have an add in flight.
+    """Offboarding reaches rows still in ``processing``: the provider may already have an add in flight.
 
     The human-grant walk covers ``grant_pending``; ``processing`` is outside ``ACTIVE_GRANT_STATUSES``. ``sweep_one``
     revokes one row and isolates its own failures. True when the walk could not finish (a read failed or the page
@@ -127,7 +162,10 @@ def sweep_processing_rows(email: str, *, sweep_one: Callable, max_pages: int) ->
             logger.error("De-provision processing-row listing failed (exception_class=%s)", type(error).__name__)
             return True
         for row in rows:
-            if is_lane_provider(row.cloud_provider) and (row.user_email or "").strip().casefold() == wanted:
+            if (row.user_email or "").strip().casefold() != wanted:
+                continue
+            # Agent sessions have their own walk, and GitHub access its own cleanup.
+            if row.grant_kind != "agent_session" and not is_github_provider(row.cloud_provider):
                 sweep_one(row)
         if start_key is None:
             return False

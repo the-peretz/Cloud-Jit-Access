@@ -304,7 +304,7 @@ def test_second_pass_fires_after_the_delay_with_the_payload(sweep_stubs):
         scim_deprovision.process_scim_deprovision(SCIM_EVENT, client=MagicMock(), followup_target_arn=LIVE_ARN)
 
     # The stubbed config is non-empty for every key, so each lane schedules its own pass; this test pins Oracle's.
-    oci_calls = [c for c in sweep_stubs["schedule"].call_args_list if c.kwargs["payload"]["provider"] == "oci"]
+    oci_calls = [c for c in sweep_stubs["schedule"].call_args_list if c.kwargs["payload"].get("provider") == "oci"]
     assert len(oci_calls) == 1
     kwargs = oci_calls[0].kwargs
     assert kwargs["delay_seconds"] == SECOND_PASS_DELAY_SECONDS == ADD_WINDOW_SECONDS + 60
@@ -615,3 +615,82 @@ def test_second_pass_schedule_name_fits_the_scheduler_limit_for_any_provider_id(
     assert len(names) == 5
     assert all(len(name) <= 64 for name in names)
     assert "alice" not in "".join(names).lower()
+
+
+# --- ``processing`` rows of the other providers -------------------------------
+
+
+def _claimed(minutes_ago: int, **extra) -> AccessRequest:
+    claimed = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+    return _request(cloud_provider="aws", processing_started_at=claimed.isoformat(), **extra)
+
+
+def _offboard_processing(sweep_stubs, rows, event=SCIM_EVENT):
+    """Run the worker over ``rows``; returns the revoke mock and the status-transition mock."""
+    sweep_stubs["processing"].return_value = (rows, None)
+    with (
+        patch.object(scim_deprovision.lane_request_store, "put_deprovision_marker") as put,
+        patch.object(
+            scim_deprovision.lane_deprovision.dynamo, "transition_request_status", return_value=True
+        ) as transition,
+        patch.object(scim_deprovision, "revoke") as revoke,
+        patch.object(scim_deprovision.lane_deprovision, "post_ops_text") as report,
+    ):
+        scim_deprovision.process_scim_deprovision(event, client=MagicMock(), followup_target_arn=LIVE_ARN)
+    return revoke, transition, put, report
+
+
+def _processing_pass_calls(sweep_stubs):
+    calls = sweep_stubs["schedule"].call_args_list
+    return [c.kwargs for c in calls if c.kwargs["payload"].get("processing_pass_before")]
+
+
+def test_a_processing_row_whose_answer_was_lost_is_removed(sweep_stubs):
+    revoke, transition, _, _ = _offboard_processing(sweep_stubs, [_claimed(20)])
+
+    transition.assert_called_once_with("r1", expected_statuses=("processing",), status="granted")
+    assert [c.args[0] for c in revoke.call_args_list] == ["r1"]
+
+
+def test_an_approval_still_holding_its_lease_is_left_for_the_delayed_pass(sweep_stubs):
+    revoke, transition, put, _ = _offboard_processing(sweep_stubs, [_claimed(1)])
+
+    revoke.assert_not_called()
+    transition.assert_not_called()
+    (schedule,) = _processing_pass_calls(sweep_stubs)
+    assert schedule["delay_seconds"] > 600 and schedule["target_arn"] == LIVE_ARN
+    assert len(schedule["name"]) <= 64 and "alice" not in schedule["name"].lower()
+    assert schedule["payload"] == {
+        **SCIM_EVENT,
+        "processing_pass_before": put.call_args.kwargs["deprovisioned_at"],
+    }
+
+
+def test_the_delayed_pass_removes_only_what_was_claimed_before_the_offboarding(sweep_stubs):
+    event = {**SCIM_EVENT, "processing_pass_before": (datetime.now(timezone.utc) - timedelta(minutes=11)).isoformat()}
+    rows = [_claimed(12), _claimed(2, request_id="after-reactivation")]
+
+    revoke, _, put, _ = _offboard_processing(sweep_stubs, rows, event)
+
+    assert [c.args[0] for c in revoke.call_args_list] == ["r1"]
+    put.assert_not_called()
+    sweep_stubs["human_walk"].assert_not_called()
+    sweep_stubs["schedule"].assert_not_called()
+
+
+def test_the_delayed_pass_reports_an_approval_that_is_still_running(sweep_stubs):
+    event = {**SCIM_EVENT, "processing_pass_before": datetime.now(timezone.utc).isoformat()}
+
+    revoke, _, _, report = _offboard_processing(sweep_stubs, [_claimed(1)], event)
+
+    revoke.assert_not_called()
+    assert "request r1" in report.call_args.args[1]
+
+
+def test_processing_rows_with_their_own_cleanup_are_not_taken(sweep_stubs):
+    rows = [_claimed(20, grant_kind="agent_session"), _request(cloud_provider="github", processing_started_at="")]
+
+    revoke, transition, _, _ = _offboard_processing(sweep_stubs, rows)
+
+    revoke.assert_not_called()
+    transition.assert_not_called()
