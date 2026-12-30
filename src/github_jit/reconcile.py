@@ -73,7 +73,7 @@ from src.github_jit.entitlement_store import (
     StoredOperation,
     is_stuck_in_flight,
 )
-from src.github_jit.models import OperationLifecycleState, ProviderOutcome
+from src.github_jit.models import TERMINAL_STATES, OperationLifecycleState, ProviderOutcome
 from src.github_jit.policy import PolicyBlocked
 from src.github_jit.target_kinds import REPOSITORY, TEAM, target_kind_of
 
@@ -1138,7 +1138,7 @@ def _handle_abandoned_grant(
 
     # NO CALL WAS EVER ISSUED. FAILED with NOT_ATTEMPTED is legal for this
     # state and is the honest record. Any expiry RESERVATION the dead worker
-    # left behind stays in place; Task 20 owns deleting its orphaned schedule.
+    # left behind is released by the expiry stream once it falls due.
     #
     # FINAL WAVE, GROUP C (I2 / ruling T22b-R2): ALERT BEFORE ADVANCING, not
     # after. ``advance_generation`` below commits a TERMINAL state
@@ -1272,8 +1272,11 @@ def _reconcile_expiry(
     if reservation_pending:
         # A RESERVATION whose grant never landed. There is no managed access
         # to remove, and enqueueing a revocation for a grant row that does
-        # not exist would return ``grant_not_found`` forever. Task 20 owns
-        # deleting the orphaned schedule; this pass makes it visible.
+        # not exist would return ``grant_not_found`` forever. Once nothing
+        # can still land it, it leaves the due index; until then this pass
+        # keeps it visible.
+        if _release_dead_reservation(entitlement_store, entitlement_key=entitlement_key, grant_id=grant_id, now=now):
+            return SweepResult()
         alert(entitlement_key=entitlement_key, grant_id=grant_id, reason=OVERDUE_EXPIRY)
         return SweepResult(errors=1)
 
@@ -1344,6 +1347,42 @@ def _reconcile_expiry(
         reason=OVERDUE_EXPIRY,
         alert=alert,
     )
+
+
+def _release_dead_reservation(
+    entitlement_store: EntitlementStore, *, entitlement_key: str, grant_id: str, now: datetime
+) -> bool:
+    """True when a reservation had nothing left to wait for and was released.
+
+    An entitlement runs one operation at a time, and a grant call whose effect
+    is unknown stays unresolved until it is handed to removal, which writes the
+    grant row. So a finished operation with no unrevoked row for this grant
+    means no access from it remains to remove.
+    """
+    operation = entitlement_store.read_operation_for_action(entitlement_key)
+    if operation is None or operation.state not in TERMINAL_STATES:
+        return False
+    if operation.outcome is ProviderOutcome.UNKNOWN:
+        return False
+    grants = entitlement_store.read_active_grants_for_action(entitlement_key)
+    if any(grant.grant_id == grant_id and not grant.revoked for grant in grants):
+        return False
+    try:
+        entitlement_store.release_reservation_due(
+            entitlement_key, grant_id=grant_id, expected_generation=operation.generation, now=now
+        )
+    except (EntitlementStoreError, ClientError) as error:
+        logger.warning(
+            "github_jit.reconcile.reservation_release_failed entitlement_key=%s grant_id=%s error=%s",
+            entitlement_key,
+            grant_id,
+            type(error).__name__,
+        )
+        return False
+    logger.info(
+        "github_jit.reconcile.reservation_released entitlement_key=%s grant_id=%s", entitlement_key, grant_id
+    )
+    return True
 
 
 def _enqueue_cleanup(

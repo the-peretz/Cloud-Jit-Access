@@ -2213,6 +2213,47 @@ class EntitlementStore:
             )
         return reserved
 
+    def release_reservation_due(
+        self, entitlement_key: str, *, grant_id: str, expected_generation: int, now: datetime
+    ) -> None:
+        """Take a reservation whose grant will never land out of the due index.
+
+        The row stays as the record of what was reserved. Refused if the
+        operation has moved past ``expected_generation`` since the caller read
+        it, or if the grant has landed after all (``StaleGeneration``). A later
+        ``reserve_expiry`` for the same grant id puts the due attributes back.
+        """
+        pk = self._pk(entitlement_key)
+        try:
+            self._client.transact_write_items(
+                TransactItems=[
+                    {
+                        "ConditionCheck": {
+                            "TableName": self._table_name,
+                            "Key": self._to_wire({"pk": pk, "sk": _OPERATION_SK}),
+                            "ConditionExpression": "generation = :expected",
+                            "ExpressionAttributeValues": self._to_wire({":expected": expected_generation}),
+                        }
+                    },
+                    {
+                        "Update": {
+                            "TableName": self._table_name,
+                            "Key": self._to_wire({"pk": pk, "sk": self._reservation_sk(grant_id)}),
+                            "UpdateExpression": "SET updated_at = :now REMOVE due_shard, due_at, due_kind",
+                            "ConditionExpression": "attribute_exists(pk) AND attribute_not_exists(grant_landed_at)",
+                            "ExpressionAttributeValues": self._to_wire({":now": _isoformat(now)}),
+                        }
+                    },
+                ]
+            )
+        except ClientError as error:
+            if not _is_transaction_cancelled(error):
+                raise
+            self._reraise_unexpected_cancellation(error)
+            raise StaleGeneration(
+                f"could not release the reservation {entitlement_key}/{grant_id}: it changed after it was read"
+            ) from error
+
     def mark_expiry_delivery_ready(
         self,
         entitlement_key: str,
