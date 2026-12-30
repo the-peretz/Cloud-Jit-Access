@@ -1079,6 +1079,16 @@ variable "github_blocked_team_name_prefixes" {
     condition     = alltrue([for value in var.github_blocked_team_name_prefixes : trimspace(value) != ""]) && length(jsonencode(var.github_blocked_team_name_prefixes)) <= 128
     error_message = "Use nonempty prefixes, at most 128 bytes as JSON."
   }
+  # Every function that applies the team policy carries all three rules, and
+  # Lambda caps a function's whole environment at 4 KB.
+  validation {
+    condition = length(jsonencode({
+      names    = var.github_blocked_team_reserved_names
+      prefixes = var.github_blocked_team_name_prefixes
+      slugs    = var.github_blocked_team_slugs
+    })) <= 384
+    error_message = "The team name prefixes, reserved names and slugs together must be at most 384 bytes as JSON."
+  }
 }
 
 variable "github_blocked_team_reserved_names" {

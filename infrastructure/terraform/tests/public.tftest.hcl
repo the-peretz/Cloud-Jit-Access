@@ -188,6 +188,25 @@ run "reject_untrusted_issuer_format" {
 }
 
 
+run "team_name_rules_within_the_combined_limit" {
+  command = plan
+  variables {
+    github_blocked_team_reserved_names = [join("", [for i in range(160) : "a"])]
+    github_blocked_team_slugs          = [join("", [for i in range(160) : "b"])]
+  }
+}
+
+
+run "team_name_rules_over_the_combined_limit" {
+  command = plan
+  variables {
+    github_blocked_team_reserved_names = [join("", [for i in range(200) : "a"])]
+    github_blocked_team_slugs          = [join("", [for i in range(200) : "b"])]
+  }
+  expect_failures = [var.github_blocked_team_name_prefixes]
+}
+
+
 run "risk_unknown" {
   command = plan
   variables {
