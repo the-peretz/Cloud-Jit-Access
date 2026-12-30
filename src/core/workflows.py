@@ -251,8 +251,14 @@ def _action_decision(row: dict) -> WorkflowDecision | None:
     if not isinstance(workflow_id, str) or not workflow_id.strip():
         return None
     duration_hours = action.get("duration_hours")
-    if not isinstance(duration_hours, int) or isinstance(duration_hours, bool):
-        duration_hours = None
+    # Absent means "the requested duration". A value that cannot be used must not
+    # be read as absent: that would approve for longer than the rule's author meant.
+    if duration_hours is not None and (
+        not isinstance(duration_hours, int)
+        or isinstance(duration_hours, bool)
+        or not 1 <= duration_hours <= MAX_ACTION_DURATION_HOURS
+    ):
+        return None
     return WorkflowDecision(
         workflow_id=workflow_id,
         name=row.get("name"),
