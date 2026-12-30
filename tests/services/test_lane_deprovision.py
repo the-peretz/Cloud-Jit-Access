@@ -694,3 +694,13 @@ def test_processing_rows_with_their_own_cleanup_are_not_taken(sweep_stubs):
 
     revoke.assert_not_called()
     transition.assert_not_called()
+
+
+def test_the_delayed_pass_takes_an_approval_which_began_before_and_was_claimed_after(sweep_stubs):
+    now = datetime.now(timezone.utc)
+    event = {**SCIM_EVENT, "processing_pass_before": (now - timedelta(minutes=20)).isoformat()}
+    row = _claimed(19, approval_started_at=(now - timedelta(minutes=21)).isoformat())
+
+    revoke, _, _, _ = _offboard_processing(sweep_stubs, [row], event)
+
+    assert [c.args[0] for c in revoke.call_args_list] == ["r1"]

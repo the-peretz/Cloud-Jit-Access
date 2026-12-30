@@ -691,11 +691,12 @@ def process_scim_deprovision(
     revoke_everything = reason in OFFBOARDING_REASONS
     revoke_reason = f"access de-provisioned in the identity provider ({reason})"
 
-    # The delayed pass looks only at ``processing`` rows claimed before the offboarding.
+    # The delayed pass looks only at ``processing`` rows whose approval began before the offboarding.
     before = event.get("processing_pass_before") if revoke_everything else None
 
     def _sweep_processing_row(row, history=None) -> None:
-        if before and not (row.processing_started_at or row.created_at or "") < before:
+        # The marker compares when the approval started, which can be well before the row was claimed.
+        if before and not (row.approval_started_at or row.processing_started_at or row.created_at or "") < before:
             return
         if not _is_theirs(history, row.request_id, row.created_at, left):
             return
