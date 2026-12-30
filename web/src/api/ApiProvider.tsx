@@ -80,7 +80,7 @@ export function ApiProvider({
   children: React.ReactNode;
   queryClient?: QueryClient;
 }) {
-  const { accessToken } = useAuth();
+  const { accessToken, endIfSessionGone } = useAuth();
 
   // The client is built ONCE and reads the token through a ref on every
   // request. Rebuilding it when the token changes would give a new client
@@ -101,17 +101,21 @@ export function ApiProvider({
    * `touchSession` extends a live session only; it never revives an expired
    * one (see sessionStore.touchSession), so a request racing the deadline
    * cannot keep a dead session alive.
+   *
+   * It is also where an open tab notices that the session is gone: the token in
+   * memory outlives the stored one, so it is dropped instead of being sent.
    */
   const client = useMemo(
     () =>
       new ApiClient({
         baseUrl: config.apiBaseUrl,
         getAccessToken: () => {
+          if (endIfSessionGone()) return null;
           touchSession();
           return tokenRef.current;
         },
       }),
-    [config.apiBaseUrl],
+    [config.apiBaseUrl, endIfSessionGone],
   );
   const qc = useMemo(() => queryClient ?? createQueryClient(), [queryClient]);
 

@@ -25,6 +25,7 @@ export function makeAuth(overrides: Partial<AuthContextValue> = {}): AuthContext
     signIn: async () => {},
     signOut: async () => {},
     completeSignIn: async () => ({ ok: true as const, returnTo: "/" }),
+    endIfSessionGone: () => false,
     ...overrides,
   };
 }
