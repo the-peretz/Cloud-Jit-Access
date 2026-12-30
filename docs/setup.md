@@ -83,7 +83,7 @@ After initial installation, follow [the upgrade runbook](runbooks/upgrades.md) f
 
 ## Check the Lambda concurrency limit
 
-Do this before the first apply. Every installation reserves 170 concurrent executions across five functions, and Lambda requires at least 100 to stay unreserved, so the account limit in us-east-1 must be at least 270. Optional cloud lanes and GitHub workers reserve more. New AWS accounts often start below this.
+Do this before the first apply. Every installation reserves 170 concurrent executions across five functions and provisions 5 on the unreserved `<project>-slack-boundary` function, and Lambda requires at least 100 to stay unreserved, so the account limit in us-east-1 must be at least 275. Optional cloud lanes and GitHub workers reserve more. New AWS accounts often start below this.
 
 ```sh
 aws lambda get-account-settings --region us-east-1 --query AccountLimit
@@ -184,7 +184,7 @@ Use only synthetic identities in shared diagnostics. Check account sync, role vi
 
 ### Verify the pilot
 
-From an authorized shell with the deployed provider configuration, run `python -m scripts.platform_admin check --target "aws:$DEPLOYMENT_ACCOUNT"`. Substitute `aws-gov`, `tencent`, `alicloud`, `gcp`, `oci`, `azure-primary`, `azure-dev` or `azure-research` for AWS, or use `"github:$ORG_ID"`. The [operator script](../scripts/platform_admin.py) attempts a bounded live read. Empty or failed reads are inconclusive. Test sandbox leases separately.
+From an authorized shell with the deployed provider configuration, run `python -m scripts.platform_admin check --target "aws:$DEPLOYMENT_ACCOUNT"`. Substitute `aws-gov`, `tencent`, `alicloud`, `gcp`, `oci`, `azure-primary`, `azure-dev` or `azure-research` for AWS, or use `"github:$ORG_ID"`. Set `JIT_RELEASE_PROJECT` or `TF_VAR_project_name` to match Terraform for custom function names. The [operator script](../scripts/platform_admin.py) attempts a bounded live read. Empty or failed reads are inconclusive. Test sandbox leases separately.
 
 Before enabling role sync, transfer ownership of both Tencent and Alibaba maps away from manual Terraform settings. After approval, use **Sync now** or `python -m scripts.platform_admin sync --target "$REVOKE_FUNCTION_ARN" --confirm` with the unqualified us-east-1 revoke function ARN. This queues writes across enabled providers. Verify the results before retrying. Review GitHub publication independently.
 
