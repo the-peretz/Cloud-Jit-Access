@@ -243,9 +243,10 @@ export function WorkflowDialog({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  // Ruling 29: holds the pending payload while the admin is asked to confirm
-  // a non-narrowing rule. `null` means no confirm is showing.
-  const [pendingConfirm, setPendingConfirm] = useState<WorkflowConditions | null>(null);
+  // Ruling 29: true while the admin is asked to confirm a non-narrowing rule.
+  // Any edit of the conditions or action withdraws the question, and Continue
+  // reads the form again, so what is saved is always what is on screen.
+  const [confirming, setConfirming] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<Element | null>(null);
@@ -258,24 +259,40 @@ export function WorkflowDialog({
 
   if (!open) return null;
 
+  /** Every change to the conditions goes through here. */
+  function editRows(change: (prev: ConditionRow[]) => ConditionRow[]) {
+    setConfirming(false);
+    setRows(change);
+  }
+
+  function editDurationMode(mode: "original" | "change") {
+    setConfirming(false);
+    setDurationMode(mode);
+  }
+
+  function editDurationValue(value: string) {
+    setConfirming(false);
+    setDurationValue(value);
+  }
+
   function addRow() {
-    setRows((prev) => [...prev, { key: nextRowId(), type: "providers_in", values: [], boundValue: "" }]);
+    editRows((prev) => [...prev, { key: nextRowId(), type: "providers_in", values: [], boundValue: "" }]);
   }
 
   function removeRow(key: string) {
-    setRows((prev) => prev.filter((row) => row.key !== key));
+    editRows((prev) => prev.filter((row) => row.key !== key));
   }
 
   function updateRowType(key: string, type: ConditionType) {
-    setRows((prev) => prev.map((row) => (row.key === key ? { ...row, type, values: [], boundValue: "" } : row)));
+    editRows((prev) => prev.map((row) => (row.key === key ? { ...row, type, values: [], boundValue: "" } : row)));
   }
 
   function updateRowValues(key: string, values: string[]) {
-    setRows((prev) => prev.map((row) => (row.key === key ? { ...row, values } : row)));
+    editRows((prev) => prev.map((row) => (row.key === key ? { ...row, values } : row)));
   }
 
   function updateRowBound(key: string, boundValue: string) {
-    setRows((prev) => prev.map((row) => (row.key === key ? { ...row, boundValue } : row)));
+    editRows((prev) => prev.map((row) => (row.key === key ? { ...row, boundValue } : row)));
   }
 
   /** `null` when valid, or a whole-number `duration_hours` -- Ruling 30, the only path into the payload. */
@@ -326,55 +343,37 @@ export function WorkflowDialog({
     }
   }
 
-  async function handleSubmit() {
+  /** The payload parts for the form as it is now, or why it cannot be saved. */
+  function readForm(): { conditions: WorkflowConditions; action: WorkflowAction } | { error: string } {
+    if (!name.trim()) return { error: "Name this rule." };
+    if (rows.length === 0) {
+      return { error: "Add at least one condition. A rule with no conditions matches nothing to distinguish it." };
+    }
+    const action = buildAction();
+    if ("error" in action) return action;
+    const rowError = conditionRowsError(rows);
+    if (rowError) return { error: rowError };
+    return { conditions: conditionsFromRows(rows), action };
+  }
+
+  async function submit(confirmed: boolean) {
     if (isSubmitting) return;
     setValidationError(null);
     setSubmitError(null);
-    setPendingConfirm(null);
+    setConfirming(false);
 
-    if (!name.trim()) {
-      setValidationError("Name this rule.");
-      return;
-    }
-    if (rows.length === 0) {
-      setValidationError("Add at least one condition. A rule with no conditions matches nothing to distinguish it.");
+    const form = readForm();
+    if ("error" in form) {
+      setValidationError(form.error);
       return;
     }
 
-    const action = buildAction();
-    if ("error" in action) {
-      setValidationError(action.error);
+    if (!confirmed && isNonNarrowing(form.conditions, providers)) {
+      setConfirming(true);
       return;
     }
 
-    const rowError = conditionRowsError(rows);
-    if (rowError) {
-      setValidationError(rowError);
-      return;
-    }
-    const conditions = conditionsFromRows(rows);
-
-    if (isNonNarrowing(conditions, providers)) {
-      setPendingConfirm(conditions);
-      return;
-    }
-
-    await performSubmit(conditions, action);
-  }
-
-  async function confirmNonNarrowing() {
-    if (!pendingConfirm) return;
-    const action = buildAction();
-    if ("error" in action) {
-      // Unreachable in practice (already validated above before the confirm
-      // was shown), but keeps this path total rather than assuming.
-      setPendingConfirm(null);
-      setValidationError(action.error);
-      return;
-    }
-    const conditions = pendingConfirm;
-    setPendingConfirm(null);
-    await performSubmit(conditions, action);
+    await performSubmit(form.conditions, form.action);
   }
 
   return (
@@ -482,7 +481,7 @@ export function WorkflowDialog({
                   type="radio"
                   name="workflow-duration-mode"
                   checked={durationMode === "original"}
-                  onChange={() => setDurationMode("original")}
+                  onChange={() => editDurationMode("original")}
                   disabled={isSubmitting}
                 />
                 <span>Original duration</span>
@@ -492,7 +491,7 @@ export function WorkflowDialog({
                   type="radio"
                   name="workflow-duration-mode"
                   checked={durationMode === "change"}
-                  onChange={() => setDurationMode("change")}
+                  onChange={() => editDurationMode("change")}
                   disabled={isSubmitting}
                 />
                 <span>Change duration</span>
@@ -507,7 +506,7 @@ export function WorkflowDialog({
                     type="number"
                     className="w-32 rounded-md border border-border-subtle bg-canvas px-3 py-2 text-sm text-ink"
                     value={durationValue}
-                    onChange={(e) => setDurationValue(e.target.value)}
+                    onChange={(e) => editDurationValue(e.target.value)}
                     disabled={isSubmitting}
                   />
                 </div>
@@ -536,7 +535,7 @@ export function WorkflowDialog({
           {/* Ruling 29: a CONFIRM, never a block. Rendered inline in this same
               dialog (not a second nested modal) so the admin's authored form
               stays visible and intact while they decide. */}
-          {pendingConfirm && (
+          {confirming && (
             <div
               role="alert"
               className="rounded-md border border-status-fail-bd bg-status-fail-bg px-3 py-2 text-sm text-ink"
@@ -547,7 +546,7 @@ export function WorkflowDialog({
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => setPendingConfirm(null)}
+                  onClick={() => setConfirming(false)}
                   disabled={isSubmitting}
                 >
                   Go back and edit
@@ -555,7 +554,7 @@ export function WorkflowDialog({
                 <Button
                   type="button"
                   size="sm"
-                  onClick={() => void confirmNonNarrowing()}
+                  onClick={() => void submit(true)}
                   disabled={isSubmitting}
                   aria-busy={isSubmitting}
                 >
@@ -570,8 +569,8 @@ export function WorkflowDialog({
               Cancel
             </Button>
             <Button
-              onClick={() => void handleSubmit()}
-              disabled={isSubmitting || pendingConfirm !== null}
+              onClick={() => void submit(false)}
+              disabled={isSubmitting || confirming}
               aria-busy={isSubmitting}
             >
               {isSubmitting ? "Saving…" : "Save workflow"}

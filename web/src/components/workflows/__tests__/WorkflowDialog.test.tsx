@@ -503,6 +503,63 @@ describe("WorkflowDialog", () => {
       expect(screen.queryByText(/this rule will match most requests/i)).not.toBeInTheDocument();
     });
 
+    it("withdraws the confirm on any edit and saves only what is then shown", async () => {
+      const { onSubmit } = setup();
+      const user = userEvent.setup();
+      await user.type(screen.getByLabelText(/name/i), "Edited after asking");
+      await user.click(screen.getByRole("button", { name: /add condition/i }));
+      await user.selectOptions(screen.getByLabelText(/condition type/i), "requested_duration_lte");
+      await user.type(screen.getByLabelText(/maximum requested duration/i), "4");
+
+      const ask = async () => {
+        await user.click(screen.getByRole("button", { name: /save workflow/i }));
+        await screen.findByText(/this rule will match most requests/i);
+      };
+      const expectWithdrawn = () => {
+        expect(screen.queryByRole("button", { name: /continue/i })).not.toBeInTheDocument();
+        expect(screen.queryByText(/this rule will match most requests/i)).not.toBeInTheDocument();
+      };
+
+      await ask();
+      await user.type(screen.getByLabelText(/maximum requested duration/i), "8");
+      expectWithdrawn();
+
+      await ask();
+      await user.click(screen.getByRole("radio", { name: /change duration/i }));
+      expectWithdrawn();
+      await user.type(screen.getByLabelText("Duration (hours)"), "2");
+
+      await ask();
+      await user.type(screen.getByLabelText("Duration (hours)"), "4");
+      expectWithdrawn();
+      expect(onSubmit).not.toHaveBeenCalled();
+
+      await ask();
+      await user.click(screen.getByRole("button", { name: /continue/i }));
+      await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+      expect(onSubmit.mock.calls[0]![0]).toMatchObject({
+        conditions: { requested_duration_lte: 48 },
+        action: { auto_approve: true, duration_hours: 24 },
+      });
+    });
+
+    it("checks the form again on Continue", async () => {
+      const { onSubmit } = setup();
+      const user = userEvent.setup();
+      await user.type(screen.getByLabelText(/name/i), "Renamed after asking");
+      await user.click(screen.getByRole("button", { name: /add condition/i }));
+      await user.selectOptions(screen.getByLabelText(/condition type/i), "providers_not_in");
+      await user.selectOptions(screen.getByLabelText(/not providers/i), "aws");
+      await user.click(screen.getByRole("button", { name: /save workflow/i }));
+      await screen.findByText(/this rule will match most requests/i);
+
+      await user.clear(screen.getByLabelText(/name/i));
+      await user.click(screen.getByRole("button", { name: /continue/i }));
+
+      expect(await screen.findByText(/name this rule/i)).toBeInTheDocument();
+      expect(onSubmit).not.toHaveBeenCalled();
+    });
+
     it("cancelling the confirm does not submit", async () => {
       const { onSubmit } = setup();
       const user = userEvent.setup();
