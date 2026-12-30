@@ -8,7 +8,7 @@ Run the commands from the repository root with Terraform 1.9+, AWS CLI, Docker, 
 
 Try the [interactive walkthrough](wiki/First-install.md) with `cd web && npm run demo` after installing npm dependencies and Playwright Chromium. The demo simulates an administrator before any infrastructure exists. In a deployment, **Administration → Platform** requires an authenticated human administrator. You can prepare the initial variables directly from the Terraform examples.
 
-1. [Create the Slack app and provision its credentials](wiki/Slack-setup.md) before the first rollout. Validate offline, [prepare state](#prepare-state) and [build the image](#build-and-deploy). Leave intake closed.
+1. [Create the Slack app and provision its credentials](wiki/Slack-setup.md) before the first rollout. Validate offline, [prepare state](#prepare-state) and [build the image](#build-and-deploy). Leave intake closed. [Check the Lambda concurrency limit](#check-the-lambda-concurrency-limit) before the first apply.
 2. Configure [identity and Slack](#identity-and-slack) before approving rollout. Verify administrator access after the initial apply.
 3. Review [vendor infrastructure](#vendor-infrastructure) and [provider onboarding](#provider-onboarding). Start with the [conservative](../infrastructure/terraform/profiles/conservative.example.json) or [recommended](../infrastructure/terraform/profiles/recommended.example.json) feature values. Recommended enables three safeguards. Both leave catalog ownership for separate review.
 4. Merge the Platform draft into private Terraform variables. Preserve existing list members and map entries explicitly. The download is partial and does not load automatically. Keep secrets outside the draft. Separate provisioning from enablement for GCP, OCI and Azure even when both flags appear in the draft. Review [manual release gates](release.md) before subsequent dispatches.
@@ -80,6 +80,20 @@ Dispatch manually from protected main. Check the summary's SHA tag and digest ag
 Freeze all publishing before creating the table. Reconcile current ECR tags with archived successful PutImage events, release records and publication logs, including expired tags. For each distinct historical SHA tag use the conditional reservation command below with the original repository URL and tag, without building or pushing. Have a separate read-authorized operator verify every key against the inventory. Only then enable publishers, and require the same reservation on every path. If history is incomplete, keep the repository closed to new pushes and migrate to a fresh repository namespace. Apply the same reconciliation after restoring a backup. A point-in-time restore can omit recent reservations.
 
 After initial installation, follow [the upgrade runbook](runbooks/upgrades.md) for later promotions, health checks and recovery rehearsals.
+
+## Check the Lambda concurrency limit
+
+Do this before the first apply. Every installation reserves 170 concurrent executions across five functions, and Lambda requires at least 100 to stay unreserved, so the account limit in us-east-1 must be at least 270. Optional cloud lanes and GitHub workers reserve more. New AWS accounts often start below this.
+
+```sh
+aws lambda get-account-settings --region us-east-1 --query AccountLimit
+```
+
+If `ConcurrentExecutions` is below 1,000, request an increase to at least 1,000 for **Concurrent executions** in Service Quotas and wait for approval, which can take several days.
+
+```sh
+aws service-quotas request-service-quota-increase --region us-east-1 --service-code lambda --quota-code L-B99A9384 --desired-value 1000
+```
 
 ## Build and deploy
 

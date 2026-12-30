@@ -33,6 +33,10 @@ remote state lock, identify the active writer and wait for it to finish. Verify
 the backend key and account with the operator before investigating stale locks.
 Keep locking enabled and use separate keys for [vendor roots](../../infrastructure/vendors).
 
+## The first apply stops on Lambda concurrency
+
+An error saying a function's reserved concurrency "decreases account's UnreservedConcurrentExecution below its minimum value" means the account's Lambda concurrency limit is too low. [Check and raise the limit](../setup.md#check-the-lambda-concurrency-limit), then plan and apply again.
+
 ## A provider or role is missing
 
 ```sh
