@@ -1,4 +1,4 @@
-"""Persistence for approval workflows. Delegation only -- no validation, no decisions.
+"""Persistence for approval workflows. Delegation and number types only -- no validation, no decisions.
 
 The same shape as ``src/core/policy_store.py``: every function below delegates
 to one in ``src/services/dynamo.py`` by name. The layer exists because
@@ -15,17 +15,33 @@ modules share one directory reader rather than growing a second.
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 from src.services import dynamo
+
+
+def _whole_numbers(value):
+    """``value`` with DynamoDB's whole-number ``Decimal`` values, at any depth, as ``int``.
+
+    Ordering and matching in ``core.workflows`` accept only ``int``.
+    """
+    if isinstance(value, dict):
+        return {key: _whole_numbers(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_whole_numbers(item) for item in value]
+    if isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value():
+        return int(value)
+    return value
 
 
 def get_workflow(workflow_id: str) -> dict | None:
     """One workflow row by its server-generated id, or None."""
-    return dynamo.get_workflow_item(workflow_id)
+    return _whole_numbers(dynamo.get_workflow_item(workflow_id))
 
 
 def list_workflow_records() -> list[dict]:
     """Every workflow row. Tens of rows; ordering is the caller's job."""
-    return dynamo.scan_workflow_items()
+    return _whole_numbers(dynamo.scan_workflow_items())
 
 
 def put_workflow_record(item: dict) -> None:

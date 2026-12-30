@@ -5,11 +5,9 @@ import logging
 import os
 import re
 import uuid
-from decimal import Decimal
 
 import boto3
 
-from src.core.azure import AZURE_PROVIDERS, RULE_TIMED_ROLES
 from src.core import audit
 from src.core import config as core_config
 from src.core.errors import PolicyViolation
@@ -273,17 +271,6 @@ def normalize_submission_delivery_targets(
     return normalized_channel, normalized_admins
 
 
-def _azure_workflow_values(value):
-    """Restore whole numbers read from DynamoDB before the strict workflow evaluator."""
-    if isinstance(value, dict):
-        return {key: _azure_workflow_values(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_azure_workflow_values(item) for item in value]
-    if isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value():
-        return int(value)
-    return value
-
-
 def _workflow_decision(request: AccessRequest, requester_email: str):
     """The first matching workflow, or None -- never a raise.
 
@@ -314,8 +301,6 @@ def _workflow_decision(request: AccessRequest, requester_email: str):
         )
         group_ids = None
     try:
-        if request.cloud_provider in AZURE_PROVIDERS and request.permission in RULE_TIMED_ROLES:
-            workflows = _azure_workflow_values(workflows)
         return evaluate(
             workflows,
             EvaluationContext(
