@@ -285,11 +285,12 @@ def _normalize_attribute_path(path: str) -> str:
 # --- the members half (Task 7) ----------------------------------------------
 
 MEMBERS_ATTRIBUTE = "members"
+GROUP_SCHEMA_PREFIX = "urn:ietf:params:scim:schemas:core:2.0:group:"
 
 #: ``members[value eq "<id>"]`` / ``members[value eq '<id>']``, whitespace
 #: tolerant, with an optional ``.value`` sub-attribute tail.
 _MEMBER_FILTER_PATH = re.compile(
-    r'^\s*members\s*\[\s*value\s+eq\s+(?P<q>["\'])(?P<id>.*?)(?P=q)\s*\]'
+    r'^\s*members\s*\[\s*value\s+eq\s+(?P<q>["\'])(?P<id>[^"\']*)(?P=q)\s*\]'
     r"(?:\s*\.\s*value\s*)?$",
     re.IGNORECASE,
 )
@@ -329,6 +330,14 @@ class MemberOps:
         return not self.added and not self.removed and self.replaced is None
 
 
+def _without_group_schema(name: str) -> str:
+    """Drop the Group schema URN from an attribute path; schema URNs are case-insensitive."""
+    candidate = name.strip()
+    if candidate.casefold().startswith(GROUP_SCHEMA_PREFIX):
+        return candidate[len(GROUP_SCHEMA_PREFIX) :]
+    return candidate
+
+
 def _member_id(entry) -> str:
     """One member id from a ``members`` value entry. Never returns a non-string.
 
@@ -355,7 +364,7 @@ def _member_ids_from_value(value) -> list[str]:
     """
     if isinstance(value, dict):
         for key in value:
-            if isinstance(key, str) and key.casefold() == MEMBERS_ATTRIBUTE:
+            if isinstance(key, str) and _without_group_schema(key).casefold() == MEMBERS_ATTRIBUTE:
                 return _member_ids_from_value(value[key])
         # A single {"value": id} object rather than a one-element list.
         return [_member_id(value)]
@@ -371,7 +380,7 @@ def _targets_members(path, value) -> bool:
         return head.casefold() == MEMBERS_ATTRIBUTE
     # Pathless: the value object names the attribute.
     return isinstance(value, dict) and any(
-        isinstance(key, str) and key.casefold() == MEMBERS_ATTRIBUTE for key in value
+        isinstance(key, str) and _without_group_schema(key).casefold() == MEMBERS_ATTRIBUTE for key in value
     )
 
 
@@ -418,6 +427,8 @@ def parse_member_operations(operations) -> MemberOps:
         # the pathless-remove -> noTarget rule, so the two halves of this module
         # cannot disagree about the same malformed body.
         op, path = validate_operation(operation)
+        if path is not None:
+            path = _without_group_schema(path)
 
         has_value = "value" in operation
         value = operation.get("value")
