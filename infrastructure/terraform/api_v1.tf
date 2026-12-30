@@ -326,8 +326,8 @@ resource "aws_apigatewayv2_stage" "api_v1_default" {
     throttling_rate_limit  = 5
   }
 
-  # Bulk IdP sync headroom, but bounded (per-token app bucket is the
-  # fine-grained layer -- audit G4).
+  # Bulk IdP sync headroom, but bounded. There is no per-token limit, so this
+  # throttle is the only one on SCIM.
   #
   # Also STAGE-GLOBAL: shared across every SCIM caller, not per-token. A
   # single IdP's bulk sync is the intended traffic shape this was sized for;

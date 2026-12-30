@@ -68,6 +68,7 @@ from src.api.oauth.store import (
 )
 from src.api.oauth.tokens import S256_CHALLENGE_RE, verify_pkce_s256
 from src.api.oauth.validation import redirect_uri_matches, validate_redirect_uris
+from src.api.origin_verify import ORIGIN_VERIFY_HEADER, arrived_through_edge
 
 logger = logging.getLogger(__name__)
 
@@ -82,24 +83,25 @@ def _oauth_error(error: str, description: str, status: int) -> JSONResponse:
 
 
 def _source_ip(request: Request) -> str:
-    """The caller's address, preferring API Gateway's own view of it.
+    """The visitor's address, used only as a rate-limit key.
 
     ``request.client.host`` behind API Gateway + Mangum is the gateway, not the
-    caller, so X-Forwarded-For is used when present. API Gateway APPENDS the
-    true peer as the LAST hop of that header -- every earlier hop is supplied
-    by the client itself and can be forged to whatever a caller likes. Taking
-    the last hop is therefore the one this deployment can trust; a caller can
-    still prepend arbitrary junk before it, which changes nothing but their
-    own rate-limit bucket key. That is why this value is used ONLY as a rate
-    limit key and never for anything access-relevant: the worst a spoofer
-    achieves is spreading their own registration attempts across buckets,
-    which is bounded by the same table TTL and buys no access to anything.
+    caller, so X-Forwarded-For is used when present. Each proxy APPENDS the
+    peer it saw, so only the hops added by our own infrastructure can be
+    trusted; anything before them is supplied by the client.
+
+    A request through CloudFront ends in ``..., <visitor>, <CloudFront>``. The
+    hop before the last is used only when the request carries the origin header
+    CloudFront adds. Otherwise the client wrote that hop, and the last one,
+    appended by API Gateway, is used.
     """
     forwarded = request.headers.get("x-forwarded-for")
     if forwarded:
-        last = forwarded.split(",")[-1].strip()
-        if last:
-            return last
+        hops = [hop.strip() for hop in forwarded.split(",")]
+        if len(hops) > 1 and hops[-2] and arrived_through_edge(request.headers.get(ORIGIN_VERIFY_HEADER, "")):
+            return hops[-2]
+        if hops[-1]:
+            return hops[-1]
     client = request.client
     return client.host if client is not None else "unknown"
 
