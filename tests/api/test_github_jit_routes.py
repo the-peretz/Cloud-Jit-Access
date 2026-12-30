@@ -39,7 +39,7 @@ import pytest
 
 GITHUB_BODY = {
     "provider": "github",
-    "account_id": "R_kgDOAbCdEf",
+    "account_id": "123456789",
     "role": "write",
     "justification": "shipping the release branch",
 }
@@ -307,7 +307,7 @@ class TestCoreRefusesGithubWithoutAuthorityEvidence:
             create_request(
                 requester_email="alice@acme.example",
                 provider="github",
-                account_id="R_kgDOAbCdEf",
+                account_id="123456789",
                 role="write",
                 justification="j",
                 source="web",
@@ -331,7 +331,7 @@ class TestCoreRefusesGithubWithoutAuthorityEvidence:
             create_request(
                 requester_email="alice@acme.example",
                 provider="github",
-                account_id="R_kgDOAbCdEf",
+                account_id="123456789",
                 role="write",
                 justification="j",
                 source="web",
@@ -648,7 +648,7 @@ class TestTheCompatibilitySlotIsLabelled:
             "request_id": "r-1",
             "user_email": "alice@acme.example",
             "slack_user_id": "U1",
-            "account_id": "R_kgDOAbCdEf",
+            "account_id": "123456789",
             "cloud_provider": "github",
             "permission": "write",
             "justification": "j",
@@ -663,7 +663,7 @@ class TestTheCompatibilitySlotIsLabelled:
 
         summary = request_summary(self._request())
         assert summary.provider == "github"
-        assert summary.account_id == "R_kgDOAbCdEf"
+        assert summary.account_id == "123456789"
         assert summary.target_kind == "repository"
 
     def test_an_aws_row_is_still_labelled_as_an_account(self):

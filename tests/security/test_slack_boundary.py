@@ -763,7 +763,7 @@ def test_approving_an_ineligible_request_is_refused_through_the_real_handler(mon
     from src.security.deadline import Deadline
 
     intent_id = "INT-ineligible"
-    repo_id = "R_kgDOAbCdEf"
+    repo_id = "123456789"
     approver = "U_APPROVER"
 
     with mock_aws():

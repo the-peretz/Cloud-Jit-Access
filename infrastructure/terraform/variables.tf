@@ -950,6 +950,11 @@ variable "risk_approvals" {
     )
     error_message = "Supply a nonempty object up to 384 JSON bytes with permissions (patterns), accounts (exact string IDs) or max_hours (positive integer). Omit unused fields."
   }
+
+  validation {
+    condition     = try(alltrue([for entry in var.risk_approvals.accounts : !startswith(entry, "R_")]), true)
+    error_message = "risk_approvals accounts take a GitHub repository's numeric ID, not its R_... node ID."
+  }
 }
 
 variable "ops_alert_team_email" {

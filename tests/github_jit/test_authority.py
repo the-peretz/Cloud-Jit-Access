@@ -51,7 +51,7 @@ NOW = datetime(2026, 9, 6, 12, 0, tzinfo=UTC)
 INTENT_ID = "gh_intent_0001"
 ACTOR = "U0REQUESTER"
 APPROVER = "U0APPROVER"
-REPO_ID = "R_kgDOAbCdEf"
+REPO_ID = "123456789"
 ORG_ID = "O_kgDOAcmeSec"
 REQUESTER = "dana@acme.example"
 

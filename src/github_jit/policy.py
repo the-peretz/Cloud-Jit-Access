@@ -15,7 +15,7 @@ The ruleset selects on four dimensions: providers, accounts, permissions,
 principal. GitHub maps onto them as:
 
     provider    = "github"
-    account_id  = the repository's IMMUTABLE node id (e.g. "R_kgDOAbCdEf")
+    account_id  = the repository's IMMUTABLE numeric id (e.g. "123456789")
     permission  = one of the five built-in roles (read/triage/write/
                   maintain/admin)
     principal   = unchanged; the same SCIM groups/users/everyone semantics
@@ -237,7 +237,7 @@ def github_workflow_decision(
     """The first matching workflow, through ``core.workflows.evaluate``.
 
     Same adapter shape as the eligibility wrapper, over the same account
-    dimension, so a workflow condition ``account_ids_in: ["R_..."]`` selects
+    dimension, so a workflow condition ``account_ids_in: ["123456789"]`` selects
     a repository exactly as it selects an AWS account.
     """
     return evaluate_workflows(

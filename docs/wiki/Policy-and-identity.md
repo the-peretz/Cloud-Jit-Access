@@ -37,12 +37,12 @@ Use the optional [Terraform input](../../infrastructure/terraform/variables.tf) 
 ```hcl
 risk_approvals = {
   permissions = ["*Admin*", "write"]
-  accounts    = ["R_example"]
+  accounts    = ["123456789"]
   max_hours   = 4
 }
 ```
 
-This sends a GitHub `write` request or any role on repository ID `R_example` to a human. Permission patterns ignore case. Account and repository IDs must match exactly. A five-hour request also needs review even if a workflow shortens it. Four hours alone does not trigger review. Missing cloud duration triggers this check, while GitHub resolves its protected role default first.
+This sends a GitHub `write` request or any role on repository ID `123456789` to a human. A repository ID is numeric and is shown as `id` on the Repository line of the approval message. GitHub's `R_...` node IDs never match and are refused. Permission patterns ignore case. Account and repository IDs must match exactly. A five-hour request also needs review even if a workflow shortens it. Four hours alone does not trigger review. Missing cloud duration triggers this check, while GitHub resolves its protected role default first.
 
 GitHub rechecks before execution authorization. If a previously automatic approval now requires a human, GitHub cancels the intent. Submit a new request. Existing grants and issued authorizations remain unaffected. Follow the [deployment and validation guide](../risk-approvals.md) to update all handlers together.
 

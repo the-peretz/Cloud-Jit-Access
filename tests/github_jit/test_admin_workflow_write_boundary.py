@@ -62,7 +62,7 @@ from src.security.policy_authority import (
 )
 
 AUTHORITY_TABLE = "test-policy-authority"
-REPO_ID = "R_kgDOAbCdEf"
+REPO_ID = "123456789"
 REQUESTER = "dana@acme.example"
 ADMIN = "admin@acme.example"
 NOW = datetime(2026, 9, 9, 12, 0, tzinfo=UTC)

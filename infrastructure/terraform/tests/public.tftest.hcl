@@ -83,7 +83,7 @@ run "all_vendors" {
   variables {
     risk_approvals = {
       permissions = ["Admin*", "write"]
-      accounts    = ["123456789012", "R_example"]
+      accounts    = ["123456789012", "123456789"]
       max_hours   = 4
     }
     route53_zone_id                 = null
@@ -210,6 +210,15 @@ run "risk_numeric_id" {
   command = plan
   variables {
     risk_approvals = { accounts = [123456789012] }
+  }
+  expect_failures = [var.risk_approvals]
+}
+
+
+run "risk_approvals_refuses_github_node_ids" {
+  command = plan
+  variables {
+    risk_approvals = { accounts = ["123456789", "R_kgDOExample"] }
   }
   expect_failures = [var.risk_approvals]
 }

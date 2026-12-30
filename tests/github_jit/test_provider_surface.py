@@ -77,13 +77,13 @@ class TestTheRuleWriterAcceptsGithub:
         rule = RuleWrite(
             rule_id="r_github_read",
             providers=["github"],
-            accounts=["R_kgDOAbCdEf"],
+            accounts=["123456789"],
             permissions=["read"],
             principal={"everyone": True},
             action="allow",
         )
         assert rule.providers == ["github"]
-        assert rule.accounts == ["R_kgDOAbCdEf"]
+        assert rule.accounts == ["123456789"]
 
     def test_an_unknown_provider_is_still_refused(self):
         """The acceptance above must not have been achieved by deleting the
@@ -139,7 +139,7 @@ class TestTheAgentPathRejectsGithub:
         from src.core.agent_grants import PolicyViolation, _validate_provider_for_account
 
         with pytest.raises(PolicyViolation) as excinfo:
-            _validate_provider_for_account("github", {"cloud_provider": "github", "account_id": "R_kgDOAbCdEf"})
+            _validate_provider_for_account("github", {"cloud_provider": "github", "account_id": "123456789"})
         assert "github" in str(excinfo.value).lower()
 
     def test_the_rejection_is_not_merely_the_provider_mismatch_check(self):
@@ -182,7 +182,7 @@ class TestAwsRevocationNeverReachesGithub:
         from src.services.revocation import RoleCatalogValidationError, validate_account_role_catalog
 
         account = {
-            "account_id": "R_kgDOAbCdEf",
+            "account_id": "123456789",
             "cloud_provider": "github",
             # A catalog deliberately shaped so that ONLY a github-specific
             # refusal can reject it: non-empty, well-formed, time-limited.
