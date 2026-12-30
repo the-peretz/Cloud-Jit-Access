@@ -563,7 +563,7 @@ def test_optional_at_import_reads_still_exist(dotted):
         source = (REPO_ROOT / "src" / rel_file).read_text()
         tree = ast.parse(source, filename=rel_file)
         if function_name == "<module>":
-            default = "{}" if name in ("GITHUB_BLOCKED_TEAM_NAMES", "GITHUB_BLOCKED_TEAM_NAME_RULES") else ""
+            default = "{}" if name == "GITHUB_BLOCKED_TEAM_NAMES" else ""
             assert any(
                 isinstance(node, ast.Call)
                 and ast.unparse(node.func) == "os.getenv"

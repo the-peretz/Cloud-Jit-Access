@@ -55,7 +55,8 @@ class NameRules:
 
 
 def _name_rules(raw: str) -> NameRules | None:
-    """``None`` for a setting that cannot be read, which blocks every grant."""
+    """``None`` for a setting that is unset or cannot be read, which blocks every
+    grant. ``{}`` is the way to say there are no name rules."""
     try:
         document = json.loads(raw)
     except (ValueError, RecursionError):
@@ -79,7 +80,7 @@ def _name_rules(raw: str) -> NameRules | None:
 _org = os.getenv("GITHUB_TEAM_ORGANIZATION_ID", "").strip()
 TEAM_ORGANIZATION_ID = _org if _positive_id(_org) else ""
 PINNED_TEAM_IDS = _blocked_teams(os.getenv("GITHUB_BLOCKED_TEAM_IDS", ""), os.getenv("GITHUB_BLOCKED_TEAM_NAMES", "{}"))
-NAME_RULES = _name_rules(os.getenv("GITHUB_BLOCKED_TEAM_NAME_RULES", "{}"))
+NAME_RULES = _name_rules(os.getenv("GITHUB_BLOCKED_TEAM_NAME_RULES", ""))
 
 
 def team_policy_configured() -> bool:

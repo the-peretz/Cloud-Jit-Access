@@ -10,6 +10,11 @@ trusted. The output never holds a login, a token or a member list. The person
 used for the membership checks is picked from the direct-member query and stays
 inside this process.
 
+Which teams are requestable comes from the team policy variables
+(GITHUB_TEAM_ORGANIZATION_ID, GITHUB_BLOCKED_TEAM_IDS and
+GITHUB_BLOCKED_TEAM_NAME_RULES). Set them to the deployed values; without them
+that answer and the ones that depend on it are null.
+
 A transport error message can quote a URL, and membership URLs contain a login,
 so no exception text is ever printed.
 """
@@ -31,7 +36,12 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from scripts import github_jit_probe as base  # noqa: E402  # must follow the sys.path bootstrap
-from src.github_jit.team_policy import PINNED_TEAM_IDS, TeamFacts, block_reason  # noqa: E402
+from src.github_jit.team_policy import (  # noqa: E402
+    PINNED_TEAM_IDS,
+    TeamFacts,
+    block_reason,
+    team_policy_configured,
+)
 
 PAGE_SIZE = 100
 MAX_PAGES = 50  # a list still going after this many pages counts as unreadable
@@ -250,7 +260,7 @@ def run_probe(*, token: str, organization_id: str, organization_login: str) -> d
     if rows is not None:
         facts = _team_facts(rows)
         partial = _is_provably_partial(rows, members)
-        if facts is not None and not partial:
+        if facts is not None and not partial and team_policy_configured():
             requestable = {team_id for team_id in facts if block_reason(team_id, facts) is None}
             result["requestable_teams"] = len(requestable)
         result["teams_listed"] = len(rows)
@@ -315,6 +325,13 @@ def main(argv: list[str] | None = None) -> int:
         if not token:
             print("github_team_probe: no credential; set GITHUB_JIT_PROBE_TOKEN", file=sys.stderr)
             return 2
+        if not team_policy_configured():
+            print(
+                "github_team_probe: requestable teams cannot be worked out, because the team policy is unset "
+                "or unreadable. Set GITHUB_TEAM_ORGANIZATION_ID, GITHUB_BLOCKED_TEAM_IDS and "
+                "GITHUB_BLOCKED_TEAM_NAME_RULES ({} for no name rules) to the deployed values.",
+                file=sys.stderr,
+            )
         result = run_probe(
             token=token, organization_id=args.organization_id, organization_login=args.organization_login
         )
