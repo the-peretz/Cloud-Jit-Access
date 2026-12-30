@@ -4607,8 +4607,8 @@ resource "aws_cloudwatch_metric_alarm" "github_sync_teams_failed" {
 # `github_jit.sync.refused reason=...` (with `organization=<id>` once the
 # organization list has parsed) and records a STATUS row, then returns
 # normally -- so Lambda Errors never fires. A refusal means a misconfigured
-# organization, App or key (docs/github-jit-operations.md 8.5.5a). Same
-# github-sync log group as github_sync_partial_failure above.
+# organization, App or key. Same
+# constructed github-sync log group as github_sync_partial_failure above.
 resource "aws_cloudwatch_log_metric_filter" "github_sync_refused" {
   count = var.flag_github_jit_workers_enabled ? 1 : 0
 
