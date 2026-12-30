@@ -410,7 +410,7 @@ class TestPutAndDelete:
         from src.api.scim import store
 
         scim_id = client.post("/scim/v2/Users", json=JUMPCLOUD_CREATE_USER, headers=AUTH).json()["id"]
-        store.set_user_group_ids(scim_id, ["g-1", "g-2"])
+        store.set_user_group_ids(scim_id, ["g-1", "g-2"], expected=[])
         client.put(f"/scim/v2/Users/{scim_id}", json=dict(JUMPCLOUD_CREATE_USER, displayName="Dana L."), headers=AUTH)
         assert store.get_user(scim_id)["group_ids"] == ["g-1", "g-2"]
 

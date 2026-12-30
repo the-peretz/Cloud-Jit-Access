@@ -213,38 +213,39 @@ def _normalize_paging(start_index: int | None, count: int | None) -> tuple[int, 
 
 
 def _resolve_target_membership(current: list[str], ops) -> tuple[list[str], list[str]]:
-    """Turn parsed PatchOp intent into a concrete ``(to_add, to_remove)`` diff.
+    """Turn parsed PatchOp intent into ``(to_add, to_remove)``.
 
     ``ops.replaced is not None`` states ABSOLUTE membership, so it is applied
     first and then the post-replace adds/removes are layered on top (the parser
     already discarded anything staged BEFORE the replace). ``replaced == ()``
     therefore drops every current member -- see decision 2.
+
+    Every member the request names is returned, including an addition the group
+    already lists and a removal it does not: the member's own row may disagree.
+    A current member the request does not name is never re-added.
     """
-    if ops.replaced is None:
-        desired = list(current)
-    else:
-        desired = list(ops.replaced)
-
-    for member_id in ops.added:
-        if member_id not in desired:
-            desired.append(member_id)
-    removed_set = set(ops.removed)
-    desired = [member_id for member_id in desired if member_id not in removed_set]
-
-    to_add = [member_id for member_id in desired if member_id not in current]
-    to_remove = [member_id for member_id in current if member_id not in desired]
+    removed = set(ops.removed)
+    named = [*(ops.replaced or ()), *ops.added]
+    to_add = [member_id for member_id in dict.fromkeys(named) if member_id not in removed]
+    to_remove = list(dict.fromkeys(ops.removed))
+    if ops.replaced is not None:
+        to_remove += [member_id for member_id in current if member_id not in to_add and member_id not in removed]
     return to_add, to_remove
 
 
-def _apply_membership(group_id: str, to_add: list[str], to_remove: list[str], principal) -> list[str]:
-    """Apply the diff one store call per member, auditing what actually changed.
+def _apply_membership(group_id: str, to_add: list[str], to_remove: list[str], principal) -> bool:
+    """Apply the request one store call per member, auditing and de-provisioning what actually changed.
 
-    Returns the members that were genuinely removed -- the enqueue list. The
-    store returns ``False`` for a no-op (already a member / not a member), which
-    is what keeps the two idempotency contracts honest.
+    ``to_add`` and ``to_remove`` are what the request names, whether or not the
+    group row already agrees: the store completes a member's own row either way
+    and returns ``False`` only when both rows already did. True if anything changed.
+
+    Each removal is enqueued at once, so a failure on a later member cannot lose it.
     """
+    changed = False
     for member_id in to_add:
         if store.add_group_member(group_id, member_id):
+            changed = True
             _audit_membership(
                 "scim.group_member_added",
                 principal,
@@ -252,7 +253,6 @@ def _apply_membership(group_id: str, to_add: list[str], to_remove: list[str], pr
                 user_id=member_id,
             )
 
-    removed: list[str] = []
     for member_id in to_remove:
         if store.remove_group_member(group_id, member_id):
             _audit_membership(
@@ -261,8 +261,9 @@ def _apply_membership(group_id: str, to_add: list[str], to_remove: list[str], pr
                 group_id=group_id,
                 user_id=member_id,
             )
-            removed.append(member_id)
-    return removed
+            changed = True
+            _enqueue_membership_removed(member_id)
+    return changed
 
 
 @router.post("/scim/v2/Groups", status_code=201)
@@ -355,14 +356,10 @@ async def replace_group(scim_id: str, request: Request, principal=Depends(requir
         raise ScimError(404, "group not found")
 
     current = list(existing.get("member_ids") or [])
-    to_add = [member_id for member_id in desired if member_id not in current]
     to_remove = [member_id for member_id in current if member_id not in desired]
 
     _audit("scim.group_updated", principal, group_id=scim_id)
-    removed = _apply_membership(scim_id, to_add, to_remove, principal)
-
-    for member_id in removed:
-        _enqueue_membership_removed(member_id)
+    _apply_membership(scim_id, desired, to_remove, principal)
 
     refreshed = store.get_group(scim_id)
     if refreshed is None:
@@ -385,14 +382,10 @@ async def patch_group(scim_id: str, request: Request, principal=Depends(require_
     current = list(existing.get("member_ids") or [])
     to_add, to_remove = _resolve_target_membership(current, ops)
 
-    _require_known_users(to_add)
+    _require_known_users([member_id for member_id in to_add if member_id not in current])
 
-    if to_add or to_remove:
+    if _apply_membership(scim_id, to_add, to_remove, principal):
         _audit("scim.group_updated", principal, group_id=scim_id)
-    removed = _apply_membership(scim_id, to_add, to_remove, principal)
-
-    for member_id in removed:
-        _enqueue_membership_removed(member_id)
 
     refreshed = store.get_group(scim_id)
     if refreshed is None:

@@ -44,9 +44,12 @@ eligible. ``_write_group_member_ids`` and ``set_user_group_ids`` are kept as
 module-level functions precisely so the two crash tests can patch them by name
 and prove the order; do not inline them.
 
-Idempotency: ``add_group_member`` on an existing member and
-``remove_group_member`` on a non-member both return ``False`` and write
-nothing.
+Idempotency: ``add_group_member`` and ``remove_group_member`` return ``False``
+and write nothing only when BOTH rows already agree with the request. A row
+left behind by an interrupted change is completed by repeating the request.
+
+Every list write is conditional on the list that was read and retried on a
+conflict, so overlapping changes do not undo each other.
 
 **Unknown member ids are never admitted to ``member_ids``.** One rule, applied
 in all three admitting paths (``add_group_member``, ``create_group``'s seed
@@ -68,6 +71,8 @@ and testable.
 
 from __future__ import annotations
 
+import random
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -92,6 +97,19 @@ class DuplicateUserName(Exception):
     (the derived index is per-row, so neither duplicate inherits the other's
     groups). Revisit if a second IdP is ever pointed at this tenant.
     """
+
+
+class ConcurrentUpdate(RuntimeError):
+    """A row kept changing under us. Nothing is lost: the client's retry applies the request again."""
+
+
+#: Conditional-write attempts before giving up, and the backoff step between them.
+_WRITE_ATTEMPTS = 10
+_BACKOFF_SECONDS = 0.01
+
+
+def _back_off(attempt: int) -> None:
+    time.sleep(random.uniform(0, _BACKOFF_SECONDS * (attempt + 1)))
 
 
 def _now() -> str:
@@ -165,19 +183,57 @@ def _sorted_by_created_at(rows: list[dict]) -> list[dict]:
 # mutation, which is how the fail-closed ordering is proved.
 
 
-def set_user_group_ids(scim_id: str, group_ids: list[str]) -> None:
+def set_user_group_ids(scim_id: str, group_ids: list[str], *, expected: list[str] | None) -> bool:
     """Write the DERIVED ``group_ids`` index on one user row.
 
     The only legal writer of that attribute. ``replace_user`` deliberately
     refuses to touch it, because group membership is not a User-resource
-    attribute -- it is owned by the Group resource.
+    attribute -- it is owned by the Group resource. False if the list no longer
+    equals ``expected``.
     """
-    _scim_store_core.write_user_group_ids(scim_id, list(group_ids), _now())
+    return _scim_store_core.write_user_group_ids(scim_id, list(group_ids), _now(), expected=expected)
 
 
-def _write_group_member_ids(group_id: str, member_ids: list[str]) -> None:
-    """Write the AUTHORITATIVE ``member_ids`` list on one group row."""
-    _scim_store_core.write_group_member_ids(group_id, list(member_ids), _now())
+def _write_group_member_ids(group_id: str, member_ids: list[str], *, expected: list[str] | None) -> bool:
+    """Write the AUTHORITATIVE ``member_ids`` list on one group row, if it still equals ``expected``."""
+    return _scim_store_core.write_group_member_ids(group_id, list(member_ids), _now(), expected=expected)
+
+
+def _edit_user_groups(user_id: str, edit) -> bool:
+    """Apply ``edit`` to one user's ``group_ids``. True if the row changed."""
+    for attempt in range(_WRITE_ATTEMPTS):
+        user = _scim_store_core.get_user_record(user_id)
+        if user is None:
+            return False
+        stored = user.get("group_ids")
+        updated = edit(list(stored or []))
+        if updated == list(stored or []):
+            return False
+        if set_user_group_ids(user_id, updated, expected=stored):
+            return True
+        _back_off(attempt)
+    raise ConcurrentUpdate("user row kept changing")
+
+
+def _edit_group_members(group_id: str, edit) -> bool:
+    """Apply ``edit`` to one group's ``member_ids``. True if the row changed."""
+    for attempt in range(_WRITE_ATTEMPTS):
+        group = _scim_store_core.get_group_record(group_id)
+        if group is None:
+            return False
+        stored = group.get("member_ids")
+        updated = edit(list(stored or []))
+        if updated == list(stored or []):
+            return False
+        if _write_group_member_ids(group_id, updated, expected=stored):
+            return True
+        _back_off(attempt)
+    raise ConcurrentUpdate("group row kept changing")
+
+
+def _group_lists(group_id: str, user_id: str) -> bool:
+    group = _scim_store_core.get_group_record(group_id)
+    return group is not None and user_id in (group.get("member_ids") or [])
 
 
 def _delete_group_row(group_id: str) -> bool:
@@ -354,13 +410,7 @@ def delete_user(scim_id: str) -> bool:
         return False
 
     for group_id in list(existing.get("group_ids") or []):
-        group = _scim_store_core.get_group_record(group_id)
-        if group is None:
-            continue
-        members = list(group.get("member_ids") or [])
-        if scim_id in members:
-            members = [member for member in members if member != scim_id]
-            _write_group_member_ids(group_id, members)
+        _edit_group_members(group_id, lambda members: [member for member in members if member != scim_id])
 
     return _delete_user_row(scim_id)
 
@@ -467,81 +517,70 @@ def delete_group(scim_id: str) -> bool:
 # --- membership -------------------------------------------------------------
 
 
-def _add_group_to_user_index(user_id: str, group_id: str) -> None:
+def _add_group_to_user_index(user_id: str, group_id: str) -> bool:
     """Append ``group_id`` to one user's derived index, if not already there."""
-    user = _scim_store_core.get_user_record(user_id)
-    if user is None:
-        return
-    group_ids = list(user.get("group_ids") or [])
-    if group_id in group_ids:
-        return
-    group_ids.append(group_id)
-    set_user_group_ids(user_id, group_ids)
+    return _edit_user_groups(user_id, lambda ids: ids if group_id in ids else [*ids, group_id])
 
 
-def _remove_group_from_user_index(user_id: str, group_id: str) -> None:
+def _remove_group_from_user_index(user_id: str, group_id: str) -> bool:
     """Drop ``group_id`` from one user's derived index, if present."""
-    user = _scim_store_core.get_user_record(user_id)
-    if user is None:
-        return
-    group_ids = list(user.get("group_ids") or [])
-    if group_id not in group_ids:
-        return
-    set_user_group_ids(user_id, [existing for existing in group_ids if existing != group_id])
+    return _edit_user_groups(user_id, lambda ids: [existing for existing in ids if existing != group_id])
 
 
 def add_group_member(group_id: str, user_id: str) -> bool:
-    """Add ``user_id`` to ``group_id``. ``False`` (no writes) if already a
-    member, or if either resource is unknown.
+    """Add ``user_id`` to ``group_id``. ``True`` if either row changed; ``False``
+    if both already held it, or if either resource is unknown.
 
     **Group row FIRST, then the user row.** A crash between them leaves the
-    user not yet eligible -- fail-closed -- while the authoritative group row
-    already holds the truth a reconcile can repair from. Writing the user row
-    first would make a departed-mid-write user eligible against a group that
-    does not list them.
+    user not yet eligible -- fail-closed -- and a retry completes the user row,
+    also when the group already lists them. Writing the user row first would
+    make a departed-mid-write user eligible against a group that does not list
+    them.
+
+    The group is read again after the user row is written: a removal that ran
+    in between wins, so the user row is cleaned again.
 
     The unknown-user guard matters for the same reason: writing the group row
     for a phantom user would manufacture exactly the orphaned reference the
     delete ordering exists to prevent.
     """
-    group = get_group(group_id)
-    if group is None:
+    if get_group(group_id) is None:
         return False
     if _scim_store_core.get_user_record(user_id) is None:
         return False
 
-    members = list(group.get("member_ids") or [])
-    if user_id in members:
-        return False
-
-    members.append(user_id)
-    _write_group_member_ids(group_id, members)  # authoritative
-    _add_group_to_user_index(user_id, group_id)  # derived
-    return True
+    listed = _edit_group_members(  # authoritative
+        group_id, lambda members: members if user_id in members else [*members, user_id]
+    )
+    indexed = _add_group_to_user_index(user_id, group_id)  # derived
+    if (listed or indexed) and not _group_lists(group_id, user_id):
+        _remove_group_from_user_index(user_id, group_id)
+    return listed or indexed
 
 
 def remove_group_member(group_id: str, user_id: str) -> bool:
-    """Remove ``user_id`` from ``group_id``. ``False`` (no writes) if not a
-    member, or if the group is unknown.
+    """Remove ``user_id`` from ``group_id``. ``True`` if either row changed;
+    ``False`` if neither held it, or if the group is unknown.
 
     **User row FIRST, then the group row.** A crash between them leaves the
-    user already denied -- fail-closed -- while the group row still lists them,
-    so a reconcile can repair. Writing the group row first would leave a window
-    in which the derived index still says the removed user is eligible.
+    user already denied -- fail-closed -- while the group row still lists them.
+    The user row is cleaned also when the group does not list them, so a
+    repeated removal repairs it.
+
+    The user row is cleaned once more after the group write: an addition that
+    ran in between must not leave the user eligible through a group that does
+    not list them.
     """
-    group = get_group(group_id)
-    if group is None:
+    if get_group(group_id) is None:
         return False
 
-    members = list(group.get("member_ids") or [])
-    if user_id not in members:
-        return False
-
-    _remove_group_from_user_index(user_id, group_id)  # derived
-    _write_group_member_ids(  # authoritative
-        group_id, [member for member in members if member != user_id]
+    indexed = _remove_group_from_user_index(user_id, group_id)  # derived
+    listed = _edit_group_members(  # authoritative
+        group_id, lambda members: [member for member in members if member != user_id]
     )
-    return True
+    if not _group_lists(group_id, user_id):
+        indexed = _remove_group_from_user_index(user_id, group_id) or indexed
+    return listed or indexed
 
 
 def replace_group_members(scim_id: str, member_ids) -> dict | None:
@@ -574,7 +613,7 @@ def replace_group_members(scim_id: str, member_ids) -> dict | None:
     # _write_group_member_ids seam like every other authoritative write, so it
     # is the module's ONE writer of member_ids and the crash tests can reach
     # this path too.
-    _write_group_member_ids(scim_id, desired)
+    _edit_group_members(scim_id, lambda _members: desired)
 
     refreshed = get_group(scim_id)
     if refreshed is None:

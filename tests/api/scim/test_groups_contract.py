@@ -699,3 +699,30 @@ class TestWireLogging:
 
         records = [r for r in caplog.records if r.name == "src.api.scim.wirelog"]
         assert records == []
+
+
+class TestRepeatedRequestsRepairTheUserRow:
+    def test_removal_of_an_unlisted_member_cleans_the_row_and_deprovisions(self, client, stub_enqueue):
+        from src.api.scim import store
+
+        user_id = _make_user(client, "ann")
+        group_id = _make_group(client)
+        store.set_user_group_ids(user_id, [group_id], expected=[])
+
+        response = _patch(client, group_id, {"op": "remove", "path": f'members[value eq "{user_id}"]'})
+
+        assert response.status_code == 200
+        assert store.get_user(user_id)["group_ids"] == []
+        assert stub_enqueue.call_args.args[0] == user_id
+
+    def test_adding_a_listed_member_again_completes_the_row(self, client):
+        from src.api.scim import store
+
+        user_id = _make_user(client, "ann")
+        group_id = _make_group(client, members=[{"value": user_id}])
+        store.set_user_group_ids(user_id, [], expected=[group_id])
+
+        response = _patch(client, group_id, {"op": "add", "path": "members", "value": [{"value": user_id}]})
+
+        assert response.status_code == 200
+        assert store.get_user(user_id)["group_ids"] == [group_id]

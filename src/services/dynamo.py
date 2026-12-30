@@ -4662,14 +4662,25 @@ def update_scim_user_attributes(scim_id: str, attributes: dict) -> bool:
         raise
 
 
-def update_scim_user_group_ids(scim_id: str, group_ids: list, updated_at: str) -> bool:
-    """Overwrite the DERIVED group_ids index on one user row."""
+def _list_unchanged_condition(attribute: str, expected: Optional[list]) -> tuple[str, dict]:
+    """The condition that a list attribute still holds what the caller read (``None``: the row had none)."""
+    if expected is None:
+        return f"attribute_exists(scim_id) AND attribute_not_exists({attribute})", {}
+    return f"attribute_exists(scim_id) AND {attribute} = :expected", {":expected": expected}
+
+
+def update_scim_user_group_ids(scim_id: str, group_ids: list, updated_at: str, *, expected: Optional[list]) -> bool:
+    """Replace the DERIVED group_ids index on one user row, only if it still equals ``expected``.
+
+    False if the row is gone or the list changed since it was read.
+    """
+    condition, values = _list_unchanged_condition("group_ids", expected)
     try:
         _get_dynamodb().Table(get_table_name("scim_users")).update_item(
             Key={"scim_id": scim_id},
             UpdateExpression="SET group_ids = :g, updated_at = :now",
-            ConditionExpression="attribute_exists(scim_id)",
-            ExpressionAttributeValues={":g": group_ids, ":now": updated_at},
+            ConditionExpression=condition,
+            ExpressionAttributeValues={":g": group_ids, ":now": updated_at, **values},
         )
         return True
     except ClientError as error:
@@ -4778,14 +4789,18 @@ def batch_get_scim_group_ids(scim_ids) -> set[str]:
     return found
 
 
-def update_scim_group_member_ids(scim_id: str, member_ids: list, updated_at: str) -> bool:
-    """Overwrite the AUTHORITATIVE member_ids list on one group row."""
+def update_scim_group_member_ids(scim_id: str, member_ids: list, updated_at: str, *, expected: Optional[list]) -> bool:
+    """Replace the AUTHORITATIVE member_ids list on one group row, only if it still equals ``expected``.
+
+    False if the row is gone or the list changed since it was read.
+    """
+    condition, values = _list_unchanged_condition("member_ids", expected)
     try:
         _get_dynamodb().Table(get_table_name("scim_groups")).update_item(
             Key={"scim_id": scim_id},
             UpdateExpression="SET member_ids = :m, updated_at = :now",
-            ConditionExpression="attribute_exists(scim_id)",
-            ExpressionAttributeValues={":m": member_ids, ":now": updated_at},
+            ConditionExpression=condition,
+            ExpressionAttributeValues={":m": member_ids, ":now": updated_at, **values},
         )
         return True
     except ClientError as error:

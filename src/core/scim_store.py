@@ -64,9 +64,9 @@ def update_user_attributes(scim_id: str, attributes: dict) -> bool:
     return dynamo.update_scim_user_attributes(scim_id, attributes)
 
 
-def write_user_group_ids(scim_id: str, group_ids: list, updated_at: str) -> bool:
-    """Overwrite the derived ``group_ids`` index on one user row."""
-    return dynamo.update_scim_user_group_ids(scim_id, group_ids, updated_at)
+def write_user_group_ids(scim_id: str, group_ids: list, updated_at: str, *, expected: list | None) -> bool:
+    """Replace the derived ``group_ids`` index if it still equals ``expected``."""
+    return dynamo.update_scim_user_group_ids(scim_id, group_ids, updated_at, expected=expected)
 
 
 def delete_user_record(scim_id: str) -> bool:
@@ -97,9 +97,9 @@ def existing_group_ids(candidates) -> set[str]:
     return dynamo.batch_get_scim_group_ids(candidates)
 
 
-def write_group_member_ids(scim_id: str, member_ids: list, updated_at: str) -> bool:
-    """Overwrite the authoritative ``member_ids`` list on one group row."""
-    return dynamo.update_scim_group_member_ids(scim_id, member_ids, updated_at)
+def write_group_member_ids(scim_id: str, member_ids: list, updated_at: str, *, expected: list | None) -> bool:
+    """Replace the authoritative ``member_ids`` list if it still equals ``expected``."""
+    return dynamo.update_scim_group_member_ids(scim_id, member_ids, updated_at, expected=expected)
 
 
 def update_group_attributes(scim_id: str, attributes: dict) -> bool:

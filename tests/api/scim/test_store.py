@@ -12,6 +12,7 @@ backwards and a departed user stays eligible.
 import re
 from unittest.mock import MagicMock, patch
 
+import boto3
 import pytest
 
 from src.api.scim import store
@@ -777,3 +778,88 @@ class TestReplaceGroupMembers:
         group = store.create_group(display_name="data-team")
         replaced = store.replace_group_members(group["scim_id"], [three_users[0]["scim_id"]])
         assert replaced["updated_at"] >= group["updated_at"]
+
+
+def _run_once_before(monkeypatch, name, interfering):
+    """Run ``interfering`` once, between a change's read and its write through ``store.<name>``."""
+    real = getattr(store, name)
+    pending = [interfering]
+
+    def write(*args, **kwargs):
+        if pending:
+            pending.pop()()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store, name, write)
+
+
+class TestOverlappingMembershipChanges:
+    @pytest.fixture
+    def world(self, scim_tables):
+        ann = store.create_user(user_name="ann@acme.example", email="ann@acme.example")["scim_id"]
+        ben = store.create_user(user_name="ben@acme.example", email="ben@acme.example")["scim_id"]
+        admins = store.create_group(display_name="admins")["scim_id"]
+        readers = store.create_group(display_name="readers")["scim_id"]
+        return ann, ben, admins, readers
+
+    def test_an_add_does_not_restore_a_group_removed_meanwhile(self, world, monkeypatch):
+        ann, _, admins, readers = world
+        store.add_group_member(admins, ann)
+        _run_once_before(monkeypatch, "set_user_group_ids", lambda: store.remove_group_member(admins, ann))
+
+        store.add_group_member(readers, ann)
+
+        assert store.get_user(ann)["group_ids"] == [readers]
+        assert store.get_group(admins)["member_ids"] == []
+
+    def test_two_additions_to_one_group_both_stay_listed(self, world, monkeypatch):
+        ann, ben, admins, _ = world
+        _run_once_before(monkeypatch, "_write_group_member_ids", lambda: store.add_group_member(admins, ben))
+
+        store.add_group_member(admins, ann)
+
+        assert sorted(store.get_group(admins)["member_ids"]) == sorted([ann, ben])
+
+    def test_a_removal_between_the_two_writes_of_an_add_wins(self, world, monkeypatch):
+        ann, _, admins, _ = world
+        _run_once_before(monkeypatch, "set_user_group_ids", lambda: store.remove_group_member(admins, ann))
+
+        store.add_group_member(admins, ann)
+
+        assert store.get_group(admins)["member_ids"] == []
+        assert store.get_user(ann)["group_ids"] == []
+
+    def test_removal_cleans_a_user_row_the_group_does_not_list(self, world):
+        ann, _, admins, _ = world
+        store.set_user_group_ids(ann, [admins], expected=[])
+
+        assert store.remove_group_member(admins, ann) is True
+        assert store.get_user(ann)["group_ids"] == []
+
+    def test_a_repeated_add_completes_the_user_row(self, world):
+        ann, _, admins, _ = world
+        with patch.object(store, "set_user_group_ids", side_effect=RuntimeError("boom")):
+            with pytest.raises(RuntimeError):
+                store.add_group_member(admins, ann)
+
+        assert store.add_group_member(admins, ann) is True
+        assert store.get_user(ann)["group_ids"] == [admins]
+
+    def test_rows_without_the_list_attributes_still_work(self, world):
+        ann, _, admins, _ = world
+        boto3.resource("dynamodb", region_name="us-east-1").Table("CloudAccess-ScimUsers").update_item(
+            Key={"scim_id": ann}, UpdateExpression="REMOVE group_ids"
+        )
+        boto3.resource("dynamodb", region_name="us-east-1").Table("CloudAccess-ScimGroups").update_item(
+            Key={"scim_id": admins}, UpdateExpression="REMOVE member_ids"
+        )
+
+        assert store.add_group_member(admins, ann) is True
+        assert store.get_user(ann)["group_ids"] == [admins]
+        assert store.get_group(admins)["member_ids"] == [ann]
+
+    def test_a_row_that_keeps_changing_is_reported(self, world):
+        ann, _, admins, _ = world
+        with patch.object(store, "_write_group_member_ids", return_value=False):
+            with pytest.raises(store.ConcurrentUpdate):
+                store.add_group_member(admins, ann)
