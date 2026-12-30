@@ -491,6 +491,8 @@ class CleanupStatus:
 
     overdue_count: int
     last_sweep_at: datetime
+    #: Entitlements whose removal is stalled; admission reads this one.
+    stalled_count: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3059,7 +3061,7 @@ class EntitlementStore:
 
     # -- cleanup status (grant-admission backpressure) ----------------------
 
-    def publish_cleanup_status(self, *, overdue_count: int, now: datetime) -> None:
+    def publish_cleanup_status(self, *, overdue_count: int, now: datetime, stalled_count: int = 0) -> None:
         """Record what the latest sweep found, for admission to read.
 
         TASK 20. The sweep and the authority run in different processes, so
@@ -3077,6 +3079,7 @@ class EntitlementStore:
                 "pk": _CLEANUP_STATUS_PK,
                 "sk": _CLEANUP_STATUS_SK,
                 "overdue_count": overdue_count,
+                "stalled_count": stalled_count,
                 "last_sweep_at": _isoformat(now),
             }
         )
@@ -3097,6 +3100,8 @@ class EntitlementStore:
             return None
         return CleanupStatus(
             overdue_count=int(item["overdue_count"]),
+            # Absent on a row an earlier version wrote. The next sweep writes it.
+            stalled_count=int(item.get("stalled_count", 0)),
             last_sweep_at=_parse_datetime(item["last_sweep_at"]),
         )
 

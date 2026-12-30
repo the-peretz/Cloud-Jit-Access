@@ -58,7 +58,7 @@ Before rollback or teardown, reconcile pending actions, confirm removals and ret
 
 ## GitHub repository grants paused for cleanup
 
-An approved repository request that waits with `last_reason` `cleanup_behind` (log `github_jit.authority.cleanup_unhealthy`) means the five-minute reconciliation sweep reported unfinished or overdue removals, has not reported for ten minutes, or has not run yet after a first install. Removal keeps running. Check the sweep's `github_jit.reconcile.sweep_alert` and `pass_degraded` log lines, and clear what they name. The request is tried again every five minutes and expires 24 hours after approval; nobody needs to submit it again. A removal whose access is already gone is closed with [this runbook](../runbooks/github-jit-resolve.md). Team requests are not gated by this status.
+An approved repository request that waits with `last_reason` `cleanup_behind` (log `github_jit.authority.cleanup_unhealthy`) means the five-minute reconciliation sweep has not reported for ten minutes, has not run yet after a first install, or reported three or more stalled removals. A removal is stalled when it is more than 30 minutes late and is neither held for manual review nor being worked on. Fewer than three, or any number held for review, pause only new grants for their own person and repository. Removal keeps running. Check the sweep's `github_jit.reconcile.sweep_alert` and `pass_degraded` log lines, and clear what they name. The request is tried again every five minutes and expires 24 hours after approval; nobody needs to submit it again. A removal whose access is already gone is closed with [this runbook](../runbooks/github-jit-resolve.md). Team requests are not gated by this status.
 
 ## Share a reproducible issue
 

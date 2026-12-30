@@ -598,26 +598,145 @@ def test_a_clean_sweep_publishes_a_zero_backlog(entitlements, dynamodb):  # noqa
     assert status.last_sweep_at == NOW
 
 
-def test_admission_is_refused_while_cleanup_is_overdue(entitlements, dynamodb):  # noqa: F811
-    """SPEC SECTION 7: "suspend new writes when overdue revocations or rate
-    exhaustion threaten cleanup".
+def _overdue_grant(entitlements, repository, *, late_by, held_for_review=False):  # noqa: F811
+    """A landed grant whose removal is ``late_by`` past its deadline at ``NOW``."""
+    from src.github_jit.models import ManagedGrant, OperationLifecycleState
 
-    The reasoning is that a system which cannot reliably TAKE ACCESS BACK has
-    no business handing more out -- every new grant deepens a backlog it is
-    already failing to clear.
-    """
+    key = f"77/{repository}/4242"
+    granted_at, expires_at = NOW - timedelta(hours=8), NOW - late_by
+    begun = entitlements.begin_operation(
+        key,
+        operation_id=f"op_{repository}",
+        nonce=f"n-{repository}",
+        state=OperationLifecycleState.GRANT_PENDING,
+        now=granted_at,
+    ).operation
+    entitlements.reserve_expiry(
+        key,
+        grant_id=f"g-{repository}",
+        intent_id="intent-1",
+        organization_id="77",
+        granted_at=granted_at,
+        expires_at=expires_at,
+        authorization_generation=1,
+        expected_generation=begun.generation,
+        now=granted_at,
+    )
+    entitlements.mark_expiry_delivery_ready(
+        key,
+        grant_id=f"g-{repository}",
+        expires_at=expires_at,
+        schedule_name=f"s-{repository}",
+        schedule_arn=f"arn:aws:scheduler:us-east-1:123456789012:schedule/g/s-{repository}",
+        now=granted_at,
+    )
+    grant = ManagedGrant(f"g-{repository}", "write", granted_at, expires_at, False)
+    entitlements.record_active_grant(key, grant, expected_generation=begun.generation, now=granted_at)
+    if held_for_review:
+        removing = entitlements.begin_operation(
+            key,
+            operation_id=f"op_r{repository}",
+            nonce=f"revoke-g-{repository}",
+            state=OperationLifecycleState.REVOCATION_PENDING,
+            now=expires_at,
+        ).operation
+        entitlements.advance_generation(
+            key,
+            operation_id=removing.operation_id,
+            expected_generation=removing.generation,
+            state=OperationLifecycleState.REVOCATION_PENDING,
+            outcome=ProviderOutcome.NOT_ATTEMPTED,
+            now=expires_at,
+            manual_review=True,
+        )
+    return key
+
+
+_LATE = timedelta(minutes=31)
+
+
+@pytest.mark.parametrize(
+    "overdue, stalled",
+    [
+        pytest.param([_LATE, _LATE, _LATE], 3, id="three-late"),
+        pytest.param([_LATE, _LATE], 2, id="two-late"),
+        pytest.param([_LATE, _LATE, timedelta(minutes=29)], 2, id="one-not-late-enough"),
+    ],
+)
+def test_admission_stops_only_when_several_removals_are_stalled(entitlements, overdue, stalled):  # noqa: F811
     from src.github_jit.policy import PolicyBlocked
     from src.github_jit.reconcile import assert_cleanup_healthy
 
-    _overdue_reservation(entitlements)
+    for repository, late_by in enumerate(overdue, start=1):
+        _overdue_grant(entitlements, repository, late_by=late_by)
+
     _sweep(entitlements, _Recorder())
 
+    assert entitlements.read_cleanup_status().stalled_count == stalled
+    if stalled < 3:
+        assert_cleanup_healthy(entitlements, now=NOW)
+        return
     with pytest.raises(PolicyBlocked) as refusal:
         assert_cleanup_healthy(entitlements, now=NOW)
-    # THE REASON, not merely the exception type: a type-only assertion cannot
-    # tell which of the three refusals fired, so a stale-status bug would pass
-    # the overdue test.
     assert refusal.value.reason == "cleanup_overdue"
+
+
+def test_removals_held_for_review_do_not_stop_admission(entitlements):  # noqa: F811
+    for repository in (1, 2, 3):
+        _overdue_grant(entitlements, repository, late_by=_LATE, held_for_review=True)
+
+    _sweep(entitlements, _Recorder())
+
+    assert entitlements.read_cleanup_status().stalled_count == 0
+
+
+def test_refusal_pages_that_cannot_be_delivered_do_not_stop_admission(entitlements):  # noqa: F811
+    from src.github_jit.models import OperationLifecycleState
+
+    for repository in (1, 2, 3):
+        entitlements.begin_operation(
+            f"77/{repository}/4242",
+            operation_id=f"op_{repository}",
+            nonce=f"n-{repository}",
+            state=OperationLifecycleState.GRANT_PENDING,
+            now=NOW - timedelta(hours=2),
+            lease_owner="worker-a",
+            lease_expires_at=NOW - timedelta(hours=1),
+        )
+
+    def undeliverable(**_fields):
+        raise RuntimeError("down")
+
+    result = _sweep(entitlements, undeliverable)
+
+    assert result.errors == 3
+    assert entitlements.read_cleanup_status().stalled_count == 0
+
+
+def test_a_stalled_entitlement_still_refuses_its_own_grants(entitlements):  # noqa: F811
+    from src.github_jit.entitlement_store import ExpiredWorkUndrained
+    from src.github_jit.models import OperationLifecycleState
+    from src.github_jit.reconcile import assert_cleanup_healthy
+
+    key = _overdue_grant(entitlements, 1, late_by=_LATE)
+    _sweep(entitlements, _Recorder())
+    assert_cleanup_healthy(entitlements, now=NOW)
+
+    with pytest.raises(ExpiredWorkUndrained):
+        entitlements.begin_operation(
+            key, operation_id="op_new", nonce="new", state=OperationLifecycleState.GRANT_PENDING, now=NOW
+        )
+
+
+def test_a_status_row_without_a_stalled_count_does_not_stop_admission(entitlements):  # noqa: F811
+    from src.github_jit.reconcile import assert_cleanup_healthy
+
+    entitlements._table.put_item(
+        Item={"pk": "CLEANUP#status", "sk": "STATUS", "overdue_count": 5, "last_sweep_at": NOW.isoformat()}
+    )
+
+    assert entitlements.read_cleanup_status().stalled_count == 0
+    assert_cleanup_healthy(entitlements, now=NOW)
 
 
 def test_admission_is_allowed_when_cleanup_is_healthy(entitlements, dynamodb):  # noqa: F811

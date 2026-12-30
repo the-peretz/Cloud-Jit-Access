@@ -306,7 +306,11 @@ def reconcile_due_work(
         ),
     )
 
+    # Every entitlement this pass looked at that may hold a stalled removal.
+    candidates = set(seen)
     for item in entitlement_store.find_due(DueKind.EXPIRY, now=now - EXPIRY_SWEEP_GRACE):
+        if not item.reservation_pending:
+            candidates.add(item.entitlement_key)
         totals = _merge(
             totals,
             _reconcile_expiry(
@@ -337,6 +341,7 @@ def reconcile_due_work(
     try:
         entitlement_store.publish_cleanup_status(
             overdue_count=_backlog(totals),
+            stalled_count=_count_stalled(entitlement_store, keys=candidates, now=now),
             now=now,
         )
     except (EntitlementStoreError, ClientError) as error:
@@ -359,6 +364,52 @@ def _backlog(totals: SweepResult) -> int:
     return totals.errors + totals.enqueued
 
 
+def _count_stalled(entitlement_store: EntitlementStore, *, keys: set[str], now: datetime) -> int:
+    """How many of ``keys`` hold a stalled removal. An entitlement counts once."""
+    stalled = 0
+    for entitlement_key in keys:
+        try:
+            stalled += _is_stalled(entitlement_store, entitlement_key=entitlement_key, now=now)
+        except Exception as error:  # noqa: BLE001 - one unreadable row must not stop the publish
+            logger.error(
+                "github_jit.reconcile.stall_check_failed entitlement_key=%s error=%s",
+                entitlement_key,
+                type(error).__name__,
+            )
+    return stalled
+
+
+def _is_stalled(entitlement_store: EntitlementStore, *, entitlement_key: str, now: datetime) -> bool:
+    """Whether a removal is more than ``CLEANUP_STALL_AGE`` late with nothing
+    handling it: an unrevoked grant that far past its deadline, or a call of
+    unknown effect unchanged for that long.
+
+    Not counted: an entitlement held for manual review (an operator already
+    has it, and admission of its own grants is refused separately), one a
+    worker holds a live lease on, and a claim that never reached GitHub (such
+    as one whose operator page could not be delivered).
+    """
+    operation = entitlement_store.read_operation_for_action(entitlement_key)
+    if operation is None or operation.manual_review or _lease_live(operation, now):
+        return False
+    cutoff = now - CLEANUP_STALL_AGE
+    grants = entitlement_store.read_active_grants_for_action(entitlement_key)
+    if any(not grant.revoked and grant.expires_at < cutoff for grant in grants):
+        return True
+    return (
+        operation.state not in TERMINAL_STATES
+        and operation.outcome is ProviderOutcome.UNKNOWN
+        and operation.updated_at < cutoff
+    )
+
+
+#: How late a removal must be before it counts as stalled.
+CLEANUP_STALL_AGE = timedelta(minutes=30)
+
+#: How many stalled entitlements pause every new repository grant. Fewer pause
+#: only their own, through ``EntitlementStore._refuse_grant_admission``.
+CLEANUP_STALL_THRESHOLD = 3
+
 #: How long admission tolerates silence from the sweep before it stops
 #: trusting the published backlog. TWO INTERVALS: one missed run (a cold
 #: start, a throttle, a deploy) must not stop the feature, while a sweep that
@@ -367,7 +418,7 @@ CLEANUP_STATUS_MAX_AGE_SECONDS = 600
 
 
 def assert_cleanup_healthy(entitlement_store: EntitlementStore, *, now: datetime) -> None:
-    """Refuse new grants while cleanup is overdue, stalled or unknown.
+    """Refuse new grants while cleanup is widely stalled or unknown.
 
     THE ARGUMENT FOR THIS GATE, from design section 7: a system that cannot
     reliably TAKE ACCESS BACK has no business handing more out. Every grant
@@ -377,10 +428,10 @@ def assert_cleanup_healthy(entitlement_store: EntitlementStore, *, now: datetime
     THREE REFUSALS, deliberately distinct, because they need different
     operator responses:
 
-    * ``cleanup_overdue`` -- the sweep is running and reports work it could
-      not clear.
+    * ``cleanup_overdue`` -- the sweep is running and reports at least
+      ``CLEANUP_STALL_THRESHOLD`` stalled removals (see ``_is_stalled``).
     * ``cleanup_status_stale`` -- the sweep has stopped publishing. A stale
-      row reports a clean backlog forever, so trusting ``overdue_count``
+      row reports a clean backlog forever, so trusting ``stalled_count``
       alone would make a DEAD sweep look permanently healthy.
     * ``cleanup_status_unknown`` -- no sweep has ever published. Absent is not
       healthy; uncertainty denies (design section 7).
@@ -397,10 +448,10 @@ def assert_cleanup_healthy(entitlement_store: EntitlementStore, *, now: datetime
             "cleanup_status_stale",
             f"the reconciliation sweep last reported {int(age)}s ago; cleanup may have stopped",
         )
-    if status.overdue_count > 0:
+    if status.stalled_count >= CLEANUP_STALL_THRESHOLD:
         raise PolicyBlocked(
             "cleanup_overdue",
-            f"{status.overdue_count} cleanup item(s) are overdue; new grants are suspended until they clear",
+            f"{status.stalled_count} removals are stalled; new grants are suspended until they clear",
         )
 
 

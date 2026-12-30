@@ -237,8 +237,8 @@ def lambda_handler(event, context):
       6. dispatch window elapsed since approval -> cancel dispatch_expired + close.
       7. grant_enabled is off at runtime -> cancel granting_paused + close (Q7:
          expire, never burst on resume).
-      7c. a repository grant only: the cleanup sweep reports overdue removals,
-         has not reported for ten minutes or never has -> keep the request and
+      7c. a repository grant only: the cleanup sweep reports several stalled
+         removals, has not reported for ten minutes or never has -> keep the request and
          push_due(+5m, cleanup_behind). No attempt is counted; step 6 ends it.
          Team grants have their own sweep, which publishes no such status.
       8. attempts exhausted -> cancel dispatch_exhausted + close. Incremented

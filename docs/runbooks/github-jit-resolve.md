@@ -4,7 +4,7 @@ An expired or cancelled repository grant is closed only when GitHub proves the
 access is gone. Cleanup closes it itself when it restores the role, finds the
 role already restored, or finds that the person's GitHub account was deleted.
 Otherwise the grant stays "being removed", every sweep retries it, and new
-grants can be paused until it is closed.
+grants for that person and repository are refused until it is closed.
 
 Use this command when:
 

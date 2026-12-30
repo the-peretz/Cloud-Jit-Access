@@ -2520,20 +2520,20 @@ def _cleanup_store():
 
 
 @pytest.mark.parametrize(
-    "overdue, age",
-    [(1, timedelta(0)), (0, timedelta(minutes=11)), (None, None)],
-    ids=["overdue", "stale", "never_reported"],
+    "stalled, age",
+    [(3, timedelta(0)), (0, timedelta(minutes=11)), (None, None)],
+    ids=["stalled", "stale", "never_reported"],
 )
-def test_nothing_is_signed_while_cleanup_is_not_healthy(signing_env, overdue, age):
+def test_nothing_is_signed_while_cleanup_is_not_healthy(signing_env, stalled, age):
     from src.app_github_authority import lambda_handler
 
     store, inputs, mp, kms, key_id = signing_env
     cleanup = _cleanup_store()
-    if overdue is None:
+    if stalled is None:
         cleanup._table.delete_item(Key={"pk": "CLEANUP#status", "sk": "STATUS"})
         assert cleanup.read_cleanup_status() is None
     else:
-        cleanup.publish_cleanup_status(overdue_count=overdue, now=datetime.now(UTC) - age)
+        cleanup.publish_cleanup_status(overdue_count=stalled, stalled_count=stalled, now=datetime.now(UTC) - age)
     _create(store, inputs)
     _approve(store)
 
