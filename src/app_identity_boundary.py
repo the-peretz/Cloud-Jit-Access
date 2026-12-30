@@ -846,6 +846,11 @@ def handle_web_request(event: dict) -> dict:
     credential = web_ingress.classify_credential(authorization)
     route = web_ingress.normalize_route(path)
     identity_route = route == "/v1/identity" or route.startswith("/v1/identity/")
+    # A CORS preflight carries no credential and the browser needs it answered, so it is
+    # forwarded anonymously (credentials stripped, no assertion), as for the GitHub and
+    # console-role routes below.
+    if identity_route and web_ingress.request_method(event) == "OPTIONS":
+        return _forward_web(web_ingress.strip_credentials(event))
     if identity_route and credential != web_ingress.CREDENTIAL_HUMAN:
         return _error_response(403, "not_authorized", "Console administrator required.")
 
