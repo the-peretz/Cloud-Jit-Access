@@ -435,6 +435,62 @@ describe("RulesSection", () => {
     });
   });
 
+  describe("saving against the version the draft was based on", () => {
+    const newer = { ...RULESET, version: RULESET.version + 1 };
+    const firstSwitch = async () => {
+      const table = await screen.findByRole("table", { name: /access rules/i });
+      return within(within(table.querySelector("tbody") as HTMLElement).getAllByRole("row")[0]!).getByRole("switch");
+    };
+
+    /** A server that holds `stored` and refuses a PUT for any other version. */
+    function serve() {
+      const state = { stored: RULESET, versionsSent: [] as number[] };
+      server.use(
+        http.get(`${API_BASE}/v1/rules`, () => HttpResponse.json(state.stored)),
+        http.put(`${API_BASE}/v1/rules`, async ({ request }) => {
+          const { version } = (await request.json()) as { version: number };
+          state.versionsSent.push(version);
+          return version === state.stored.version
+            ? HttpResponse.json(state.stored)
+            : HttpResponse.json({ code: "conflict", message: "stale", request_id: "r" }, { status: 409 });
+        }),
+      );
+      return state;
+    }
+
+    it("keeps Save disabled after a conflict until the newer version is loaded", async () => {
+      const state = serve();
+      const user = userEvent.setup();
+      const { queryClient } = renderApp(<RulesSection />);
+      await user.click(await firstSwitch());
+      state.stored = newer;
+
+      await user.click(screen.getByRole("button", { name: /^save$/i }));
+      await screen.findByText(/someone else saved a newer version/i);
+      await waitFor(() => expect(queryClient.getQueryData(["rules"])).toEqual(newer));
+
+      expect(screen.getByRole("button", { name: /^save$/i })).toBeDisabled();
+      await user.click(screen.getByRole("button", { name: /reload/i }));
+      await user.click(await firstSwitch());
+      await user.click(screen.getByRole("button", { name: /^save$/i }));
+      await waitFor(() => expect(state.versionsSent).toEqual([RULESET.version, newer.version]));
+    });
+
+    it("sends the draft's own version after a background refetch", async () => {
+      const state = serve();
+      const user = userEvent.setup();
+      const { queryClient } = renderApp(<RulesSection />);
+      await user.click(await firstSwitch());
+      state.stored = newer;
+      await queryClient.invalidateQueries({ queryKey: ["rules"] });
+
+      await user.click(screen.getByRole("button", { name: /^save$/i }));
+
+      await screen.findByText(/someone else saved a newer version/i);
+      expect(state.versionsSent).toEqual([RULESET.version]);
+    });
+  });
+
   // --- Behavior 5: a 409 conflict renders an alert with a Reload button. -
   describe("behavior 5: version-conflict handling", () => {
     it("shows the conflict alert with a Reload button on a 409, and does not lose the edit until Reload", async () => {

@@ -26,7 +26,9 @@
 // back to `null` (letting the NEXT render reseed from the fresh
 // `query.data`) in exactly two places: after a SUCCESSFUL save, and when the
 // admin explicitly clicks Reload on the conflict alert. Both are admin-
-// initiated; a bare background refetch never touches it.
+// initiated; a bare background refetch never touches it. The draft keeps the
+// `version` it was seeded from, so Save never pairs old rules with a newer
+// version number.
 //
 // VERSION CONFLICT (409). `useSaveRuleset`'s mutation surfaces the server's
 // `ApiError` with `code: "conflict"` — checked via `instanceof ApiError`
@@ -92,10 +94,12 @@ export type { DraftRule };
 interface RulesetDraft {
   defaultAction: "allow" | "deny";
   rules: DraftRule[];
+  /** The fetched document this draft was seeded from: Save sends its `version`, `dirty` compares against it. */
+  base: Ruleset;
 }
 
 function draftFrom(loaded: Ruleset): RulesetDraft {
-  return { defaultAction: loaded.default_action, rules: loaded.rules.map(toDraftRule) };
+  return { defaultAction: loaded.default_action, rules: loaded.rules.map(toDraftRule), base: loaded };
 }
 
 /**
@@ -148,9 +152,9 @@ function ruleToWrite(rule: DraftRule): RuleWrite {
   return write;
 }
 
-function draftToWrite(draft: RulesetDraft, version: number) {
+function draftToWrite(draft: RulesetDraft) {
   return {
-    version,
+    version: draft.base.version,
     default_action: draft.defaultAction,
     rules: draft.rules.map(ruleToWrite),
   };
@@ -176,6 +180,9 @@ export function RulesSection({ readOnly = false }: { readOnly?: boolean } = {}) 
   // `null` = not yet seeded (or explicitly cleared for a reseed). See the
   // file header for exactly when this is allowed to move.
   const [draft, setDraft] = useState<RulesetDraft | null>(null);
+  // True from a Reload click until the refetch has landed: the draft must be
+  // seeded from the REFETCHED document, never from the stale cache entry.
+  const [reloading, setReloading] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<DraftRule | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DraftRule | null>(null);
@@ -198,15 +205,15 @@ export function RulesSection({ readOnly = false }: { readOnly?: boolean } = {}) 
   // Reading `draft === null` directly during render sidesteps that: it fires
   // exactly when the condition that matters is true, regardless of whether
   // `loaded` happens to be a new reference.
-  if (loaded && draft === null) {
+  if (loaded && draft === null && !reloading && !query.isFetching) {
     setDraft(draftFrom(loaded));
   }
 
   const isConflict = saveRuleset.isError && saveRuleset.error instanceof ApiError
     && saveRuleset.error.code === "conflict";
 
-  const dirty = draft !== null && loaded !== undefined
-    && JSON.stringify(draft) !== JSON.stringify(draftFrom(loaded));
+  const dirty = draft !== null
+    && JSON.stringify(draft) !== JSON.stringify(draftFrom(draft.base));
 
   function updateDraft(fn: (prev: RulesetDraft) => RulesetDraft) {
     setDraft((prev) => (prev ? fn(prev) : prev));
@@ -268,8 +275,8 @@ export function RulesSection({ readOnly = false }: { readOnly?: boolean } = {}) 
   }
 
   function handleSave() {
-    if (!draft || !loaded) return;
-    saveRuleset.mutate(draftToWrite(draft, loaded.version), {
+    if (!draft || isConflict) return;
+    saveRuleset.mutate(draftToWrite(draft), {
       // `onSettled`, guarded on `!error` — NOT `onSuccess`, and NOT an
       // unconditional clear either.
       //
@@ -314,7 +321,8 @@ export function RulesSection({ readOnly = false }: { readOnly?: boolean } = {}) 
     // conflict alert never goes away even after a fresh document loads.
     saveRuleset.reset();
     setDraft(null);
-    void query.refetch();
+    setReloading(true);
+    void query.refetch().finally(() => setReloading(false));
   }
 
   // Gates New rule AND every row's Edit button identically — see the file
@@ -411,7 +419,7 @@ export function RulesSection({ readOnly = false }: { readOnly?: boolean } = {}) 
           >
             New rule
           </Button>
-          <Button onClick={handleSave} disabled={!dirty || saveRuleset.isPending}>
+          <Button onClick={handleSave} disabled={!dirty || saveRuleset.isPending || isConflict}>
             {saveRuleset.isPending ? "Saving…" : "Save"}
           </Button>
         </div>
