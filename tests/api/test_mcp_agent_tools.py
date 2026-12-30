@@ -266,6 +266,7 @@ class TestRequestAgentAccess:
         assert result.structured_content["expires_at"] == "2026-08-26T18:00:00+00:00"
 
         mock_resolve.assert_called_once()
+        assert mock_resolve.call_args.kwargs["require_profile_address"] is True
         assert (
             mock_resolve.call_args.args[0] == "agent-owner@acme.example"
             or mock_resolve.call_args.kwargs.get("email") == "agent-owner@acme.example"

@@ -28,7 +28,7 @@ Example arguments for `request_access` after discovery confirms the role and dur
 }
 ```
 
-The service derives the requester from the authenticated identity. Console, API and MCP requests are filed only for the Slack account that carries that address. If a stored match no longer does, Slack is asked again, and the request is refused if the addresses still differ. Approval tools have separate authorization checks. An agent connector cannot use the human approval path to authorize its own work.
+The service derives the requester from the authenticated identity. Console, API, MCP and agent access requests are filed only for the Slack account that carries that address. If a stored match no longer does, Slack is asked again, and the request is refused if the addresses still differ. Approval tools have separate authorization checks. An agent connector cannot use the human approval path to authorize its own work.
 
 ## Request a scoped agent session
 

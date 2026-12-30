@@ -7,6 +7,8 @@ import pytest
 from moto import mock_aws
 
 from src.core import requests as core_requests
+from src.core import slack_identity
+from src.core.errors import PolicyViolation
 from src.models.request import AccessRequest
 from src.services import dynamo, submission_delivery
 
@@ -86,6 +88,24 @@ def test_an_address_that_still_differs_is_refused():
             submission_delivery._resolve_submission_snapshot(_slack(owner="U_OLD"), _provisional())
 
     assert refused.value.reason_code == "requester_address_mismatch"
+
+
+@pytest.mark.parametrize(
+    "stored, owner, expected",
+    [("U_OLD", "U_NEW", "U_NEW"), ("U_NEW", "U_NEW", "U_NEW"), ("U_OLD", "U_OLD", None)],
+    ids=["stale-match", "current-match", "still-differs"],
+)
+def test_a_caller_can_require_the_account_to_carry_the_address(stored, owner, expected):
+    with (
+        patch.object(slack_identity, "get_cached_slack_user_id", return_value=stored),
+        patch.object(slack_identity, "put_cached_slack_user_id"),
+    ):
+        if expected is None:
+            with pytest.raises(PolicyViolation):
+                slack_identity.resolve_slack_user_id(ADDRESS, client=_slack(owner), require_profile_address=True)
+        else:
+            resolved = slack_identity.resolve_slack_user_id(ADDRESS, client=_slack(owner), require_profile_address=True)
+            assert resolved == expected
 
 
 def test_initialization_moves_the_row_to_the_matched_account(monkeypatch):
