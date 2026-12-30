@@ -31,6 +31,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from src.api.oauth import consent
+from src.api.oauth.consent import DEFAULT_CLIENT_NAME
 from src.api.oauth.config import (
     canonical_resource_uri,
     get_api_base_url,
@@ -82,8 +83,6 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["oauth"])
 
-DEFAULT_CLIENT_NAME = "MCP client"
-
 
 def _oauth_error(error: str, description: str, status: int) -> JSONResponse:
     """RFC 6749 section 5.2 error envelope."""
@@ -120,8 +119,9 @@ async def register_client(request: Request):
 
     A registered client holds NO privilege: it cannot read anything, and a
     token still requires a real JumpCloud login by a real human (spec section
-    6) who first confirmed the client on the /oauth/authorize page. The row is rate-limited by source IP, capped in redirect-URI count, and
-    TTLs out after 90 days.
+    6) who first confirmed the client on the /oauth/authorize page. The row is
+    rate-limited by source IP, capped in redirect-URI count, and TTLs out after
+    90 days.
     """
     bucket = ip_bucket_key(_source_ip(request))
     try:

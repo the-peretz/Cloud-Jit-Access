@@ -146,6 +146,29 @@ class TestConfirmationPage:
         assert "&lt;img src=x onerror=a&gt;&quot;" in body
         assert "\u202e" not in body
 
+    @pytest.mark.parametrize("name", ["", "   ", "\u200b\u202e\u2066", " \u200b "])
+    def test_a_name_with_nothing_readable_is_shown_as_the_default(self, app, name):
+        assert '<p class="value">MCP client</p>' in _authorize(_register(name))["body"]
+
+    def test_serving_the_page_keeps_the_client_registration_alive(self, app):
+        client_id = _register()
+        store.touch_client(client_id, now=datetime.now(timezone.utc) - timedelta(days=30))
+        before = store.get_client(client_id)["ttl"]
+
+        _page(client_id)
+
+        assert store.get_client(client_id)["ttl"] - before >= timedelta(days=29).total_seconds()
+
+    def test_a_rate_limited_answer_is_refused_without_using_up_the_request(self, app):
+        confirmation_id, cookies = _page(_register())
+
+        with patch("src.api.routers.oauth.consume_oauth_token", return_value=False):
+            refused = _answer(confirmation_id, cookies)
+
+        assert refused["statusCode"] == 429
+        assert not _cookies(refused)
+        assert _answer(confirmation_id, cookies)["statusCode"] == 303
+
     def test_a_loopback_client_is_described_as_local(self, app):
         redirect = "http://127.0.0.1:5123/cb"
         body = _authorize(_register(redirect=redirect), redirect)["body"]

@@ -19,6 +19,9 @@ from fastapi.responses import HTMLResponse, Response
 from src.api.oauth.tokens import FLOW_TTL_SECONDS
 from src.api.oauth.validation import LOOPBACK_HOSTS
 
+#: The name shown for a client that did not give a readable one.
+DEFAULT_CLIENT_NAME = "MCP client"
+
 _STYLE = (
     "body{font-family:system-ui,sans-serif;margin:3rem auto;max-width:32rem;padding:0 1rem;line-height:1.5}"
     ".value{font-weight:600;overflow-wrap:anywhere;border:1px solid #888;border-radius:4px;padding:.5rem}"
@@ -94,7 +97,7 @@ def confirmation_page(*, client_name: str, redirect_host: str, confirmation_id: 
     local = " (an application on this computer)" if hostname.strip("[]") in LOOPBACK_HOSTS else ""
     body = (
         "<p>An application is asking to use your access. It calls itself:</p>"
-        f'<p class="value">{html.escape(_printable(client_name))}</p>'
+        f'<p class="value">{html.escape(_printable(client_name).strip() or DEFAULT_CLIENT_NAME)}</p>'
         f"<p>If you continue, the result of your sign-in is sent to{local}:</p>"
         f'<p class="value">{html.escape(redirect_host)}</p>'
         "<p>The application chose its own name. Continue only if you started this sign-in yourself "
