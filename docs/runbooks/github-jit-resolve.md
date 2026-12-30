@@ -11,7 +11,9 @@ Use this command when:
   had a standing role before the grant (`pre_write_state_drifted`), or
 - the repository was deleted or left the organization
   (`repository_unresolvable`, or `broker_...` reasons for that repository), or
-- the person's GitHub account was deleted (`identity_unresolvable`).
+- the person's GitHub account was deleted (`identity_unresolvable`), or
+- GitHub answered a grant with an invitation (`invitation_created` or
+  `invitation_unaddressable`).
 
 The operations channel is told once for each grant and reason. The
 `github_jit.revoke.cleanup_alert` log line is written on every attempt and
@@ -40,6 +42,17 @@ access to the repository again.
 
 It refuses while the live direct role is above the saved one. Remove that
 access in GitHub first.
+
+## A grant that became an invitation
+
+The invitation is cancelled when the grant runs, but the grant stays pending for
+review because the cancellation does not prove that no access exists. Until it is
+closed, new requests for that person and repository are refused.
+
+Run the command as above. It reads the repository's invitations and the live
+direct role, and refuses while an invitation for the person is listed or their
+role is above the saved one. Delete the invitation or remove the access in GitHub
+first.
 
 ## A repository that is gone
 
@@ -80,7 +93,7 @@ your ARN and reason on it. No other team case is handled here.
 | `reason_required` | `--reason` is empty. |
 | `invalid_entitlement_key` | The key is not three numeric ids. |
 | `entitlement_not_found` | Nothing is stored for the key. |
-| `no_pending_removal` | No removal is waiting on this entitlement. |
+| `no_pending_removal` | No removal or invitation is waiting on this entitlement. |
 | `operation_active` | A removal attempt is running. Retry in a few minutes. |
 | `resolution_pending` | A decision is already waiting for the sweep. |
 | `grant_active` | Another grant on the entitlement has not expired. |
@@ -90,6 +103,8 @@ your ARN and reason on it. No other team case is handled here.
 | `repository_still_present` | `--repository-gone` was given, but it is still there. |
 | `account_still_present` | `--account-gone` was given, but GitHub still shows the account. |
 | `account_gone_required` | A team key was given without `--account-gone`. |
+| `invitation_pending` | An invitation for the person is still listed. |
+| `invitations_unresolved` | The invitations could not all be read. |
 | `user_unresolved` | The GitHub account could not be read. |
 | `live_role_unresolved` | The live direct role could not be established. |
 | `access_still_present` | The live role is above the saved role. |

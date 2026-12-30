@@ -1230,6 +1230,13 @@ def _audit_token_issued(authority_store: AuthorityStore, *, intent_id: str, issu
         logger.warning("github_jit.grant.audit_failed exception_class=%s", type(error).__name__)
 
 
+#: The reasons an operation is left pending, for review, after GitHub answered
+#: with an invitation. ``scripts/github_jit_resolve.py`` can close these.
+INVITATION_CREATED = "invitation_created"
+INVITATION_UNADDRESSABLE = "invitation_unaddressable"
+INVITATION_REASONS = frozenset({INVITATION_CREATED, INVITATION_UNADDRESSABLE})
+
+
 def _handle_invitation(
     client: GitHubApiClient,
     *,
@@ -1263,7 +1270,7 @@ def _handle_invitation(
     cancelled automatically is an operator's problem, not a silent drop.
     """
     invitation_id = result.invitation_id
-    reason = "invitation_created" if invitation_id is not None else "invitation_unaddressable"
+    reason = INVITATION_CREATED if invitation_id is not None else INVITATION_UNADDRESSABLE
 
     _record_evidence(
         authority_store,

@@ -5,7 +5,8 @@
     python scripts/github_jit_resolve.py --key team/<org>/<team>/<user> --account-gone ...
 
 For a removal that cannot finish on its own: direct access removed by hand
-while a grant sat on top of a standing role, a repository that no longer exists
+while a grant sat on top of a standing role, a grant that GitHub answered with
+an invitation, a repository that no longer exists
 in the organization (``--repository-gone``), or an account that no longer
 exists (``--account-gone``, repository and team grants).
 
@@ -45,9 +46,12 @@ from src.github_jit.audit import VERIFY, ResolveReviewRefused, resolve_review  #
 from src.github_jit.client import CallOutcome, GitHubApiClient  # noqa: E402
 from src.github_jit.config import GitHubJitConfig  # noqa: E402
 from src.github_jit.entitlement_store import EntitlementStore, StoredOperation  # noqa: E402
+from src.github_jit.grant import INVITATION_REASONS  # noqa: E402
 from src.github_jit.models import DirectBaseline, ManagedGrant, OperationLifecycleState  # noqa: E402
 from src.github_jit.team_entitlement_store import TeamEntitlementStore, TeamStateConflict  # noqa: E402
 
+# Both go into a URL path.
+_PATH_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
 _TEAM_KEY = re.compile(r"team/([1-9][0-9]*)/[1-9][0-9]*/([1-9][0-9]*)")
 
 #: Every refusal the command can name. The runbook lists each one.
@@ -65,6 +69,8 @@ REFUSAL_REASONS = (
     "repository_still_present",
     "account_still_present",
     "account_gone_required",
+    "invitation_pending",
+    "invitations_unresolved",
     "user_unresolved",
     "live_role_unresolved",
     "access_still_present",
@@ -110,7 +116,12 @@ def build_plan(
     operation = store.read_operation_for_action(entitlement_key)
     if operation is None:
         raise ResolveRefused("entitlement_not_found")
-    if operation.state is not OperationLifecycleState.REVOCATION_PENDING:
+    invitation = (
+        operation.state is OperationLifecycleState.GRANT_PENDING
+        and operation.manual_review
+        and operation.resolution_reason in INVITATION_REASONS
+    )
+    if operation.state is not OperationLifecycleState.REVOCATION_PENDING and not invitation:
         raise ResolveRefused("no_pending_removal", operation.state.value)
     if operation.lease_expires_at is not None and operation.lease_expires_at > now:
         raise ResolveRefused("operation_active", "a removal attempt is running; retry in a few minutes")
@@ -118,7 +129,9 @@ def build_plan(
         raise ResolveRefused("resolution_pending", "wait for the next sweep")
     # The resolution ends every grant here, so none may still be running.
     grants = tuple(grant for grant in store.read_active_grants_for_action(entitlement_key) if not grant.revoked)
-    if any(grant.expires_at > now for grant in grants):
+    # An invitation leaves no grant row, and the sweep can close its operation
+    # only when there is none.
+    if any(invitation or grant.expires_at > now for grant in grants):
         raise ResolveRefused("grant_active", "another grant on this entitlement has not expired")
 
     if account_gone:
@@ -127,6 +140,8 @@ def build_plan(
         observed = _attest_repository_gone(lambda_client, entitlement_key, now=now, opener=opener)
     else:
         observed = _observe(store, lambda_client, entitlement_key, now=now, opener=opener)
+    if invitation and not repository_gone:
+        _require_no_invitation(lambda_client, entitlement_key, opener=opener)
 
     seen = {
         "key": entitlement_key,
@@ -204,6 +219,34 @@ def _observe(store, lambda_client, entitlement_key: str, *, now: datetime, opene
             f"live direct role: {observed.direct_role}, saved role: {saved or 'none'}",
         )
     return observed
+
+
+def _require_no_invitation(lambda_client, entitlement_key: str, *, opener) -> None:
+    """Refused unless the whole list of the repository's invitations was read
+    and none of them is for this user."""
+    organization_id, repository_id, user_id = entitlement_key.split("/")
+    client = _client(lambda_client, organization_id, opener=opener)
+    found = client.get_repository_by_id(repository_id=repository_id)
+    data = found.data if found.outcome is CallOutcome.SUCCESS and isinstance(found.data, dict) else {}
+    owner = data.get("owner")
+    login = owner.get("login") if isinstance(owner, dict) else None
+    name = data.get("name")
+    if (
+        str(data.get("id")) != repository_id
+        or not isinstance(owner, dict)
+        or str(owner.get("id")) != organization_id
+        or not all(isinstance(part, str) and _PATH_NAME.fullmatch(part) for part in (login, name))
+    ):
+        raise ResolveRefused("repository_unresolved", found.reason or "")
+    walk = client.list_paginated(path=f"/repos/{login}/{name}/invitations")
+    if walk.outcome is not CallOutcome.SUCCESS or not walk.complete:
+        raise ResolveRefused("invitations_unresolved")
+    invitees = [row.get("invitee") if isinstance(row, dict) else None for row in walk.items]
+    ids = [invitee.get("id") if isinstance(invitee, dict) else None for invitee in invitees]
+    if any(type(value) is not int for value in ids):
+        raise ResolveRefused("invitations_unresolved", "an invitation does not name its user")
+    if int(user_id) in ids:
+        raise ResolveRefused("invitation_pending")
 
 
 def _attest_repository_gone(lambda_client, entitlement_key: str, *, now: datetime, opener) -> DirectBaseline:
