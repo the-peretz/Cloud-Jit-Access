@@ -1192,6 +1192,10 @@ class GitHubApiClient:
 
     # -- internals ----------------------------------------------------------
 
+    def remaining_budget(self) -> float:
+        """Seconds left of the worker budget."""
+        return self._remaining(self._budget_deadline)
+
     def _new_deadline(self) -> float:
         """The absolute budget every call on this client shares, anchored at
         construction from the configured worker timeout -- never a literal
