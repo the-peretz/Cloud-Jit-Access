@@ -2393,10 +2393,16 @@ def mark_direct_assignment_checked(request_id: str, attempt_id: str) -> bool:
             Key={"request_id": request_id},
             UpdateExpression="SET direct_assignment_check = :attempt_id",
             ConditionExpression=(
-                "#status = :processing AND processing_attempt_id = :attempt_id AND direct_assignment_check = :required"
+                "#status = :processing AND processing_attempt_id = :attempt_id "
+                "AND direct_assignment_check IN (:required, :declined)"
             ),
             ExpressionAttributeNames={"#status": "status"},
-            ExpressionAttributeValues={":processing": "processing", ":attempt_id": attempt_id, ":required": "required"},
+            ExpressionAttributeValues={
+                ":processing": "processing",
+                ":attempt_id": attempt_id,
+                ":required": "required",
+                ":declined": "declined",
+            },
         )
     except ClientError as error:
         if _is_conditional_failure(error):
@@ -2405,14 +2411,17 @@ def mark_direct_assignment_checked(request_id: str, attempt_id: str) -> bool:
     return True
 
 
-def release_direct_assignment_check(request_id: str, attempt_id: str) -> None:
-    """Require the check again after ``attempt_id``, which passed it, definitely created nothing."""
+def release_direct_assignment_check(request_id: str, attempt_id: str, state: str) -> None:
+    """Require the check again after ``attempt_id``, which passed it, definitely created nothing.
+
+    ``state`` is ``declined`` after a create call, or the state the attempt started from when it made none.
+    """
     try:
         _get_dynamodb().Table(get_table_name("access_requests")).update_item(
             Key={"request_id": request_id},
-            UpdateExpression="SET direct_assignment_check = :required",
+            UpdateExpression="SET direct_assignment_check = :state",
             ConditionExpression="direct_assignment_check = :attempt_id",
-            ExpressionAttributeValues={":attempt_id": attempt_id, ":required": "required"},
+            ExpressionAttributeValues={":attempt_id": attempt_id, ":state": state},
         )
     except ClientError as error:
         if not _is_conditional_failure(error):

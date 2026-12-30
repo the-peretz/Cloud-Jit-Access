@@ -55,7 +55,7 @@ class AccessRequest:
     # for every non-sandbox request.
     sandbox_lease_id: Optional[str] = None
     grant_started_at: Optional[str] = None
-    # "required" or the attempt id that passed the check; see services.direct_assignment.
+    # "required", "declined" or the attempt id that passed the check; see services.direct_assignment.
     direct_assignment_check: Optional[str] = None
     # A queued retire/revoke met this row while its grant was still being made (core.sandbox.retire,
     # ruling R5-12). The intent is recorded here so convergence can finish it once the row settles; cleared

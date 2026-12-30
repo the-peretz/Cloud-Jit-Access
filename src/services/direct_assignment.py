@@ -4,7 +4,9 @@ AWS, GovCloud, Tencent and Alicloud keep one assignment per (user, account, perm
 grant that matched an existing assignment would remove that assignment. Before a request's first create call the
 assignment is looked up. The row's ``direct_assignment_check`` records how far that got:
 
-* ``required``: no create call that may have changed anything has been made for this request.
+* ``required``: no create call has been made for this request, so its expiry has nothing to remove.
+* ``declined``: a create call was made and definitely failed. The next attempt looks again, and the expiry
+  removes as usual.
 * an attempt id: that attempt passed the check and started the create. Later attempts do not look again,
   because what they would find can be this request's own assignment.
 
@@ -20,6 +22,8 @@ from src.services.dynamo import mark_direct_assignment_checked, release_direct_a
 logger = logging.getLogger(__name__)
 
 REQUIRED = "required"
+DECLINED = "declined"
+_UNCHECKED = (REQUIRED, DECLINED)
 ALREADY_ASSIGNED = (
     "This role is already assigned on this account outside this platform, so nothing was granted or changed. "
     "Ask the access team to remove the existing assignment if this access should be temporary."
@@ -45,7 +49,7 @@ def _may_have_granted(sibling) -> bool:
     check = getattr(sibling, "direct_assignment_check", None)
     if check is None:  # an earlier version's row, or one that has not reached the provider yet
         return sibling.status != "processing" or bool(sibling.grant_started_at)
-    return check != REQUIRED
+    return check not in _UNCHECKED
 
 
 def _held_by_this_platform(request, snapshot: dict) -> bool:
@@ -71,7 +75,8 @@ def _held_by_this_platform(request, snapshot: dict) -> bool:
 def guarded_assign(provider, request, provider_kwargs: dict) -> dict:
     """``provider.assign_role``, after the existing-assignment check when the row still requires it."""
     target = (request.user_email, request.account_id, request.permission)
-    if getattr(request, "direct_assignment_check", None) != REQUIRED:
+    state = getattr(request, "direct_assignment_check", None)
+    if state not in _UNCHECKED:
         return provider.assign_role(*target, **provider_kwargs)
 
     attempt_id = request.processing_attempt_id
@@ -98,7 +103,8 @@ def guarded_assign(provider, request, provider_kwargs: dict) -> dict:
             request.request_id,
             type(error).__name__,
         )
-        release_check(request.request_id, attempt_id)  # the mark may have been written before the error
+        # The mark may have been written before the error. No create call was made, so the state goes back.
+        release_check(request.request_id, attempt_id, state=state)
         return _refused(CHECK_FAILED)
     request.direct_assignment_check = attempt_id
 
@@ -108,13 +114,13 @@ def guarded_assign(provider, request, provider_kwargs: dict) -> dict:
     return result
 
 
-def release_check(request_id: str, attempt_id: str) -> None:
+def release_check(request_id: str, attempt_id: str, *, state: str = DECLINED) -> None:
     """A definite failure of the attempt that passed the check created nothing: look again next time.
 
     A no-op when an earlier attempt passed the check. Never raises; on an error the row keeps its mark.
     """
     try:
-        release_direct_assignment_check(request_id, attempt_id)
+        release_direct_assignment_check(request_id, attempt_id, state)
     except Exception as error:
         logger.warning(
             "direct_assignment.release_failed request_id=%s exception_class=%s", request_id, type(error).__name__

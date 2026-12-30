@@ -111,7 +111,25 @@ def test_a_definite_failure_requires_the_check_again(platform):
 
     direct_assignment.guarded_assign(provider, request, SNAPSHOT)
 
-    platform.release.assert_called_once_with(request.request_id, "attempt-1")
+    platform.release.assert_called_once_with(request.request_id, "attempt-1", direct_assignment.DECLINED)
+
+
+def test_a_declined_request_is_looked_up_again(platform):
+    provider = _provider()
+
+    result = direct_assignment.guarded_assign(provider, _request(check=direct_assignment.DECLINED), SNAPSHOT)
+
+    assert result["error"] == direct_assignment.ALREADY_ASSIGNED
+    provider.assign_role.assert_not_called()
+
+
+@pytest.mark.parametrize("check", [direct_assignment.REQUIRED, direct_assignment.DECLINED])
+def test_a_failed_check_leaves_the_state_as_it_was(platform, check):
+    platform.mark.side_effect = RuntimeError("write outcome unknown")
+
+    direct_assignment.guarded_assign(_provider(exists=False), _request(check=check), SNAPSHOT)
+
+    assert platform.release.call_args.args[2] == check
 
 
 def test_a_live_platform_grant_accounts_for_the_assignment(platform):
@@ -121,7 +139,10 @@ def test_a_live_platform_grant_accounts_for_the_assignment(platform):
     assert platform.coverage.call_args.kwargs["expires_at"] is None
 
 
-@pytest.mark.parametrize("check, accepted", [("attempt-x", True), (direct_assignment.REQUIRED, False)])
+@pytest.mark.parametrize(
+    "check, accepted",
+    [("attempt-x", True), (direct_assignment.REQUIRED, False), (direct_assignment.DECLINED, False)],
+)
 def test_an_in_progress_request_counts_only_once_it_reached_the_provider(platform, check, accepted):
     sibling = _request(check=check, status="grant_pending")
     platform.siblings.side_effect = lambda status, **_: ([sibling] if status == "grant_pending" else [], None)
@@ -234,6 +255,8 @@ def test_approving_an_already_assigned_role_fails_the_request_and_removes_the_sc
     [
         ("processing", direct_assignment.REQUIRED, False),
         ("failed", direct_assignment.REQUIRED, False),
+        ("processing", direct_assignment.DECLINED, True),
+        ("failed", direct_assignment.DECLINED, True),
         ("processing", "attempt-1", True),
         ("approved", direct_assignment.REQUIRED, True),
         ("processing", None, True),
@@ -297,10 +320,13 @@ def test_the_mark_moves_only_from_required_and_is_kept_by_later_attempts(monkeyp
         assert dynamo.mark_direct_assignment_checked("r", "a1") is False
         persist()
         assert mark() == "a1"
-        dynamo.release_direct_assignment_check("r", "another-attempt")
+        dynamo.release_direct_assignment_check("r", "another-attempt", "declined")
         assert mark() == "a1"
-        dynamo.release_direct_assignment_check("r", "a1")
-        assert mark() == "required"
+        direct_assignment.release_check("r", "a1")
+        assert mark() == "declined"
+        persist()
+        assert mark() == "declined"
+        assert dynamo.mark_direct_assignment_checked("r", "a1") is True
 
 
 @pytest.mark.parametrize("attempt", [None, 1], ids=["first-fire", "retry"])
