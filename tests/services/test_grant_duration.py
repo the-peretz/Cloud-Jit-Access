@@ -99,3 +99,17 @@ def test_approval_message_shows_the_duration(account, requested, expected):
 
     fields = [field["text"] for field in message["blocks"][1]["fields"]]
     assert f"*Duration:*\n{expected}" in fields
+
+
+@pytest.mark.parametrize(
+    "account,expected",
+    [
+        (_account(), "1 hour. Access also ends when the sandbox lease ends"),
+        (_account(time_limited=False), "Until the sandbox lease ends"),
+    ],
+)
+def test_approval_message_names_the_sandbox_lease_end(account, expected):
+    request = _request(requested=1)
+    request.sandbox_lease_id = "lease-1"
+    with patch("src.services.notifications._read_account", return_value=account):
+        assert notifications.format_grant_duration(request) == expected

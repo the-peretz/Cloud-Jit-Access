@@ -164,6 +164,15 @@ def _read_account(account_id: str) -> dict | None:
 
 def format_grant_duration(request: AccessRequest) -> str:
     """How long approving this request grants access for, for an approver to read."""
+    text = _role_grant_duration(request)
+    if not getattr(request, "sandbox_lease_id", None):
+        return text
+    if text == "No time limit":
+        return "Until the sandbox lease ends"
+    return f"{text}. Access also ends when the sandbox lease ends"
+
+
+def _role_grant_duration(request: AccessRequest) -> str:
     from src.services.revocation import effective_duration_hours, validate_role_policy
 
     chosen = None
