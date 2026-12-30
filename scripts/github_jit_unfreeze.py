@@ -52,7 +52,6 @@ from src.github_jit.entitlement_store import (  # noqa: E402
 )
 from src.github_jit.models import ROLE_ORDER, TERMINAL_STATES, DirectBaseline  # noqa: E402
 
-
 #: GitHub can apply a timed-out call after its operation finished, and
 #: ``updated_at`` is when the worker's run STARTED, so the 180-second
 #: quarantine alone is too short.
