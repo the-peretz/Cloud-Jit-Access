@@ -897,6 +897,8 @@ variable "github_actions" {
     branch       = string
     state_bucket = string
     lock_table   = string
+    # An account holds one GitHub OIDC provider. Name an existing one here; empty creates it.
+    oidc_provider_arn = optional(string, "")
   })
   default = null
   validation {
@@ -907,6 +909,13 @@ variable "github_actions" {
       can(regex("^[a-zA-Z0-9_.-]{3,255}$", var.github_actions.lock_table))
     )
     error_message = "Supply an exact owner/repo, branch, S3 state bucket and DynamoDB lock table."
+  }
+  validation {
+    condition = var.github_actions == null ? true : (
+      var.github_actions.oidc_provider_arn == "" ||
+      can(regex("^arn:aws:iam::${var.aws_account_id}:oidc-provider/token[.]actions[.]githubusercontent[.]com$", var.github_actions.oidc_provider_arn))
+    )
+    error_message = "oidc_provider_arn must be this account's token.actions.githubusercontent.com provider ARN."
   }
 }
 

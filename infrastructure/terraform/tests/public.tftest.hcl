@@ -248,3 +248,36 @@ run "reject_missing_team_policy" {
   }
   expect_failures = [var.github_team_organization_id, var.github_blocked_team_ids]
 }
+
+run "plan_role_reuses_an_existing_oidc_provider" {
+  command = plan
+  variables {
+    github_actions = {
+      repository        = "example/repository"
+      branch            = "main"
+      state_bucket      = "example-state"
+      lock_table        = "example-locks"
+      oidc_provider_arn = "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com"
+    }
+  }
+  assert {
+    condition     = length(aws_iam_openid_connect_provider.github) == 0 && jsondecode(aws_iam_role.cab_ci_plan[0].assume_role_policy).Statement[0].Principal.Federated == var.github_actions.oidc_provider_arn
+    error_message = "A supplied provider must be trusted and not created again."
+  }
+}
+
+run "plan_role_creates_the_oidc_provider_by_default" {
+  command = plan
+  variables {
+    github_actions = {
+      repository   = "example/repository"
+      branch       = "main"
+      state_bucket = "example-state"
+      lock_table   = "example-locks"
+    }
+  }
+  assert {
+    condition     = length(aws_iam_openid_connect_provider.github) == 1
+    error_message = "Without an existing provider the stack creates it."
+  }
+}

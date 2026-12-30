@@ -23,6 +23,9 @@ slack_workspace_id = "REPLACE_WITH_TEAM_ID"
 #   branch       = "main"
 #   state_bucket = "replace-with-your-state-bucket"
 #   lock_table   = "replace-with-your-lock-table"
+#   # Set if the account already has the GitHub OIDC provider, for example for
+#   # release roles. Leave unset if this stack created it, or it would be removed.
+#   # oidc_provider_arn = "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com"
 # }
 
 # GitHub JIT workers, request intake and grants default to disabled.

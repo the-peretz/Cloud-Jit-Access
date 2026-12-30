@@ -1,6 +1,6 @@
 # Optional plan access for an operator-controlled branch.
 resource "aws_iam_openid_connect_provider" "github" {
-  count          = var.github_actions == null ? 0 : 1
+  count          = try(var.github_actions.oidc_provider_arn == "", false) ? 1 : 0
   url            = "https://token.actions.githubusercontent.com"
   client_id_list = ["sts.amazonaws.com"]
   # `thumbprint_list` is Optional + Computed on this provider (verified
@@ -27,7 +27,7 @@ resource "aws_iam_role" "cab_ci_plan" {
     Version = "2012-10-17"
     Statement = [{
       Effect    = "Allow"
-      Principal = { Federated = aws_iam_openid_connect_provider.github[0].arn }
+      Principal = { Federated = try(aws_iam_openid_connect_provider.github[0].arn, var.github_actions.oidc_provider_arn) }
       Action    = "sts:AssumeRoleWithWebIdentity"
       Condition = {
         StringEquals = {
