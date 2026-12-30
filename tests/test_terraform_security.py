@@ -816,6 +816,22 @@ def test_slack_rest_api_is_regional_for_waf_attachment():
     assert 'types = ["REGIONAL"]' in api_tf
 
 
+def test_slack_ingress_common_rules_only_count_request_bodies():
+    """Slack echoes the whole form, with a free-text reason, in the request body."""
+    waf_tf = (TERRAFORM_DIR / "waf.tf").read_text()
+    common = waf_tf.split('name     = "aws-common-rules"', maxsplit=1)[1].split("visibility_config {", maxsplit=1)[0]
+    counted = re.findall(r'rule_action_override \{\s*name = "(\w+)"\s*action_to_use \{\s*count \{\}', common)
+    assert sorted(counted) == [
+        "CrossSiteScripting_BODY",
+        "EC2MetaDataSSRF_BODY",
+        "GenericLFI_BODY",
+        "GenericRFI_BODY",
+        "SizeRestrictions_BODY",
+    ]
+    # The group as a whole still blocks.
+    assert re.search(r"override_action \{\s*none \{\}", common)
+
+
 def test_slack_ingress_has_a_waf_with_rate_limit_and_managed_rules():
     waf_tf = (TERRAFORM_DIR / "waf.tf").read_text()
     assert 'resource "aws_wafv2_web_acl" "slack_ingress"' in waf_tf
@@ -860,9 +876,9 @@ def test_slack_ingress_has_a_waf_with_rate_limit_and_managed_rules():
         "visibility_config {", maxsplit=1
     )[0]
     assert re.search(r"priority = 3\b", common_rules_rule)
-    assert "override_action" in common_rules_rule
-    assert "none {}" in common_rules_rule
-    assert "count {}" not in common_rules_rule
+    # The group keeps its block actions; the named body overrides are pinned above.
+    assert re.search(r"override_action \{\s*none \{\}", common_rules_rule)
+    assert not re.search(r"override_action \{\s*count", common_rules_rule)
 
     # WAF logging REQUIRES the destination log group's NAME ATTRIBUTE to carry
     # this exact prefix -- AWS rejects the logging configuration with a

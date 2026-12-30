@@ -67,6 +67,13 @@ Follow [Slack setup](Slack-setup.md) to validate the exported manifest, check
 `/Prod/slack/events` case and confirm Event Subscriptions verification. Check
 the signing secret and timestamp validation. Keep signature checks enabled.
 
+## A Slack form fails and the application logs nothing
+
+The Slack endpoint's web ACL may have blocked the request before it reached the
+application. Check the blocked entries in the `aws-waf-logs-<project_name>` log
+group and note the rule that matched. Request body rules of the common rule set
+only count; other rules block.
+
 ## OIDC sign-in or SCIM sync fails
 
 Follow [Identity setup](Identity-setup.md). Compare the exact issuer, allowed
