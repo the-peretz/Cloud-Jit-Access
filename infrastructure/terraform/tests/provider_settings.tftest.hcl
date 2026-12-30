@@ -57,8 +57,8 @@ run "excluded_folders_must_be_folder_ids" {
 run "sandbox_requires_a_keep_list" {
   command = plan
   variables {
-    flag_sandbox_leases         = true
-    sandbox_work_queue_enabled  = true
+    flag_sandbox_leases        = true
+    sandbox_work_queue_enabled = true
   }
   expect_failures = [var.provider_settings]
 }
@@ -98,9 +98,9 @@ run "sandbox_and_folder_settings_are_accepted" {
   variables {
     provider_settings = {
       sandbox_keep_permission_set_arns = jsonencode(["arn:aws:sso:::permissionSet/ssoins-1111111111111111/ps-1111111111111111", { permission_set_arn = "arn:aws:sso:::permissionSet/ssoins-1111111111111111/ps-1111111111111111", principal_type = "GROUP", principal_id = "example" }])
-      sandbox_pool_roles      = jsonencode(["PowerUserAccess"])
-      sandbox_idle_check_mode = jsonencode("enforce")
-      gcp_excluded_folder_ids = jsonencode(["123", "folders/456"])
+      sandbox_pool_roles               = jsonencode(["PowerUserAccess"])
+      sandbox_idle_check_mode          = jsonencode("enforce")
+      gcp_excluded_folder_ids          = jsonencode(["123", "folders/456"])
     }
   }
 }
