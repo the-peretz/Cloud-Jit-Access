@@ -4629,6 +4629,31 @@ def test_a_refused_grants_reservation_stops_counting_once_it_falls_due(harness, 
     assert row["grant_id"] == grant_id_for(INTENT_ID), "the record of the reservation stays"
 
 
+def test_a_refused_requests_reservation_is_released_while_a_retry_is_active(harness):  # noqa: F811
+    """Four hours refused, then eight hours granted on the same entitlement."""
+    key = _refused_at_the_write(harness, "rejected")
+    retry = harness.authorize(harness.intent(intent_id="intent-2", duration_hours=8))
+    opener = RouteOpener(
+        {
+            _repo_route(): [_repo_payload(), _repo_payload()],
+            _put_route(): _json(204, {}),
+            f"GET /repos/{_ORG}/{REPO_NAME}/collaborators/{_LOGIN}/permission": _json(
+                200, {"permission": "write", "role_name": "write"}
+            ),
+        },
+        # The baseline is already stored, so there is no capture read.
+        graphql=[_saml_page(), _baseline_absent(), _collaborators_page([_direct_edge("write")])],
+    )
+    assert _run(harness, opener, token=retry).outcome == "active"
+    assert harness.entitlements.read_operation_for_action(key).state is OperationLifecycleState.ACTIVE
+
+    (result, alerts) = _sweep(harness.entitlements, now=_PAST_GRANT_DEADLINE)
+
+    assert (result.errors, result.enqueued, alerts) == (0, 0, [])
+    assert "due_at" not in harness.item(key, f"SCHEDULE#{grant_id_for(INTENT_ID)}")
+    assert "due_at" in harness.item(key, f"GRANT#{grant_id_for('intent-2')}")
+
+
 def test_a_reservation_beside_an_unresolved_call_stays_due(harness):  # noqa: F811
     harness.publish_snapshots()
     opener = RouteOpener(

@@ -1295,11 +1295,12 @@ def _release_dead_reservation(
 
     An entitlement runs one operation at a time, and a grant call whose effect
     is unknown stays unresolved until it is handed to removal, which writes the
-    grant row. So a finished operation with no unrevoked row for this grant
-    means no access from it remains to remove.
+    grant row. So an operation that is finished, or ACTIVE for another grant,
+    with no unrevoked row for this grant means no access from it remains to
+    remove.
     """
     operation = entitlement_store.read_operation_for_action(entitlement_key)
-    if operation is None or operation.state not in TERMINAL_STATES:
+    if operation is None or operation.state not in TERMINAL_STATES | {OperationLifecycleState.ACTIVE}:
         return False
     if operation.outcome is ProviderOutcome.UNKNOWN:
         return False
