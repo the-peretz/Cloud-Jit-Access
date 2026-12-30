@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 import boto3
 
 from src.core import sandbox_gate
-from src.core.errors import OffboardedSinceApproval
+from src.core.errors import FinalWriteUnavailable, OffboardedSinceApproval
 from src.core.errors import Transient
 from src.core.grant_coverage import find_covering_grant
 from src.core.lane_contract import LANE_DEFINITE_FAILURES
@@ -52,6 +52,7 @@ from src.services.grant_execution import (
 )
 from src.services.ops_notify import OPERATOR_MESSAGES as _OPERATOR_MESSAGES  # noqa: F401 -- re-export
 from src.services.ops_notify import _notify_ops  # noqa: F401 -- re-export; callers and tests patch it by this module's name today
+from src.services.ops_notify import alert_unrecorded_grant
 from src.services.ops_notify import notify_operators as notify_reconciliation_operators
 from src.services.providers import get_provider
 from src.services.scheduler import cancel_revocation_schedule, create_one_shot_schedule
@@ -436,6 +437,7 @@ def _transition_reconciled(
     email_unverified: bool = False,
     lane_member: str | None = None,
     denial_reason: str | None = None,
+    client=None,
 ) -> bool:
     transition_kwargs = {}
     if denial_reason is not None:
@@ -508,6 +510,8 @@ def _transition_reconciled(
                 )
             )
         )
+        if not proven and isinstance(error, FinalWriteUnavailable):
+            alert_unrecorded_grant(client, request.request_id)
         if not proven and target_status == "granted" and is_lane_provider(request.cloud_provider):
             raise LaneOutcomeUnknown("the OCI granted write could not be confirmed") from error
         return proven
@@ -1281,6 +1285,7 @@ def _reconcile_lane_result(request, result, client, *, claimed_generation: int, 
                 request,
                 "granted",
                 email_unverified=result.get("work_email_verified") is False,
+                client=client,
                 **({"lane_member": member} if isinstance(member, str) and member else {}),
             )
         except LaneOutcomeUnknown:
@@ -1676,7 +1681,7 @@ def handle_grant_reconciliation_event(
             presenter=_terminal_presenter(request, presenter_factory),
         )
     try:
-        transitioned = _transition_reconciled(request, target_status, clear_schedule=False)
+        transitioned = _transition_reconciled(request, target_status, clear_schedule=False, client=client)
     except OffboardedSinceApproval:
         return _end_offboarded_reconciliation(
             request, client, claimed_generation=claimed_generation, presenter_factory=presenter_factory

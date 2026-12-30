@@ -121,3 +121,10 @@ class VendRefused(Exception):
         self.code = code
         self.message = message or code
         super().__init__(self.message)
+
+
+class FinalWriteUnavailable(Transient):
+    """The write that records a grant kept conflicting or being throttled: access may be live but unrecorded."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, reason_code="final_write_unavailable")

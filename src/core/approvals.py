@@ -27,6 +27,7 @@ from src.core import grants as core_grants
 from src.core import processing_lease
 from src.core.flags import is_enabled
 from src.core.errors import (
+    FinalWriteUnavailable,
     InvalidState,
     NotFound,
     OffboardedSinceApproval,
@@ -79,6 +80,7 @@ from src.services.grant_reconciliation import (
     verification_enabled,
     verify_provider_assignment,
 )
+from src.services.ops_notify import alert_unrecorded_grant
 from src.services.notifications import render_superseded_notice, send_request_result, send_request_superseded
 from src.services.providers import get_provider
 from src.services.revocation import maybe_schedule_revocation, reschedule_revocation, validate_role_policy
@@ -740,6 +742,7 @@ def _reconcile_provider_transition(
     request=None,
     email_unverified: bool = False,
     lane_member: str | None = None,
+    client=None,
 ):
     transition_kwargs = {
         "attempt_id": attempt_id,
@@ -792,6 +795,8 @@ def _reconcile_provider_transition(
             and current.processing_attempt_id == attempt_id
             and (target_status != "grant_pending" or current.provider_operation_id == operation_id)
         )
+        if not transitioned and isinstance(error, FinalWriteUnavailable):
+            alert_unrecorded_grant(client, request_id)
         return transitioned, current
 
     if not transitioned:
@@ -1144,13 +1149,15 @@ def finalize_approval(
             )
         except OffboardedSinceApproval:
             raise
-        except Exception:
+        except Exception as error:
             current = get_access_request(request_id, consistent=True)
             approved = bool(
                 current is not None and current.status == "approved" and current.finalization_attempt_id == attempt_id
             )
             if approved:
                 request = current
+            elif isinstance(error, FinalWriteUnavailable):
+                alert_unrecorded_grant(client, request_id)
         if not approved:
             raise RuntimeError("approval finalization state changed")
     except OffboardedSinceApproval:
@@ -2284,6 +2291,7 @@ def approve(
             request=request,
             email_unverified=_email_unverified(result),
             lane_member=_lane_member(result),
+            client=client,
         )
     except OffboardedSinceApproval:
         _abandon_offboarded_approval(request_id, approver_id, client, presenter)

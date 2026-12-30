@@ -629,3 +629,25 @@ def test_an_earlier_offboarding_does_not_block_a_later_approval(e2e):
     _approve(e2e)
 
     assert _row(e2e).status == "approved"
+
+
+@pytest.mark.parametrize("failing_write", [0, 1], ids=["granted", "approved"])
+def test_a_final_write_that_keeps_conflicting_alerts_operators(e2e, monkeypatch, failing_write):
+    from src.core.errors import FinalWriteUnavailable
+    from src.services import lane_request_store
+
+    write, calls, alerts = lane_request_store._write_final, [], []
+
+    def contended(transaction):
+        calls.append(transaction)
+        if len(calls) > failing_write:
+            raise FinalWriteUnavailable("contended")
+        return write(transaction)
+
+    monkeypatch.setattr(lane_request_store, "_write_final", contended)
+    monkeypatch.setattr(approvals, "alert_unrecorded_grant", lambda client, request_id: alerts.append(request_id))
+    _expect_create(e2e["stubber"])
+    _approve(e2e)
+
+    assert alerts == [REQUEST_ID]
+    assert _row(e2e).status != "approved"

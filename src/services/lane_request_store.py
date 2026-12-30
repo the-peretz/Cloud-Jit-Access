@@ -20,6 +20,8 @@ a network fault) propagates: the write is ambiguous and must never be read as su
 
 from __future__ import annotations
 
+import random
+import time
 from datetime import datetime, timedelta, timezone
 
 import boto3
@@ -27,7 +29,7 @@ from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
 
 from src.config import get_table_name
-from src.core.errors import OffboardedSinceApproval
+from src.core.errors import FinalWriteUnavailable, OffboardedSinceApproval
 from src.core.lanes import lane_timing
 from src.core.oci import marker_key
 from src.models.request import AccessRequest
@@ -47,6 +49,12 @@ _MODE_STATUS = {MODE_CREATE: "processing", MODE_REENSURE: "grant_pending"}
 _MARKER_CONDITION = "attribute_not_exists(email) OR deprovisioned_at < :created_at"
 _NOT_ENDED = "attribute_not_exists(lane_end_requested_at)"
 _CONDITION_FAILED = "ConditionalCheckFailed"
+
+#: A final write which DynamoDB did not adjudicate is tried again: these say nothing about the condition.
+_CONTENDED_REASONS = frozenset({"TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"})
+_CONTENDED_ERRORS = frozenset({"ThrottlingException", "ProvisionedThroughputExceededException", "RequestLimitExceeded"})
+_FINAL_WRITE_ATTEMPTS = 5
+_FINAL_WRITE_BACKOFF_SECONDS = 0.05
 
 _client = None
 _serializer = TypeSerializer()
@@ -121,6 +129,30 @@ def is_condition_refusal(error: Exception) -> bool:
     return bool(codes) and _CONDITION_FAILED in codes and all(c in (_CONDITION_FAILED, "None", None) for c in codes)
 
 
+def _is_contention(error: ClientError) -> bool:
+    code = _error_code(error)
+    if code in _CONTENDED_ERRORS:
+        return True
+    if code != "TransactionCanceledException":
+        return False
+    codes = {reason.get("Code") for reason in error.response.get("CancellationReasons") or []}
+    return bool(codes & _CONTENDED_REASONS) and codes <= _CONTENDED_REASONS | {"None", None}
+
+
+def _write_final(transaction: list[dict]) -> None:
+    """``transact_write_items`` for a write that records a grant, with a bounded, jittered retry on contention."""
+    for attempt in range(_FINAL_WRITE_ATTEMPTS):
+        try:
+            _get_client().transact_write_items(TransactItems=transaction)
+            return
+        except ClientError as error:
+            if not _is_contention(error):
+                raise
+            if attempt == _FINAL_WRITE_ATTEMPTS - 1:
+                raise FinalWriteUnavailable("the grant could not be recorded") from error
+            time.sleep(random.uniform(0, _FINAL_WRITE_BACKOFF_SECONDS * 2**attempt))
+
+
 def _marker_item_refused(error: Exception) -> bool:
     """The marker ConditionCheck is always the second transact item, so its reason is index 1."""
     reasons = error.response.get("CancellationReasons") or []
@@ -182,7 +214,7 @@ def update_request_unless_offboarded(request_id: str, **update) -> bool:
     if started is not None and marker_key(row.user_email or ""):
         transaction.append(_marker_check(row.user_email, started))
     try:
-        _get_client().transact_write_items(TransactItems=transaction)
+        _write_final(transaction)
         return True
     except ClientError as error:
         if not is_condition_refusal(error):
@@ -318,7 +350,7 @@ def _transact_granted(
         values=values,
     )
     try:
-        _get_client().transact_write_items(TransactItems=[update, _marker_check(user_email, request_created_at)])
+        _write_final([update, _marker_check(user_email, request_created_at)])
         return True
     except ClientError as error:
         if is_condition_refusal(error):
