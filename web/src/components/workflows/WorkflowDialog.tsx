@@ -118,22 +118,50 @@ function rowsFromConditions(conditions: WorkflowConditions | undefined): Conditi
   return rows;
 }
 
-/** Fold the edited rows back into a WorkflowConditions map, dropping any row with no value entered yet (an admin mid-authoring a row that never gets filled must not submit a stray empty key). */
+/** Why the rows cannot be saved exactly as shown, naming the first offending row, or `null`. */
+function conditionRowsError(rows: ConditionRow[]): string | null {
+  const seen = new Set<ConditionType>();
+  for (const [index, row] of rows.entries()) {
+    const where = `Condition ${index + 1} (${CONDITION_TYPE_LABELS[row.type]})`;
+    if (seen.has(row.type)) {
+      return `${where}: this condition type is already used. Combine the two rows or remove one.`;
+    }
+    seen.add(row.type);
+    if (MEMBERSHIP_TYPES.has(row.type)) {
+      if (row.values.length === 0) return `${where}: choose at least one value, or remove the row.`;
+    } else if (row.boundValue.trim() === "") {
+      return `${where}: enter a number of hours, or remove the row.`;
+    } else if (!Number.isInteger(Number(row.boundValue)) || Number(row.boundValue) < 1) {
+      return `${where}: enter a whole number of hours, at least 1.`;
+    }
+  }
+  return null;
+}
+
+/** Fold rows that passed `conditionRowsError` into a WorkflowConditions map. */
 function conditionsFromRows(rows: ConditionRow[]): WorkflowConditions {
   const conditions: WorkflowConditions = {};
   for (const row of rows) {
     if (MEMBERSHIP_TYPES.has(row.type)) {
-      if (row.values.length > 0) {
-        (conditions as Record<string, string[]>)[row.type] = row.values;
-      }
-    } else if (row.boundValue.trim() !== "") {
-      const parsed = Number(row.boundValue);
-      if (Number.isInteger(parsed)) {
-        (conditions as Record<string, number>)[row.type] = parsed;
-      }
+      (conditions as Record<string, string[]>)[row.type] = row.values;
+    } else {
+      (conditions as Record<string, number>)[row.type] = Number(row.boundValue);
     }
   }
   return conditions;
+}
+
+/**
+ * The offered options plus any selected value that is no longer among them.
+ * A `<select multiple>` drops a selected value it has no option for on the
+ * next change, so an unlisted account or group has to stay rendered.
+ */
+function withUnlisted(options: { value: string; label: string }[], selected: string[]) {
+  const listed = new Set(options.map((o) => o.value));
+  return [
+    ...options,
+    ...selected.filter((v) => !listed.has(v)).map((v) => ({ value: v, label: `${v} (not currently listed)` })),
+  ];
 }
 
 /**
@@ -319,11 +347,12 @@ export function WorkflowDialog({
       return;
     }
 
-    const conditions = conditionsFromRows(rows);
-    if (Object.keys(conditions).length === 0) {
-      setValidationError("Add at least one condition. A rule with no conditions matches nothing to distinguish it.");
+    const rowError = conditionRowsError(rows);
+    if (rowError) {
+      setValidationError(rowError);
       return;
     }
+    const conditions = conditionsFromRows(rows);
 
     if (isNonNarrowing(conditions, providers)) {
       setPendingConfirm(conditions);
@@ -347,9 +376,6 @@ export function WorkflowDialog({
     setPendingConfirm(null);
     await performSubmit(conditions, action);
   }
-
-  /** Groups a stale reference on an edit-target may still name, unioned with the live directory — same shape RuleDialog uses. */
-  const groupOptions = groups;
 
   return (
     <div
@@ -433,7 +459,7 @@ export function WorkflowDialog({
                   providers={providers}
                   permissions={permissions}
                   accounts={accounts}
-                  groups={groupOptions}
+                  groups={groups}
                   disabled={isSubmitting}
                   onTypeChange={(type) => updateRowType(row.key, type)}
                   onValuesChange={(values) => updateRowValues(row.key, values)}
@@ -588,7 +614,11 @@ function ConditionRowEditor({
   // Already-picked accounts stay rendered even when the search excludes them:
   // this is a controlled <select multiple>, and an unrendered option would be
   // dropped from `values` by the next change event. See lib/accountSearch.ts.
-  const visibleAccounts = visibleAccountOptions(accounts, accountSearch, row.values);
+  const accountChoices = withUnlisted(
+    accounts.map((a) => ({ value: a.account_id, label: a.label })),
+    row.values,
+  ).map((o) => ({ account_id: o.value, label: o.label }));
+  const visibleAccounts = visibleAccountOptions(accountChoices, accountSearch, row.values);
 
   function multiSelectOnChange(e: React.ChangeEvent<HTMLSelectElement>) {
     onValuesChange(Array.from(e.target.selectedOptions).map((o) => o.value));
@@ -625,7 +655,7 @@ function ConditionRowEditor({
           id={valueId}
           label="Providers"
           values={row.values}
-          options={providers.map((p) => ({ value: p, label: p }))}
+          options={withUnlisted(providers.map((p) => ({ value: p, label: p })), row.values)}
           disabled={disabled}
           onChange={multiSelectOnChange}
         />
@@ -635,7 +665,7 @@ function ConditionRowEditor({
           id={valueId}
           label="Not providers"
           values={row.values}
-          options={providers.map((p) => ({ value: p, label: p }))}
+          options={withUnlisted(providers.map((p) => ({ value: p, label: p })), row.values)}
           disabled={disabled}
           onChange={multiSelectOnChange}
         />
@@ -645,7 +675,7 @@ function ConditionRowEditor({
           id={valueId}
           label="Permissions"
           values={row.values}
-          options={permissions.map((p) => ({ value: p, label: p }))}
+          options={withUnlisted(permissions.map((p) => ({ value: p, label: p })), row.values)}
           disabled={disabled}
           onChange={multiSelectOnChange}
         />
@@ -694,7 +724,10 @@ function ConditionRowEditor({
           // Offered by NAME, valued by scim_id -- the split useScimGroups
           // exists to make possible. A group with no display_name falls back
           // to its id, the only handle an admin has for it.
-          options={groups.map((g) => ({ value: g.scim_id, label: g.display_name ?? g.scim_id }))}
+          options={withUnlisted(
+            groups.map((g) => ({ value: g.scim_id, label: g.display_name ?? g.scim_id })),
+            row.values,
+          )}
           disabled={disabled}
           onChange={multiSelectOnChange}
         />
