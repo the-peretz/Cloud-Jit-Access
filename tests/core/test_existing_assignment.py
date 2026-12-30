@@ -301,3 +301,70 @@ def test_the_mark_moves_only_from_required_and_is_kept_by_later_attempts(monkeyp
         assert mark() == "a1"
         dynamo.release_direct_assignment_check("r", "a1")
         assert mark() == "required"
+
+
+@pytest.mark.parametrize("attempt", [None, 1], ids=["first-fire", "retry"])
+def test_expiry_removes_an_assignment_created_after_it_read_the_row(monkeypatch, attempt):
+    """A reclaimed attempt passes the check and creates between the expiry's read and its status write."""
+    import boto3
+    from moto import mock_aws
+
+    import src.app_revoke as revoke_module
+    from src.services import dynamo
+
+    monkeypatch.setenv("FLAG_REVOKE_EXPIRY_RETRY", "true")
+    with mock_aws():
+        resource = boto3.resource("dynamodb", region_name="us-east-1")
+        table = resource.create_table(
+            TableName="requests",
+            KeySchema=[{"AttributeName": "request_id", "KeyType": "HASH"}],
+            AttributeDefinitions=[{"AttributeName": "request_id", "AttributeType": "S"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        monkeypatch.setattr(dynamo, "_get_dynamodb", lambda: resource)
+        monkeypatch.setattr(dynamo, "get_table_name", lambda _name: "requests")
+        expires_at = "2026-07-14T08:00:00+00:00"
+        stored = _request(
+            request_id="req-x",
+            scheduler_name="revoke-req-x",
+            scheduler_arn="arn:aws:scheduler:us-east-1:1:schedule/g/revoke-req-x",
+            expires_at=expires_at,
+            **SNAPSHOT,
+        )
+        table.put_item(Item=stored.to_item())
+        live = []
+        provider = _provider(exists=False)
+        provider.assign_role.side_effect = lambda *a, **k: live.append(1) or {"status": "success", "success": True}
+        provider.revoke_role.side_effect = lambda *a, **k: live.clear() or {"success": True}
+
+        def create_during_expiry(*_args, **_kwargs):
+            if not provider.assign_role.called:
+                row = dynamo.get_access_request("req-x", consistent=True)
+                direct_assignment.guarded_assign(provider, row, dict(SNAPSHOT))
+
+        event = {
+            "request_id": "req-x",
+            "account_id": stored.account_id,
+            "user_email": stored.user_email,
+            "role_name": "Admin",
+            "cloud_provider": "tencent",
+            "schedule_name": "revoke-req-x",
+            "expires_at": expires_at,
+            **({"attempt": attempt} if attempt else {}),
+        }
+        with (
+            patch.object(revoke_module, "get_provider", return_value=provider),
+            patch.object(revoke_module, "_covering_grant", side_effect=create_during_expiry),
+            patch.object(revoke_module, "emit_access_ended"),
+            patch.object(revoke_module, "_get_slack_client"),
+            patch("src.core.grant_coverage.query_requests_by_status", return_value=([], None)),
+            patch.object(direct_assignment, "classify_coverage", return_value=Coverage("uncovered", None)),
+        ):
+            response = revoke_module.run_scheduled_expiry(event, None)
+        item = table.get_item(Key={"request_id": "req-x"})["Item"]
+
+    assert response == {"statusCode": 200, "body": "ok"}
+    assert item["status"] == "expired"
+    assert live == []
+    if attempt:
+        assert item["expiry_attempts"] == 1

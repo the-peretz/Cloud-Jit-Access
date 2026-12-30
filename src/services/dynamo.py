@@ -1277,7 +1277,9 @@ def expire_request_for_matching_schedule(
     *,
     schedule_name: str,
     expires_at: str,
+    require_direct_assignment_check: bool = False,
 ) -> bool:
+    """``require_direct_assignment_check``: expire only while no create call has been made for the request."""
     for field_name, value in (
         ("request_id", request_id),
         ("schedule_name", schedule_name),
@@ -1289,6 +1291,8 @@ def expire_request_for_matching_schedule(
         raise ValueError("schedule_name must not contain a path separator")
 
     now = _utc_now().isoformat()
+    unchecked_condition = " AND direct_assignment_check = :required" if require_direct_assignment_check else ""
+    unchecked_values = {":required": "required"} if require_direct_assignment_check else {}
     try:
         _get_dynamodb().Table(get_table_name("access_requests")).update_item(
             Key={"request_id": request_id},
@@ -1306,10 +1310,11 @@ def expire_request_for_matching_schedule(
             ConditionExpression=(
                 "#status IN (:approved, :processing, :granted, :finalizing) "
                 "AND expires_at = :expires_at "
-                "AND scheduler_name = :schedule_name"
+                "AND scheduler_name = :schedule_name" + unchecked_condition
             ),
             ExpressionAttributeNames={"#status": "status"},
             ExpressionAttributeValues={
+                **unchecked_values,
                 ":expired": "expired",
                 ":approved": "approved",
                 ":processing": "processing",
