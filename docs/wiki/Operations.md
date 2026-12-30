@@ -58,7 +58,7 @@ Before rollback or teardown, reconcile pending actions, confirm removals and ret
 
 ## GitHub repository grants paused for cleanup
 
-A repository request refused with "new grants are paused while earlier access is still being removed" means the five-minute reconciliation sweep reported unfinished or overdue removals, has not reported for ten minutes, or has not run yet after a first install. Removal keeps running. Check the sweep's `github_jit.reconcile.sweep_alert` and `pass_degraded` log lines, clear what they name, then ask the requester to submit again. Team requests are not gated by this status.
+A repository request refused with "new grants are paused while earlier access is still being removed" means the five-minute reconciliation sweep reported unfinished or overdue removals, has not reported for ten minutes, or has not run yet after a first install. Removal keeps running. Check the sweep's `github_jit.reconcile.sweep_alert` and `pass_degraded` log lines, clear what they name, then ask the requester to submit again. A removal whose access is already gone is closed with [this runbook](../runbooks/github-jit-resolve.md). Team requests are not gated by this status.
 
 ## Share a reproducible issue
 
@@ -68,4 +68,4 @@ Include the release revision, provider type, sanitized steps and expected result
 
 * Check [alert delivery and weekly canary](../runbooks/alert-delivery.md) and [sync failures and credentials](../runbooks/provider-sync.md).
 * Investigate [expiry and async failures](../runbooks/expiry-backstop.md) and [access drift](../runbooks/access-drift.md) before closing a grant.
-* For GitHub inspect [snapshot retention](../runbooks/github-catalog-retention.md) and follow [repository unfreeze](../runbooks/github-jit-unfreeze.md) only after reconciling the direct role.
+* For GitHub inspect [snapshot retention](../runbooks/github-catalog-retention.md) and follow [repository unfreeze](../runbooks/github-jit-unfreeze.md) only after reconciling the direct role. Close a grant whose access is already gone with [resolve](../runbooks/github-jit-resolve.md).

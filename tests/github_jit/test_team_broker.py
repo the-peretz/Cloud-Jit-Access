@@ -1418,3 +1418,21 @@ def test_removal_works_without_block_list(world, monkeypatch):
     key = world.removing()
     monkeypatch.setattr(team_policy, "PINNED_TEAM_IDS", {})
     assert world.revoke().remove(key, GRANT_ID) == answer("removed")
+
+
+@pytest.mark.parametrize(
+    ("direct", "others", "expected"),
+    [
+        pytest.param({7}, set(), answer("absent"), id="others-listed"),
+        pytest.param(set(), {7}, answer("absent"), id="child-team-members-listed"),
+        pytest.param({7, USER}, set(), answer("unknown", "github_unavailable"), id="still-listed"),
+        pytest.param(set(), set(), answer("unknown", "github_unavailable"), id="nobody-listed"),
+    ],
+)
+def test_a_deleted_account_ends_only_when_the_member_list_lacks_it(world, direct, others, expected):
+    key = world.removing()
+    world.github.override["user"] = http_error(404)
+    world.github.direct, world.github.others = {int(i) for i in direct}, others
+
+    assert world.revoke().remove(key, GRANT_ID) == expected
+    assert world.github.writes() == []
