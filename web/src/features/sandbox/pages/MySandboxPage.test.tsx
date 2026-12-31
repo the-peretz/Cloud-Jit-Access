@@ -124,6 +124,7 @@ describe("a sandbox being prepared", () => {
           teams: ["Team-RnD"],
           terms: SANDBOX_TERMS,
           accepting: true,
+          default_role: null,
         };
         return HttpResponse.json(body);
       }),
@@ -193,6 +194,34 @@ describe("an active sandbox", () => {
       expect(within(dialog).getByLabelText("Account")).toHaveValue(ACTIVE.account_id),
     );
     await waitFor(() => expect(within(dialog).getByLabelText("Role")).toHaveValue("DevAdminAccess"));
+  });
+
+  it("preselects the role the server names, whatever it is called", async () => {
+    server.use(
+      http.get(`${API_BASE}/v1/roles`, () =>
+        HttpResponse.json({
+          items: [
+            { name: "ViewOnlyAccess", provider: "aws", time_limited: false, duration_hours: null },
+            { name: "PowerUserAccess", provider: "aws", time_limited: true, duration_hours: 8 },
+          ],
+          next_token: null,
+        }),
+      ),
+      http.get(`${API_BASE}/v1/sandbox/leases/mine`, () =>
+        HttpResponse.json({
+          lease: ACTIVE,
+          teams: [],
+          terms: SANDBOX_TERMS,
+          accepting: true,
+          default_role: "PowerUserAccess",
+        }),
+      ),
+    );
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Request access" }));
+    const dialog = await screen.findByRole("dialog", { name: "New request" });
+    await waitFor(() => expect(within(dialog).getByLabelText("Role")).toHaveValue("PowerUserAccess"));
   });
 
   it("has exactly one primary button: Request access", async () => {

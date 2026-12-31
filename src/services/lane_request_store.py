@@ -20,6 +20,8 @@ a network fault) propagates: the write is ambiguous and must never be read as su
 
 from __future__ import annotations
 
+import random
+import time
 from datetime import datetime, timedelta, timezone
 
 import boto3
@@ -27,6 +29,7 @@ from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
 
 from src.config import get_table_name
+from src.core.errors import FinalWriteUnavailable, OffboardedSinceApproval
 from src.core.lanes import lane_timing
 from src.core.oci import marker_key
 from src.models.request import AccessRequest
@@ -46,6 +49,12 @@ _MODE_STATUS = {MODE_CREATE: "processing", MODE_REENSURE: "grant_pending"}
 _MARKER_CONDITION = "attribute_not_exists(email) OR deprovisioned_at < :created_at"
 _NOT_ENDED = "attribute_not_exists(lane_end_requested_at)"
 _CONDITION_FAILED = "ConditionalCheckFailed"
+
+#: A final write which DynamoDB did not adjudicate is tried again: these say nothing about the condition.
+_CONTENDED_REASONS = frozenset({"TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded"})
+_CONTENDED_ERRORS = frozenset({"ThrottlingException", "ProvisionedThroughputExceededException", "RequestLimitExceeded"})
+_FINAL_WRITE_ATTEMPTS = 5
+_FINAL_WRITE_BACKOFF_SECONDS = 0.05
 
 _client = None
 _serializer = TypeSerializer()
@@ -120,6 +129,30 @@ def is_condition_refusal(error: Exception) -> bool:
     return bool(codes) and _CONDITION_FAILED in codes and all(c in (_CONDITION_FAILED, "None", None) for c in codes)
 
 
+def _is_contention(error: ClientError) -> bool:
+    code = _error_code(error)
+    if code in _CONTENDED_ERRORS:
+        return True
+    if code != "TransactionCanceledException":
+        return False
+    codes = {reason.get("Code") for reason in error.response.get("CancellationReasons") or []}
+    return bool(codes & _CONTENDED_REASONS) and codes <= _CONTENDED_REASONS | {"None", None}
+
+
+def _write_final(transaction: list[dict]) -> None:
+    """``transact_write_items`` for a write that records a grant, with a bounded, jittered retry on contention."""
+    for attempt in range(_FINAL_WRITE_ATTEMPTS):
+        try:
+            _get_client().transact_write_items(TransactItems=transaction)
+            return
+        except ClientError as error:
+            if not _is_contention(error):
+                raise
+            if attempt == _FINAL_WRITE_ATTEMPTS - 1:
+                raise FinalWriteUnavailable("the grant could not be recorded") from error
+            time.sleep(random.uniform(0, _FINAL_WRITE_BACKOFF_SECONDS * 2**attempt))
+
+
 def _marker_item_refused(error: Exception) -> bool:
     """The marker ConditionCheck is always the second transact item, so its reason is index 1."""
     reasons = error.response.get("CancellationReasons") or []
@@ -152,6 +185,44 @@ def _marker_check(user_email: str, request_created_at: str) -> dict:
             "ExpressionAttributeValues": _wire({":created_at": request_created_at}),
         }
     }
+
+
+def update_request_unless_offboarded(request_id: str, **update) -> bool:
+    """``UpdateItem`` on one request row, refused when its requester was offboarded after the approval started.
+
+    ``services.grant_writes`` builds the write. ``update`` holds ``update_item``'s expression arguments. False when the row's own condition fails. Raises
+    :class:`OffboardedSinceApproval` when only the de-provision marker refuses. The current approval attempt
+    started at ``approval_started_at``; a row without it uses ``grant_started_at``, then ``created_at``.
+    """
+    row = dynamo.get_access_request(request_id, consistent=True)
+    if row is None:
+        return False
+    started = None
+    for value in (row.approval_started_at, row.grant_started_at, row.created_at):
+        try:
+            started = _utc_isoformat(value, "approval start")
+            break
+        except ValueError:
+            continue
+    item = {
+        "TableName": get_table_name("access_requests"),
+        "Key": _request_key(request_id),
+        **update,
+        "ExpressionAttributeValues": _wire(update["ExpressionAttributeValues"]),
+    }
+    transaction = [{"Update": item}]
+    if started is not None and marker_key(row.user_email or ""):
+        transaction.append(_marker_check(row.user_email, started))
+    try:
+        _write_final(transaction)
+        return True
+    except ClientError as error:
+        if not is_condition_refusal(error):
+            raise
+        reasons = error.response.get("CancellationReasons") or []
+        if _marker_item_refused(error) and reasons[0].get("Code") != _CONDITION_FAILED:
+            raise OffboardedSinceApproval(f"{request_id}: the requester was offboarded") from error
+        return False
 
 
 def classify_stamp_refusal(
@@ -279,7 +350,7 @@ def _transact_granted(
         values=values,
     )
     try:
-        _get_client().transact_write_items(TransactItems=[update, _marker_check(user_email, request_created_at)])
+        _write_final([update, _marker_check(user_email, request_created_at)])
         return True
     except ClientError as error:
         if is_condition_refusal(error):
@@ -513,16 +584,28 @@ def adopt_lapsed_lane_row(request: AccessRequest, *, operation_id: str, stale_be
         raise
 
 
-def put_deprovision_marker(email: str, *, deprovisioned_at: str) -> None:
+def put_deprovision_marker(email: str, *, deprovisioned_at: str, only_forward: bool = False) -> None:
     """Overwriting PutItem of the de-provision marker, keyed by the casefolded email.
 
     ``deprovisioned_at`` is normalised to a UTC ``+00:00`` isoformat: the stamp and transition compare it with the
-    request's ``created_at`` as a string, so an offset or ``Z`` form would silently mis-order.
+    request's ``created_at`` as a string, so an offset or ``Z`` form would silently mis-order. With
+    ``only_forward`` (a marker dated in the past) a later marker is kept.
     """
     _require_text(email=email, deprovisioned_at=deprovisioned_at)
     key = marker_key(email)
     if not key:
         raise ValueError("email must not be blank")
-    dynamo._get_dynamodb().Table(get_table_name("deprovision_markers")).put_item(
-        Item={"email": key, "deprovisioned_at": _utc_isoformat(deprovisioned_at, "deprovisioned_at")}
-    )
+    at = _utc_isoformat(deprovisioned_at, "deprovisioned_at")
+    condition = {}
+    if only_forward:
+        condition = {
+            "ConditionExpression": "attribute_not_exists(email) OR deprovisioned_at < :at",
+            "ExpressionAttributeValues": {":at": at},
+        }
+    try:
+        dynamo._get_dynamodb().Table(get_table_name("deprovision_markers")).put_item(
+            Item={"email": key, "deprovisioned_at": at}, **condition
+        )
+    except ClientError as error:
+        if _error_code(error) != "ConditionalCheckFailedException":
+            raise

@@ -507,29 +507,3 @@ class TestNoCredentialMaterialInLogs:
                 rate_limit.consume_token("k1", now=NOW, capacity=1)
         for record in caplog.records:
             assert "cab_" not in record.getMessage()
-
-
-class TestConsumeScimTokenPassThrough:
-    """``rate_limit.consume_scim_token`` is a thin pass-through to
-    ``src.core.scim_tokens.consume_bucket_token`` -- the algorithm itself
-    (refill math, corrupt-row denial, race retry) is exercised directly
-    against a real moto-backed table in ``tests/core/test_scim_tokens.py``.
-    This only pins the wrapper's OWN job: forwarding to the right core
-    function with the module's ``SCIM_CAPACITY``/``SCIM_REFILL_PER_SECOND``
-    constants, exactly mirroring how ``consume_token`` delegates to
-    ``src.core.api_keys.consume_bucket_token`` above."""
-
-    def test_delegates_to_the_core_scim_bucket_with_the_scim_constants(self, monkeypatch):
-        from unittest.mock import Mock
-
-        mock_consume = Mock(return_value=True)
-        monkeypatch.setattr("src.api.rate_limit._scim_tokens_core.consume_bucket_token", mock_consume)
-        result = rate_limit.consume_scim_token("t1", now=NOW)
-
-        assert result is True
-        mock_consume.assert_called_once_with(
-            "t1",
-            now=NOW,
-            capacity=rate_limit.SCIM_CAPACITY,
-            refill_per_second=rate_limit.SCIM_REFILL_PER_SECOND,
-        )

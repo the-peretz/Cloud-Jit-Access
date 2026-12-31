@@ -286,3 +286,17 @@ def test_mint_obeys_scim_state_only_when_the_flag_is_on(
 def test_flag_off_mint_does_not_consult_the_directory(tables, api_key_offboarding_flag_state):
     with patch("src.api.scim.store.get_user_by_email", side_effect=AssertionError("no lookup")):
         assert mint(admin(), owner="bot@acme.example")["statusCode"] == 201
+
+
+def test_an_earlier_address_revokes_only_keys_of_the_holders_period(tables):
+    mine = seed(tables, "protected-keys", created_at="2026-01-02T00:00:00+00:00")
+    theirs = seed(tables, "protected-keys", created_at="2026-01-09T00:00:00+00:00")
+    unknown = seed(tables, "protected-keys", created_at="")
+    cover = {"2026-01-02T00:00:00+00:00": True, "2026-01-09T00:00:00+00:00": False}
+    unclear = []
+
+    revoked_ids = revoke_keys_for_owner("dana@acme.example", reason="deactivated", covers=cover.get, unclear=unclear)
+
+    assert revoked_ids == [mine.key_id]
+    assert unclear == [unknown.key_id]
+    assert not revoked(tables, "protected-keys", theirs)

@@ -16,6 +16,7 @@ ERROR_STATUS: dict[str, int] = {
     "not_authorized": 403,
     "self_approval": 403,
     "invalid_state": 409,
+    "offboarded_since_approval": 409,
     "policy_violation": 422,
     "idempotency_conflict": 409,
     "transient": 503,

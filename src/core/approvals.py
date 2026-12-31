@@ -26,7 +26,16 @@ from src.core import config as core_config
 from src.core import grants as core_grants
 from src.core import processing_lease
 from src.core.flags import is_enabled
-from src.core.errors import InvalidState, NotFound, PolicyViolation, ProviderDisabled, SelfApproval, Transient
+from src.core.errors import (
+    FinalWriteUnavailable,
+    InvalidState,
+    NotFound,
+    OffboardedSinceApproval,
+    PolicyViolation,
+    ProviderDisabled,
+    SelfApproval,
+    Transient,
+)
 from src.core.github_requests import is_github_provider, refuse_github_request
 from src.core.lane_contract import LANE_DEFINITE_FAILURES
 from src.core.lanes import is_lane_provider, lane_alert_names, lane_display_name, lane_short_name
@@ -58,12 +67,11 @@ from src.services.dynamo import (
     query_requests_by_status,
     restart_grant_reconciliation_after_manual_review,
     stamp_sandbox_lease_id,
-    transition_processing_request,
-    transition_request_status,
     update_approval_message_coordinates,
     update_request_schedule_metadata,
 )
 from src.services import lane_notices, lane_request_store
+from src.services.grant_writes import transition_processing_request, transition_request_status
 from src.services.grant_execution import create_retry_fits_after, execute_assign_role
 from src.services.grant_reconciliation import (
     enqueue_grant_reconciliation,
@@ -72,6 +80,7 @@ from src.services.grant_reconciliation import (
     verification_enabled,
     verify_provider_assignment,
 )
+from src.services.ops_notify import alert_unrecorded_grant
 from src.services.notifications import render_superseded_notice, send_request_result, send_request_superseded
 from src.services.providers import get_provider
 from src.services.revocation import maybe_schedule_revocation, reschedule_revocation, validate_role_policy
@@ -727,6 +736,22 @@ def _supersede_identical_assignment(request, sibling, *, approver_id, attempt_id
             logger.warning("Could not re-render the superseded notice (exception_class=%s)", type(error).__name__)
 
 
+def _abandon_offboarded_approval(request_id: str, approver_id: str, client, presenter) -> None:
+    """Undo an approval whose requester was offboarded while it ran."""
+    logger.warning("Approval overtaken by offboarding; removing access (request_id=%s)", request_id)
+    outcome = core_grants.end_offboarded_grant(request_id, client=client)
+    presenter.notify_actor(
+        approver_id,
+        "The requester was removed from the directory while this request was being approved, so it was not "
+        + {
+            core_grants.ACCESS_REMOVED: "completed and the access was removed.",
+            core_grants.REMOVAL_QUEUED: "completed. Removal of the access is queued and not yet done.",
+            core_grants.NOT_REMOVED: "completed. Removing the access failed: check it.",
+        }[outcome],
+    )
+    refresh_and_render(request_id, presenter)
+
+
 def _reconcile_provider_transition(
     request_id: str,
     attempt_id: str,
@@ -739,6 +764,7 @@ def _reconcile_provider_transition(
     request=None,
     email_unverified: bool = False,
     lane_member: str | None = None,
+    client=None,
 ):
     transition_kwargs = {
         "attempt_id": attempt_id,
@@ -772,6 +798,8 @@ def _reconcile_provider_transition(
                 request_id,
                 **transition_kwargs,
             )
+    except OffboardedSinceApproval:
+        raise
     except Exception as error:
         logger.error(
             "Provider result write was ambiguous for request %s (target=%s, exception_class=%s)",
@@ -789,6 +817,8 @@ def _reconcile_provider_transition(
             and current.processing_attempt_id == attempt_id
             and (target_status != "grant_pending" or current.provider_operation_id == operation_id)
         )
+        if not transitioned and isinstance(error, FinalWriteUnavailable):
+            alert_unrecorded_grant(client, request_id)
         return transitioned, current
 
     if not transitioned:
@@ -1139,15 +1169,22 @@ def finalize_approval(
                 resolved=True,
                 finalization_attempt_id=attempt_id,
             )
-        except Exception:
+        except OffboardedSinceApproval:
+            raise
+        except Exception as error:
             current = get_access_request(request_id, consistent=True)
             approved = bool(
                 current is not None and current.status == "approved" and current.finalization_attempt_id == attempt_id
             )
             if approved:
                 request = current
+            elif isinstance(error, FinalWriteUnavailable):
+                alert_unrecorded_grant(client, request_id)
         if not approved:
             raise RuntimeError("approval finalization state changed")
+    except OffboardedSinceApproval:
+        _abandon_offboarded_approval(request_id, approver_id, client, presenter)
+        return
     except Exception as error:
         logger.error(
             "Approval finalization failed for request %s (category=finalization_exception, exception_class=%s)",
@@ -1691,6 +1728,8 @@ def approve(
         presenter.render_status(request)
         return
 
+    # Taken before the rules read the directory: an offboarding after this point stops the approval.
+    approval_started_at = _utc_now().isoformat()
     try:
         recheck = evaluate_request(request.user_email, request.cloud_provider, request.account_id, request.permission)
     except Exception as error:
@@ -1838,6 +1877,7 @@ def approve(
             approver_id=approver_id,
             attempt_id=attempt_id,
             lease_seconds=PROCESSING_LEASE_SECONDS,
+            approval_started_at=approval_started_at,
         )
     except Exception as error:
         logger.error(
@@ -1998,7 +2038,7 @@ def approve(
             return
 
     if not reuse_safety:
-        grant_started_at = _utc_now().isoformat()
+        grant_started_at = approval_started_at
         request.grant_started_at = grant_started_at
         request.granted_at = grant_started_at
         check_existing = direct_assignment.applies(request.cloud_provider)
@@ -2274,18 +2314,23 @@ def approve(
                 request_id,
             )
             target = "grant_pending"
-    transitioned, reconciled = _reconcile_provider_transition(
-        request_id,
-        attempt_id,
-        target,
-        operation_id=operation_id,
-        grant_started_at=request.grant_started_at,
-        scheduler_arn=request.scheduler_arn,
-        expires_at=request.expires_at,
-        request=request,
-        email_unverified=_email_unverified(result),
-        lane_member=_lane_member(result),
-    )
+    try:
+        transitioned, reconciled = _reconcile_provider_transition(
+            request_id,
+            attempt_id,
+            target,
+            operation_id=operation_id,
+            grant_started_at=request.grant_started_at,
+            scheduler_arn=request.scheduler_arn,
+            expires_at=request.expires_at,
+            request=request,
+            email_unverified=_email_unverified(result),
+            lane_member=_lane_member(result),
+            client=client,
+        )
+    except OffboardedSinceApproval:
+        _abandon_offboarded_approval(request_id, approver_id, client, presenter)
+        return
     if not transitioned:
         refresh_and_render(request_id, presenter)
         return
@@ -2462,6 +2507,9 @@ def auto_approve(client, request_id: str) -> bool:
     if current is None:
         return False
     if current.status in AUTO_APPROVE_EFFECTIVE_STATUSES:
+        return True
+    # Removed because the requester was offboarded mid-approval: nothing is left for a human to decide.
+    if current.status == "revoked":
         return True
     # A superseded duplicate is settled: its sibling owns the assignment, so no
     # human is asked. A plain `failed` still falls back.

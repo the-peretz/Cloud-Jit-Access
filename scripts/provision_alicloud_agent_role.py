@@ -25,9 +25,8 @@ guessing at RAM's exact "already exists" error vocabulary (the CLAUDE.md
 gotcha this whole idempotency shape exists to avoid).
 
 **Dry-run by default; ``--apply`` required to make any live RAM call.**
-Nothing in this script has been run against Alicloud -- see
-``docs/runbooks/agent-access-live-matrix.md``'s new Phase 3 section for
-when/how a human actually runs this with ``--apply``.
+Nothing in this script has been run against Alicloud. Review the dry run
+before a person runs it with ``--apply``.
 
 Usage:
     # Dry run (default) -- prints what WOULD be created/attached, makes no

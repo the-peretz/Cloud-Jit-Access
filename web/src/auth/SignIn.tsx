@@ -35,7 +35,7 @@ export function SignIn() {
           </p>
         )}
         <Button className="mt-6 w-full" onClick={() => void signIn()}>
-          Sign in with JumpCloud
+          Sign in
         </Button>
       </div>
     </main>

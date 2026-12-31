@@ -1,4 +1,4 @@
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 from datetime import datetime, timezone
 
 import pytest
@@ -285,6 +285,7 @@ def test_fresh_processing_click_only_refreshes_check_action():
         approver_id="U_ADMIN",
         attempt_id="new-attempt",
         lease_seconds=600,
+        approval_started_at=ANY,
     )
     provider.assign_role.assert_not_called()
     assert button_texts(respond) == {"Check / retry grant"}

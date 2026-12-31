@@ -708,6 +708,8 @@ def _granted_writer_functions() -> dict[str, set[str]]:
     """Map function qualname -> file for every call of a plain provider transition that may pass ``granted``."""
     found: dict[str, set[str]] = {}
     for path in SRC.rglob("*.py"):
+        if path == SRC / "services" / "grant_writes.py":
+            continue  # it composes the marker-checked write which the call sites below ask for
         tree = ast.parse(path.read_text())
         for function in ast.walk(tree):
             if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):

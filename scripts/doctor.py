@@ -23,8 +23,9 @@ SETTINGS = set(
 azure_primary_role_ids azure_primary_role_limits azure_dev_role_ids azure_dev_role_limits
 azure_research_role_ids azure_research_role_limits
 aws_identity_store_id aws_sso_instance_arn aws_region aws_gov_region aws_gov_identity_store_id
-aws_gov_sso_instance_arn aws_gov_org_role_arn gcp_role_ids gcp_role_limits oci_group_ids
-sandbox_pool_root_ou_id role_config_ids alicloud_access_config_ids aws_permission_set_ids
+aws_gov_sso_instance_arn aws_gov_org_role_arn gcp_role_ids gcp_role_limits gcp_excluded_folder_ids
+oci_group_ids sandbox_pool_root_ou_id sandbox_keep_permission_set_arns sandbox_pool_roles sandbox_idle_check_mode
+role_config_ids alicloud_access_config_ids aws_permission_set_ids
 aws_gov_permission_set_ids isb_hub_account_id isb_api_url isb_lease_template_id ops_channel
 """.split()
 )
@@ -35,6 +36,9 @@ ROLE = r":iam::\d{12}:role/[\w+=,.@/-]+"
 ID = r"[1-9]\d{0,19}"
 UUID = r"[a-fA-F0-9]{8}(?:-?[a-fA-F0-9]{4}){3}-?[a-fA-F0-9]{12}"
 DIGEST = "sha256:[a-f0-9]{64}"
+FOLDER = r"(?:folders/)?[0-9]+"
+PERMISSION_SET = r"arn:aws[a-z-]*:sso:::permissionSet/ssoins-[0-9a-f]+/ps-[0-9a-f]+"
+PERMISSION_SET_NAME = r"[\w+=,.@-]{1,32}"
 
 
 def matches(value, pattern):
@@ -93,6 +97,27 @@ def oci_groups(value):
         if not all(matches(group, UUID) for group in slots.values()):
             return False
     return bool(groups)
+
+
+def keep_list(value):
+    def entry(item):
+        if not isinstance(item, dict):
+            return matches(item, PERMISSION_SET)
+        return (
+            matches(item.get("permission_set_arn"), PERMISSION_SET)
+            and item.get("principal_type") in ("USER", "GROUP")
+            and present(item.get("principal_id"))
+        )
+
+    return isinstance(value, list) and bool(value) and all(entry(item) for item in value)
+
+
+def sandbox_settings(settings):
+    return (
+        keep_list(settings.get("sandbox_keep_permission_set_arns"))
+        and ("sandbox_pool_roles" not in settings or strings(settings["sandbox_pool_roles"], PERMISSION_SET_NAME))
+        and settings.get("sandbox_idle_check_mode", "report") in ("report", "enforce")
+    )
 
 
 def github_bindings(config):
@@ -281,8 +306,9 @@ def diagnose(config):
             )
             and matches(get("gcp_service_account_email"), r"[a-z][a-z0-9-]+@[a-z][a-z0-9-]+\.iam\.gserviceaccount\.com")
             and strings(get("gcp_allowed_member_domains"), DOMAIN)
-            and gcp_roles(settings),
-            "Set provision_gcp_lane, gcp_organization_id, gcp_wif_audience, gcp_service_account_email, gcp_allowed_member_domains and gcp_role_ids with positive max_hours in gcp_role_limits. Exclude legacy basic roles.",
+            and gcp_roles(settings)
+            and strings(settings.get("gcp_excluded_folder_ids"), FOLDER),
+            "Set provision_gcp_lane, gcp_organization_id, gcp_wif_audience, gcp_service_account_email, gcp_allowed_member_domains, gcp_excluded_folder_ids and gcp_role_ids with positive max_hours in gcp_role_limits. Exclude legacy basic roles.",
         )
     if "oci" in enabled:
         check(
@@ -324,8 +350,9 @@ def diagnose(config):
             and matches(setting("isb_hub_account_id"), r"\d{12}")
             and matches(setting("isb_lease_template_id"), UUID)
             and matches(setting("isb_api_url"), "https://" + DOMAIN + r"(?:/[\w-]*)*")
-            and matches(setting("sandbox_pool_root_ou_id"), "ou-[a-z0-9]{4,32}-[a-z0-9]{8,32}"),
-            "Enable AWS and set isb_m2m_role_arn, isb_hub_account_id, isb_lease_template_id, HTTPS isb_api_url and sandbox_pool_root_ou_id.",
+            and matches(setting("sandbox_pool_root_ou_id"), "ou-[a-z0-9]{4,32}-[a-z0-9]{8,32}")
+            and sandbox_settings(settings),
+            "Enable AWS and set isb_m2m_role_arn, isb_hub_account_id, isb_lease_template_id, HTTPS isb_api_url, sandbox_pool_root_ou_id and sandbox_keep_permission_set_arns. Check sandbox_pool_roles and sandbox_idle_check_mode if set.",
         )
 
     check(

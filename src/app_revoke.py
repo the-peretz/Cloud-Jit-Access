@@ -708,6 +708,7 @@ MANIFEST = EntrypointManifest(
     required_env=(
         "ACCESS_REQUESTS_TABLE",
         "ACCOUNTS_TABLE",
+        "AGENT_ISSUANCES_TABLE",
         "ALICLOUD_USERS_TABLE",
         "AUDIT_LOG_TABLE",
         "AWS_USERS_TABLE",
@@ -1150,13 +1151,12 @@ def lambda_handler(event: dict, context) -> dict:
         from src.handlers.agent_confirmation import render_owner_confirmation_timeout
 
         agent_request_id = event["request_id"]
+        timeout_owner_confirmation(agent_request_id)
+        # Decided by the row, not the return value: a status read may have closed
+        # the window first, leaving the message and its buttons still to update.
+        # A row the owner's click decided is left as rendered.
         request = get_access_request(agent_request_id, consistent=True)
-        # False means the owner's click already won the race (or the row was
-        # never a pending agent_session request at all) -- re-rendering here
-        # would overwrite a genuine approved/denied outcome with a wrong
-        # "expired" state, so skip the re-render entirely in that case.
-        timed_out = timeout_owner_confirmation(agent_request_id)
-        if timed_out and request is not None:
+        if request is not None and request.status == "owner_confirmation_timeout":
             try:
                 render_owner_confirmation_timeout(request)
             except Exception as error:

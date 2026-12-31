@@ -817,6 +817,24 @@ resource "aws_iam_role_policy" "grant_worker_lane_baselines" {
   })
 }
 
+# The revoke function revokes agent sessions on de-provisioning and reports when the credentials already issued for
+# one expire (src/services/dynamo.py latest_agent_credential_expiry). Query only, on the issuance ledger.
+resource "aws_iam_role_policy" "revoke_agent_issuances_read" {
+  name = "${var.project_name}-revoke-agent-issuances-read-policy"
+  role = aws_iam_role.revoke_exec.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query"]
+        Resource = aws_dynamodb_table.agent_issuances.arn
+      },
+    ]
+  })
+}
+
 # The same table from the revoke function (src/services/gcp_end.py): GetItem to compare, DeleteItem once the comparison
 # was delivered. A STANDALONE policy resource with one statement.
 resource "aws_iam_role_policy" "revoke_lane_baselines" {

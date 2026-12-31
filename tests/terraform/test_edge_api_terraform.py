@@ -289,3 +289,11 @@ def test_a_rate_rule_block_pages_ops():
     assert re.search(r"WebACL\s*=\s*aws_wafv2_web_acl\.api_edge\.name\b", dims)
     assert re.search(r"Rule\s*=\s*local\.api_edge_rate_rule_metric\b", dims)
     assert "Region" not in dims  # CLOUDFRONT-scope metrics carry WebACL + Rule only (metrics.md 2.1)
+
+
+def test_the_web_ingress_function_gets_the_same_origin_verify_settings():
+    """It serves several routes itself, so it needs the secret and mode too."""
+    tf = (Path(__file__).resolve().parents[2] / "infrastructure" / "terraform" / "trusted_authority.tf").read_text()
+    block = tf.split('resource "aws_lambda_function" "slack_boundary"', 1)[1]
+    assert re.search(r"ORIGIN_VERIFY_SECRET\s*=\s*random_password\.origin_verify\.result", block)
+    assert re.search(r"ORIGIN_VERIFY_MODE\s*=\s*var\.api_edge_origin_verify_mode", block)

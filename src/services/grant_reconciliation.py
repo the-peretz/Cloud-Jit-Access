@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import boto3
 
 from src.core import sandbox_gate
+from src.core.errors import FinalWriteUnavailable, OffboardedSinceApproval
 from src.core.errors import Transient
 from src.core.grant_coverage import find_covering_grant
 from src.core.lane_contract import LANE_DEFINITE_FAILURES
@@ -33,6 +34,7 @@ from src.services.dynamo import (
     get_grant_reconciliation_redrive_cursor,
     get_lane_adoption_cursor,
     hand_off_due_grant_pending_to_granted,
+    hand_off_offboarded_grant_pending_to_granted,
     list_grant_reconciliations_for_redrive,
     list_requests_by_status,
     mark_grant_reconciliation_alerted,
@@ -41,9 +43,9 @@ from src.services.dynamo import (
     release_row_alert,
     save_grant_reconciliation_redrive_cursor,
     save_lane_adoption_cursor,
-    transition_grant_pending_request,
 )
 from src.services import lane_notices, lane_request_store
+from src.services.grant_writes import transition_grant_pending_request
 from src.services.grant_execution import (
     GrantWorkerRefused,
     execute_check_role_assignment,
@@ -52,6 +54,7 @@ from src.services.grant_execution import (
 )
 from src.services.ops_notify import OPERATOR_MESSAGES as _OPERATOR_MESSAGES  # noqa: F401 -- re-export
 from src.services.ops_notify import _notify_ops  # noqa: F401 -- re-export; callers and tests patch it by this module's name today
+from src.services.ops_notify import alert_unrecorded_grant
 from src.services.ops_notify import notify_operators as notify_reconciliation_operators
 from src.services.providers import get_provider
 from src.services.scheduler import cancel_revocation_schedule, create_one_shot_schedule
@@ -436,6 +439,7 @@ def _transition_reconciled(
     email_unverified: bool = False,
     lane_member: str | None = None,
     denial_reason: str | None = None,
+    client=None,
 ) -> bool:
     transition_kwargs = {}
     if denial_reason is not None:
@@ -468,6 +472,8 @@ def _transition_reconciled(
                 status=target_status,
                 **transition_kwargs,
             )
+    except OffboardedSinceApproval:
+        raise
     except Exception as error:
         logger.error(
             "Reconciliation result write was ambiguous (target=%s, exception_class=%s)",
@@ -506,6 +512,8 @@ def _transition_reconciled(
                 )
             )
         )
+        if not proven and isinstance(error, FinalWriteUnavailable):
+            alert_unrecorded_grant(client, request.request_id)
         if not proven and target_status == "granted" and is_lane_provider(request.cloud_provider):
             raise LaneOutcomeUnknown("the OCI granted write could not be confirmed") from error
         return proven
@@ -1246,6 +1254,106 @@ def _fail_definitively(request, result, client, *, presenter_factory) -> dict:
     return {"statusCode": 200, "result": "failed"}
 
 
+def _queue_offboarded_pool_removal(request, client) -> dict | None:
+    """Hand an offboarded requester's AWS pool row to the work queue. None means "remove it as any other row".
+
+    The retire consumer cannot act on ``grant_pending``, so the row is first moved to ``granted`` with the retire
+    marker, in one write under the reconciliation fence. No other row is moved.
+    """
+    if request.cloud_provider != sandbox_gate.SANDBOX_GATED_PROVIDER or not work_hook.queue_enabled():
+        return None
+    try:
+        if not sandbox_gate.is_sandbox_pool_account(request.account_id):
+            return None
+    except Transient as error:
+        # The ordinary removal reads it again, and alerts and retries if it still cannot.
+        logger.error("Pool check failed during an offboarded removal (exception_class=%s)", type(error).__name__)
+        return None
+
+    # Function-local, like the other imports of the offboarding path.
+    from src.services.deprovision_identity import DEPROVISION_ACTOR, DEPROVISION_ACTOR_TYPE, DEPROVISION_SOURCE
+
+    retire = {
+        "actor": DEPROVISION_ACTOR,
+        "actor_type": DEPROVISION_ACTOR_TYPE,
+        "source": DEPROVISION_SOURCE,
+        "reason": "access de-provisioned in the identity provider during approval",
+        "final_status": "revoked",
+    }
+    try:
+        handed_off = hand_off_offboarded_grant_pending_to_granted(
+            request.request_id,
+            attempt_id=request.processing_attempt_id,
+            operation_id=request.provider_operation_id,
+            reconciliation_generation=request.reconciliation_generation,
+            reconciliation_owner=request.reconciliation_owner,
+            requested_by=retire["actor"],
+            actor_type=retire["actor_type"],
+            reason=retire["reason"],
+            source=retire["source"],
+            final_status=retire["final_status"],
+        )
+    except Exception as error:
+        # The write may or may not have landed; anything unconfirmed raises, so the redrive tries again.
+        logger.error("Offboarded removal hand-off write was ambiguous (exception_class=%s)", type(error).__name__)
+        try:
+            current = get_access_request(request.request_id, consistent=True)
+        except Exception:
+            current = None
+        handed_off = bool(
+            current is not None
+            and current.status == "granted"
+            and current.retire_requested_at
+            and current.processing_attempt_id == request.processing_attempt_id
+        )
+        if not handed_off:
+            raise
+    if not handed_off:
+        return {"statusCode": 200, "result": "stale"}
+
+    try:
+        queued = work_hook.enqueue_retire_request(request.request_id, request.account_id, **retire)
+        error = None if queued else RuntimeError("the work queue was switched off during the hand-off")
+    except (Transient, RuntimeError) as raised:
+        error = raised
+    if error is None:
+        logger.info("Queued the removal of an offboarded sandbox pool grant (request_id=%s)", request.request_id)
+        return {"statusCode": 200, "result": "revoke_queued"}
+
+    alert_queue_failure_once(
+        client,
+        request_id=request.request_id,
+        account_id=request.account_id,
+        error=error,
+        what="offboarded removal",
+        detail=(
+            f"The removal of request {request.request_id} on sandbox pool account {request.account_id}, whose "
+            f"requester was offboarded, could not be queued ({type(error).__name__}). The access may still be live; "
+            "the row is marked and the marked-row retry (and convergence at lease end) will close it."
+        ),
+    )
+    return {"statusCode": 200, "result": "revoke_queue_failed"}
+
+
+def _end_offboarded_reconciliation(request, client, *, claimed_generation: int, presenter_factory) -> dict:
+    """The requester was offboarded after approval: remove the access, or keep the row pending and try again."""
+    # Function-local: core.grants imports this module's collaborators.
+    from src.core.grants import ACCESS_REMOVED, end_offboarded_grant
+
+    queued_result = _queue_offboarded_pool_removal(request, client)
+    if queued_result is not None:
+        return queued_result
+    if end_offboarded_grant(request.request_id, client=client, alert_once=True) == ACCESS_REMOVED:
+        request.status = "revoked"
+        _render_terminal(_terminal_presenter(request, presenter_factory), request)
+        return {"statusCode": 200, "result": "revoked"}
+    # Not yet removed, or only queued. Still grant_pending, which is revocable: the next pass is refused again.
+    # A failed enqueue raises, so the claim lapses and the redrive picks the row up.
+    enqueue_grant_reconciliation(request.request_id, expected_generation=claimed_generation)
+    _release_claim_after_handoff(request)
+    return {"statusCode": 202, "result": "pending"}
+
+
 def _lane_refusal_code(result) -> str | None:
     code = result.get("error_code") if isinstance(result, dict) else None
     return code if isinstance(code, str) else None
@@ -1265,6 +1373,7 @@ def _reconcile_lane_result(request, result, client, *, claimed_generation: int, 
                 request,
                 "granted",
                 email_unverified=result.get("work_email_verified") is False,
+                client=client,
                 **({"lane_member": member} if isinstance(member, str) and member else {}),
             )
         except LaneOutcomeUnknown:
@@ -1659,7 +1768,13 @@ def handle_grant_reconciliation_event(
             client,
             presenter=_terminal_presenter(request, presenter_factory),
         )
-    if not _transition_reconciled(request, target_status, clear_schedule=False):
+    try:
+        transitioned = _transition_reconciled(request, target_status, clear_schedule=False, client=client)
+    except OffboardedSinceApproval:
+        return _end_offboarded_reconciliation(
+            request, client, claimed_generation=claimed_generation, presenter_factory=presenter_factory
+        )
+    if not transitioned:
         raced_expiry_result = _requeue_late_expiry_tombstone(request_id, client)
         if raced_expiry_result is not None:
             return raced_expiry_result

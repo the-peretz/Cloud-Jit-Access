@@ -8,7 +8,7 @@ Run the commands from the repository root with Terraform 1.9+, AWS CLI, Docker, 
 
 Try the [interactive walkthrough](wiki/First-install.md) with `cd web && npm run demo` after installing npm dependencies and Playwright Chromium. The demo simulates an administrator before any infrastructure exists. In a deployment, **Administration → Platform** requires an authenticated human administrator. You can prepare the initial variables directly from the Terraform examples.
 
-1. [Create the Slack app and provision its credentials](wiki/Slack-setup.md) before the first rollout. Validate offline, [prepare state](#prepare-state) and [build the image](#build-and-deploy). Leave intake closed.
+1. [Create the Slack app and provision its credentials](wiki/Slack-setup.md) before the first rollout. Validate offline, [prepare state](#prepare-state) and [build the image](#build-and-deploy). Leave intake closed. [Check the Lambda concurrency limit](#check-the-lambda-concurrency-limit) before the first apply.
 2. Configure [identity and Slack](#identity-and-slack) before approving rollout. Verify administrator access after the initial apply.
 3. Review [vendor infrastructure](#vendor-infrastructure) and [provider onboarding](#provider-onboarding). Start with the [conservative](../infrastructure/terraform/profiles/conservative.example.json) or [recommended](../infrastructure/terraform/profiles/recommended.example.json) feature values. Recommended enables three safeguards. Both leave catalog ownership for separate review.
 4. Merge the Platform draft into private Terraform variables. Preserve existing list members and map entries explicitly. The download is partial and does not load automatically. Keep secrets outside the draft. Separate provisioning from enablement for GCP, OCI and Azure even when both flags appear in the draft. Review [manual release gates](release.md) before subsequent dispatches.
@@ -81,6 +81,20 @@ Freeze all publishing before creating the table. Reconcile current ECR tags with
 
 After initial installation, follow [the upgrade runbook](runbooks/upgrades.md) for later promotions, health checks and recovery rehearsals.
 
+## Check the Lambda concurrency limit
+
+Do this before the first apply. Every installation reserves 170 concurrent executions across five functions and provisions 5 on the unreserved `<project>-slack-boundary` function, and Lambda requires at least 100 to stay unreserved, so the account limit in us-east-1 must be at least 275. Optional cloud lanes and GitHub workers reserve more. New AWS accounts often start below this.
+
+```sh
+aws lambda get-account-settings --region us-east-1 --query AccountLimit
+```
+
+If `ConcurrentExecutions` is below 1,000, request an increase to at least 1,000 for **Concurrent executions** in Service Quotas and wait for approval, which can take several days.
+
+```sh
+aws service-quotas request-service-quota-increase --region us-east-1 --service-code lambda --quota-code L-B99A9384 --desired-value 1000
+```
+
 ## Build and deploy
 
 Use a reviewed clean commit. The following targeted apply creates the empty ECR repository and permanent reservation table for the first image. Skip that apply on later releases. Authenticate Docker to ECR with your approved credential helper. Reuse an existing immutable image when its source and digest have already been verified.
@@ -116,9 +130,9 @@ See [Identity setup](wiki/Identity-setup.md) for the optional administrator wiza
 
 Register a confidential upstream client with `https://<api-domain>/oauth/callback`. The public spa-console callback is `https://<site-domain>/auth/callback`. Set identity in terraform.tfvars with HTTPS endpoints and an issuer matching the upstream tokens. Use mode = "jumpcloud" for compatibility. The generic broker uses client_secret_post and RS256. Require a trustworthy email and boolean verified claim. Test legacy authentication, SCIM and deprovisioning separately.
 
-Provision SecureStrings through a private secret manager workflow outside Terraform. The default broker_secret_path is /cloud-access-bot/jumpcloud-broker-client-secret for either mode. Follow [Slack setup](wiki/Slack-setup.md) to install the bootstrap app before deployment and update the same app with the Terraform-rendered callbacks after deployment. Confirm alert subscriptions. Test direct origin restrictions and switch api_edge_origin_verify_mode to enforce after verification.
+Provision SecureStrings through a private secret manager workflow outside Terraform. The default broker_secret_path is /cloud-access-bot/jumpcloud-broker-client-secret for either mode. Follow [Slack setup](wiki/Slack-setup.md) to install the bootstrap app before deployment and update the same app with the Terraform-rendered callbacks after deployment. Confirm alert subscriptions. Test direct origin restrictions and switch api_edge_origin_verify_mode to enforce after verification. The mode applies to every web API route, including sign-in (`/oauth`), SCIM (`/scim/v2`) and the console routes. In enforce mode, identity provider, SCIM, MCP and API clients must all use `https://<api-domain>`. The Slack endpoint is separate and not affected.
 
-Independently verify the first administrator's Slack ID and email. Compare policy projections with authority records. Test sign-in, approval and self-approval denial with separate identities. Review a short-duration rule and workflow before enabling a pilot. Review API keys, sandbox leasing and agent issuance separately.
+Independently verify the first administrator's Slack ID and email. Compare policy projections with authority records. Test sign-in, approval and self-approval denial with separate identities. Self-approval is refused for console role holders and for anyone using a registered client (MCP or REST). Administrators in the console and API keys are not refused, so test the denial with a console role holder or a registered client. Review a short-duration rule and workflow before enabling a pilot. Review API keys, sandbox leasing and agent issuance separately.
 
 ## Vendor infrastructure
 
@@ -137,6 +151,18 @@ terraform -chdir=infrastructure/vendors/tencent apply
 
 The [platform inputs](../infrastructure/terraform/variables.tf) list accepted provider_settings. Each value is JSON encoded as a Terraform string. For example, use `oci_group_ids = "{\"ReadOnly\":{\"DEFAULT\":\"example-group-id\"}}"` with a verified group ID. Use no credentials here. GitHub workers require `github_organizations` with one entry per installation. Existing installations must review the [state migration](runbooks/upgrades.md#github-installation-migration) before planning changes. Review github_max_hours before first apply.
 
+`flag_provider_gcp` requires `gcp_excluded_folder_ids`, a list of the Google folder IDs that account sync must never list. Include the folder that holds the executor's own project. For example, `gcp_excluded_folder_ids = "[\"123456789012\"]"`. `flag_sandbox_leases` requires `sandbox_keep_permission_set_arns`; see the [sandbox settings](runbooks/aws-sandbox-isb.md#settings).
+
+### Settings already written to the config table
+
+Earlier releases did not accept `gcp_excluded_folder_ids`, `sandbox_keep_permission_set_arns`, `sandbox_pool_roles` or `sandbox_idle_check_mode`. A running installation that has these rows written by hand keeps working, but its next plan requires the settings above, and Terraform does not overwrite a row it did not create. Before that apply, for each row that exists:
+
+1. Read it: `aws dynamodb get-item --table-name CloudAccess-Config --key '{"config_key":{"S":"gcp_excluded_folder_ids"}}'`.
+2. Add the same value to `provider_settings`.
+3. Import it, with the same variables as your plan: `terraform -chdir=infrastructure/terraform import 'aws_dynamodb_table_item.operator["gcp_excluded_folder_ids"]' 'CloudAccess-Config,gcp_excluded_folder_ids'`.
+
+The plan then shows an in-place update to the value in `provider_settings`. Without the import the apply fails on that row. From then on Terraform owns the row, and removing the setting deletes it.
+
 ## Provider onboarding
 
 
@@ -144,21 +170,21 @@ Only configure credentials for the providers you use. The Terraform sample enabl
 
 | Provider | Operator inputs and pilot checks |
 | --- | --- |
-| AWS | Configure aws_org_role_arn, Identity Center account mappings and permission sets. Test role assumption and removal of a temporary assignment. |
+| AWS | [Create the management account role](aws-management-account-role.md) and configure aws_org_role_arn, Identity Center account mappings and permission sets. Test role assumption and removal of a temporary assignment. |
 | AWS GovCloud | Use separate partition credentials under aws-gov and partition-specific role mappings. Verify the partition before enabling flag_provider_aws_gov. |
 | Tencent Cloud | Set tencent-secret-id, tencent-secret-key and tencent-zone-id under /cloud-access-bot/. Verify user sync and a temporary CAM assignment. |
 | Alibaba Cloud | Set alicloud-access-key-id, alicloud-access-key-secret and alicloud-directory-id under the same prefix. Verify directory and permission mappings. |
-| Google Cloud | Enable provision_gcp_lane first. Bind federation to the executor role ID. Set organization ID, WIF audience, service account, member domains, gcp_role_ids and gcp_role_limits. Enable flag_provider_gcp after a readiness check. |
+| Google Cloud | Enable provision_gcp_lane first. Bind federation to the executor role ID. Set organization ID, WIF audience, service account, member domains, gcp_role_ids, gcp_role_limits and gcp_excluded_folder_ids. Enable flag_provider_gcp after a readiness check. |
 | Oracle Cloud | Enable provision_oci_lane first. Set tenancy SecureStrings under /cloud-access-bot/oci/tenancy/ for the configured DEFAULT and TEST keys. Supply oci_group_ids, verify SCIM group removal, then enable flag_provider_oci. |
 | Microsoft Azure | Follow [optional federation setup](../infrastructure/vendors/azure/README.md) and [tenant configuration](wiki/Providers.md#azure-subscriptions). Provision the shared lane first. Test consent, subscription boundaries and assignment removal before enabling each tenant. |
-| AWS sandbox | Enable AWS first. Keep the ISB external ID private. Verify pool OU isolation, lease expiry and cleanup with the [sandbox runbook](runbooks/aws-sandbox-isb.md). |
+| AWS sandbox | Enable AWS first. Set sandbox_keep_permission_set_arns. Keep the ISB external ID private. Verify pool OU isolation, lease expiry and cleanup with the [sandbox runbook](runbooks/aws-sandbox-isb.md). |
 | GitHub (experimental) | Follow the [multi-organization and team guide](wiki/Providers.md#github-repository-and-team-access). Restrict the deployment identity and review shared image changes. Review the installation and duration catalogs with scripts/seed_protected_policy.py in dry-run mode. Provision workers first, verify membership, sync, authority, broker and cleanup, then separately enable grants and intake. Never repurpose an ordinary application deploy role to update privileged workers. |
 
 Use only synthetic identities in shared diagnostics. Check account sync, role visibility and directory matching before any grant. Verify rejection, approval, expiry, early revocation and audit for every enabled adapter. Confirm temporary access disappears at the provider and preexisting access survives. On AWS, GovCloud, Tencent and Alibaba, a request for a role the person already holds directly is refused; see [existing direct assignments](wiki/Providers.md#existing-direct-assignments) for the required list permissions. Simulated results do not establish live behavior.
 
 ### Verify the pilot
 
-From an authorized shell with the deployed provider configuration, run `python -m scripts.platform_admin check --target "aws:$DEPLOYMENT_ACCOUNT"`. Substitute `aws-gov`, `tencent`, `alicloud`, `gcp`, `oci`, `azure-primary`, `azure-dev` or `azure-research` for AWS, or use `"github:$ORG_ID"`. The [operator script](../scripts/platform_admin.py) attempts a bounded live read. Empty or failed reads are inconclusive. Test sandbox leases separately.
+From an authorized shell with the deployed provider configuration, run `python -m scripts.platform_admin check --target "aws:$DEPLOYMENT_ACCOUNT"`. Substitute `aws-gov`, `tencent`, `alicloud`, `gcp`, `oci`, `azure-primary`, `azure-dev` or `azure-research` for AWS, or use `"github:$ORG_ID"`. Set `JIT_RELEASE_PROJECT` or `TF_VAR_project_name` to match Terraform for custom function names. The [operator script](../scripts/platform_admin.py) attempts a bounded live read. Empty or failed reads are inconclusive. Test sandbox leases separately.
 
 Before enabling role sync, transfer ownership of both Tencent and Alibaba maps away from manual Terraform settings. After approval, use **Sync now** or `python -m scripts.platform_admin sync --target "$REVOKE_FUNCTION_ARN" --confirm` with the unqualified us-east-1 revoke function ARN. This queues writes across enabled providers. Verify the results before retrying. Review GitHub publication independently.
 

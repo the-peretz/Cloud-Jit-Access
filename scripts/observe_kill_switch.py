@@ -1,11 +1,11 @@
 """Poll every deployed function's readiness action until each reports
 platform.kill_switch_selftest as `--expect`, or the timeout elapses.
 
-    make kill FLAG=platform.kill_switch_selftest REASON="phase 5 live test"
+    python -m scripts.kill_switch kill --flag platform.kill_switch_selftest --reason "phase 5 live test"
     AWS_PROFILE=... AWS_DEFAULT_REGION=us-east-1 \
       .venv/bin/python scripts/observe_kill_switch.py --expect false
 
-Spec 8's phase-5 acceptance: "make kill on a test flag observed by all
+Spec 8's phase-5 acceptance: "a kill on a test flag observed by all
 functions within 60 s". 90 is the TIMEOUT, 60 is the PASS MARK -- the
 difference is one full REFRESH_SECONDS window of margin, so a function that
 happened to refresh one second before the write is not a false failure. A run
@@ -14,7 +14,7 @@ propagation being slower than the spec claims is a finding, not a pass.
 
 READ-ONLY, BY CONSTRUCTION. The only AWS call is lambda:Invoke of the
 `readiness` action against each function's `live` alias. It writes nothing,
-and it does not write the kill row either -- `make kill` does, under the
+and it does not write the kill row either -- `scripts/kill_switch.py` does, under the
 operator's own credentials, so the observation and the subtraction stay
 separate things an operator runs deliberately.
 
@@ -136,7 +136,7 @@ def main(
         "--expect",
         choices=("true", "false"),
         required=True,
-        help="the kill_switch_selftest value to wait for: false after make kill, true after make unkill",
+        help="the kill_switch_selftest value to wait for: false after a kill, true after an unkill",
     )
     parser.add_argument(
         "--function",

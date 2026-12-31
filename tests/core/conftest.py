@@ -181,6 +181,7 @@ class _FakeDynamo:
         next_status: str,
         admin_approver_id: str,
         admin_decided_at: str,
+        denial_reason: str | None = None,
     ) -> bool:
         request = self.requests.get(request_id)
         if request is None or request.status != expected_status:
@@ -189,6 +190,8 @@ class _FakeDynamo:
         request.admin_decision_status = next_status
         request.admin_approver_id = admin_approver_id
         request.admin_decided_at = admin_decided_at
+        if denial_reason is not None:
+            request.denial_reason = denial_reason
         request.resolved_at = "resolved"
         return True
 

@@ -105,6 +105,13 @@ def _stub_audit_put():
 
 
 @pytest.fixture(autouse=True)
+def _stub_notification_account_read():
+    """Keep the duration line of Slack summaries off real DynamoDB; tests of that line patch it themselves."""
+    with patch("src.services.notifications._read_account", return_value=None):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _stub_role_policy_read():
     """Default every test's ordered-ruleset document to OPEN, on the DynamoDB
     read seam -- so every eligibility decision in the suite defaults to "no

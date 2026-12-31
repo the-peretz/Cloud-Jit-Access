@@ -8,7 +8,7 @@ Choose the hosting account and target accounts separately. Start with all reques
 
 | Target | Enable intake | Prepare and verify |
 | --- | --- | --- |
-| AWS | Include `aws` in `jit_providers` | Confirm the organization role, Identity Center instance, identity store and permission sets. Check assignment removal. |
+| AWS | Include `aws` in `jit_providers` | Confirm the [organization role](../aws-management-account-role.md), Identity Center instance, identity store and permission sets. Check assignment removal. |
 | AWS GovCloud | `flag_provider_aws_gov` | Configure separate credentials and mappings for the GovCloud partition. Verify the target partition before granting. |
 | Tencent Cloud | Include `tencent` in `jit_providers` | Configure the directory zone and SSM credential references. Verify account synchronization and CAM assignment. |
 | Alibaba Cloud | Include `alicloud` in `jit_providers` | Configure the directory and access configuration IDs. Verify Cloud SSO synchronization and removal. |

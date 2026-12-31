@@ -58,6 +58,11 @@ resource "aws_wafv2_web_acl" "slack_ingress" {
   # thing to put back into `count {}` -- a blocked interactive payload
   # presents as a modal that never opens or a button click that does nothing,
   # with NO application log line, because the request never reaches Lambda.
+  #
+  # The group's BODY rules only count. Slack sends the whole form back on each
+  # interaction, so a normal request passes 8 KB, and a written reason may name
+  # an address or a path. Every request is authenticated by its Slack signature.
+  # The other rules of the group still block.
   rule {
     name     = "aws-common-rules"
     priority = 3
@@ -70,6 +75,46 @@ resource "aws_wafv2_web_acl" "slack_ingress" {
       managed_rule_group_statement {
         name        = "AWSManagedRulesCommonRuleSet"
         vendor_name = "AWS"
+
+        # bodies over 8 KB: a form with many roles or a long reason
+        rule_action_override {
+          name = "SizeRestrictions_BODY"
+          action_to_use {
+            count {}
+          }
+        }
+
+        # a reason that quotes a URL with an IP address
+        rule_action_override {
+          name = "GenericRFI_BODY"
+          action_to_use {
+            count {}
+          }
+        }
+
+        # a reason that names the instance metadata address
+        rule_action_override {
+          name = "EC2MetaDataSSRF_BODY"
+          action_to_use {
+            count {}
+          }
+        }
+
+        # a reason that quotes a relative path such as ../
+        rule_action_override {
+          name = "GenericLFI_BODY"
+          action_to_use {
+            count {}
+          }
+        }
+
+        # a reason that quotes HTML or script
+        rule_action_override {
+          name = "CrossSiteScripting_BODY"
+          action_to_use {
+            count {}
+          }
+        }
       }
     }
 

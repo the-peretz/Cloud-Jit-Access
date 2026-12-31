@@ -772,6 +772,25 @@ def _rate_limited_response() -> dict:
     return _error_response(429, "rate_limited", "API rate limit exceeded")
 
 
+def _refuse_unverified_origin(event: dict) -> dict | None:
+    """The 403 for a web request refused by ``src.api.origin_verify``, else None."""
+    from src.api import origin_verify
+
+    presented = ""
+    headers = event.get("headers") or {}
+    if isinstance(headers, dict):
+        for key, value in headers.items():
+            if isinstance(key, str) and key.casefold() == origin_verify.ORIGIN_VERIFY_HEADER:
+                presented = value if isinstance(value, str) else ""
+    if origin_verify.origin_allowed(presented, event.get("rawPath") or ""):
+        return None
+    return {
+        "statusCode": 403,
+        "headers": {"content-type": "application/json"},
+        "body": json.dumps(origin_verify.rejection_body("boundary")),
+    }
+
+
 def handle_web_request(event: dict) -> dict:
     """INGRESS for the web/API surface.
 
@@ -815,6 +834,12 @@ def handle_web_request(event: dict) -> dict:
     from src.security.console_roles import is_console_roles_path
     from src.security.web_github import is_github_web_path
 
+    # The same origin check, mode and secret as the general API, ahead of every
+    # route: this process answers several of them itself.
+    refused = _refuse_unverified_origin(event)
+    if refused is not None:
+        return refused
+
     # One spelling of the path before ANY route matching, and the forwarded event
     # carries it too: a percent-encoded variant must not miss a matcher here and
     # be decoded into a protected route downstream. Not behind a flag.
@@ -846,6 +871,11 @@ def handle_web_request(event: dict) -> dict:
     credential = web_ingress.classify_credential(authorization)
     route = web_ingress.normalize_route(path)
     identity_route = route == "/v1/identity" or route.startswith("/v1/identity/")
+    # A CORS preflight carries no credential and the browser needs it answered, so it is
+    # forwarded anonymously (credentials stripped, no assertion), as for the GitHub and
+    # console-role routes below.
+    if identity_route and web_ingress.request_method(event) == "OPTIONS":
+        return _forward_web(web_ingress.strip_credentials(event))
     if identity_route and credential != web_ingress.CREDENTIAL_HUMAN:
         return _error_response(403, "not_authorized", "Console administrator required.")
 
@@ -4876,6 +4906,7 @@ MANIFEST = EntrypointManifest(
         "SSM_JUMPCLOUD_BROKER_CLIENT_SECRET",
         "SSM_SLACK_BOT_TOKEN",
         "SSM_SLACK_SIGNING_SECRET",
+        "TOKEN_FAMILY_TOMBSTONES_TABLE",
         "WEB_ASSERTION_KEY_ID",
         "WORKFLOWS_TABLE",
     ),

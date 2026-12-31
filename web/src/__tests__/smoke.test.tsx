@@ -21,7 +21,7 @@ describe("scaffold", () => {
         }}
       />,
     );
-    expect(screen.getByRole("button", { name: /sign in with jumpcloud/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^sign in$/i })).toBeInTheDocument();
     expect(screen.queryByRole("navigation", { name: "Primary" })).not.toBeInTheDocument();
   });
 

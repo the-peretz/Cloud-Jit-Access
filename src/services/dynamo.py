@@ -1934,9 +1934,10 @@ def mark_grant_expiry_due(
         raise
 
 
-def hand_off_due_grant_pending_to_granted(
+def _hand_off_grant_pending_to_granted(
     request_id: str,
     *,
+    extra_condition: str,
     attempt_id: str,
     operation_id: str,
     reconciliation_generation: int,
@@ -1947,19 +1948,7 @@ def hand_off_due_grant_pending_to_granted(
     source: str,
     final_status: str,
 ) -> bool:
-    """Move a ``grant_pending`` row whose scheduled expiry is already due to ``granted``, under the
-    reconciliation fence, so a queued retire can act on it (Plan 2 Task 5a, rulings R5-15 and R5-19).
-
-    The provider confirmed the grant, so ``granted`` is true. The durable retire marker (the R5-12 attributes)
-    is written in the SAME conditional update, so the intent exists the instant the row leaves
-    ``grant_pending``: a crash before the enqueue still leaves a row that convergence retries from its marker.
-    The first request wins (``if_not_exists``: a marker an earlier deferred retire wrote is kept).
-
-    Nothing else changes: ``scheduler_name``, ``expires_at`` and ``grant_expiry_due_at`` stay, which is what
-    the retire's schedule-fenced expiry write needs and what makes ``finalize_approval`` refuse the row. The
-    normal ``grant_pending -> granted`` transition refuses a row with ``grant_expiry_due_at`` (expiry wins);
-    this is the one other writer, and it requires that attribute. False when the fence no longer holds.
-    """
+    """The fenced ``grant_pending -> granted`` write which carries the retire marker."""
     for field_name, value in (
         ("request_id", request_id),
         ("attempt_id", attempt_id),
@@ -2014,9 +2003,7 @@ def hand_off_due_grant_pending_to_granted(
                 "AND processing_attempt_id = :attempt_id "
                 "AND provider_operation_id = :operation_id "
                 "AND reconciliation_generation = :reconciliation_generation "
-                "AND reconciliation_owner = :reconciliation_owner "
-                "AND attribute_exists(grant_expiry_due_at) "
-                "AND attribute_exists(scheduler_name) AND attribute_exists(expires_at)"
+                "AND reconciliation_owner = :reconciliation_owner" + extra_condition
             ),
             ExpressionAttributeNames={"#status": "status"},
             ExpressionAttributeValues=values,
@@ -2026,6 +2013,83 @@ def hand_off_due_grant_pending_to_granted(
         if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
             return False
         raise
+
+
+def hand_off_due_grant_pending_to_granted(
+    request_id: str,
+    *,
+    attempt_id: str,
+    operation_id: str,
+    reconciliation_generation: int,
+    reconciliation_owner: str,
+    requested_by: str,
+    actor_type: str,
+    reason: str | None,
+    source: str,
+    final_status: str,
+) -> bool:
+    """Move a ``grant_pending`` row whose scheduled expiry is already due to ``granted``, under the
+    reconciliation fence, so a queued retire can act on it (Plan 2 Task 5a, rulings R5-15 and R5-19).
+
+    The provider confirmed the grant, so ``granted`` is true. The durable retire marker (the R5-12 attributes)
+    is written in the SAME conditional update, so the intent exists the instant the row leaves
+    ``grant_pending``: a crash before the enqueue still leaves a row that convergence retries from its marker.
+    The first request wins (``if_not_exists``: a marker an earlier deferred retire wrote is kept).
+
+    Nothing else changes: ``scheduler_name``, ``expires_at`` and ``grant_expiry_due_at`` stay, which is what
+    the retire's schedule-fenced expiry write needs and what makes ``finalize_approval`` refuse the row. The
+    normal ``grant_pending -> granted`` transition refuses a row with ``grant_expiry_due_at`` (expiry wins);
+    this is the one other writer, and it requires that attribute. False when the fence no longer holds.
+    """
+    return _hand_off_grant_pending_to_granted(
+        request_id,
+        extra_condition=(
+            " AND attribute_exists(grant_expiry_due_at) "
+            "AND attribute_exists(scheduler_name) AND attribute_exists(expires_at)"
+        ),
+        attempt_id=attempt_id,
+        operation_id=operation_id,
+        reconciliation_generation=reconciliation_generation,
+        reconciliation_owner=reconciliation_owner,
+        requested_by=requested_by,
+        actor_type=actor_type,
+        reason=reason,
+        source=source,
+        final_status=final_status,
+    )
+
+
+def hand_off_offboarded_grant_pending_to_granted(
+    request_id: str,
+    *,
+    attempt_id: str,
+    operation_id: str,
+    reconciliation_generation: int,
+    reconciliation_owner: str,
+    requested_by: str,
+    actor_type: str,
+    reason: str | None,
+    source: str,
+    final_status: str,
+) -> bool:
+    """:func:`hand_off_due_grant_pending_to_granted` for a requester who was offboarded: no expiry has to be due.
+
+    A queued retire cannot act on ``grant_pending``, and the de-provision marker refuses the normal
+    ``-> granted`` write. The retire marker written here keeps the row from being finalized.
+    """
+    return _hand_off_grant_pending_to_granted(
+        request_id,
+        extra_condition="",
+        attempt_id=attempt_id,
+        operation_id=operation_id,
+        reconciliation_generation=reconciliation_generation,
+        reconciliation_owner=reconciliation_owner,
+        requested_by=requested_by,
+        actor_type=actor_type,
+        reason=reason,
+        source=source,
+        final_status=final_status,
+    )
 
 
 def mark_invariant_alerted(
@@ -2150,7 +2214,12 @@ def expire_grant_pending_after_reconciliation(
         raise
 
 
-def transition_request_status(
+#: The writes which record a grant are checked against the de-provision marker. That check reads a table which this
+#: module's importers must not reach, so ``services.grant_writes`` composes them from the builders below.
+_RECORDS_A_GRANT = "this write records a grant: use services.grant_writes"
+
+
+def _request_status_write(
     request_id: str,
     *,
     expected_statuses: tuple[str, ...],
@@ -2158,7 +2227,8 @@ def transition_request_status(
     approver_id: str | None = None,
     resolved: bool = False,
     finalization_attempt_id: str | None = None,
-) -> bool:
+) -> dict:
+    """``update_item``'s expression arguments for a request status transition."""
     if not expected_statuses:
         raise ValueError("expected_statuses must not be empty")
 
@@ -2200,14 +2270,36 @@ def transition_request_status(
     if removals:
         update_expression += " REMOVE " + ", ".join(removals)
 
+    return {
+        "UpdateExpression": update_expression,
+        "ConditionExpression": condition_expression,
+        "ExpressionAttributeValues": values,
+        "ExpressionAttributeNames": names,
+    }
+
+
+def transition_request_status(
+    request_id: str,
+    *,
+    expected_statuses: tuple[str, ...],
+    status: str,
+    approver_id: str | None = None,
+    resolved: bool = False,
+    finalization_attempt_id: str | None = None,
+) -> bool:
+    """A plain conditional status transition. ``finalizing -> approved`` is ``services.grant_writes``' to make."""
+    if status == "approved" and set(expected_statuses) == {"finalizing"}:
+        raise ValueError(_RECORDS_A_GRANT)
+    write = _request_status_write(
+        request_id,
+        expected_statuses=expected_statuses,
+        status=status,
+        approver_id=approver_id,
+        resolved=resolved,
+        finalization_attempt_id=finalization_attempt_id,
+    )
     try:
-        _get_dynamodb().Table(get_table_name("access_requests")).update_item(
-            Key={"request_id": request_id},
-            UpdateExpression=update_expression,
-            ConditionExpression=condition_expression,
-            ExpressionAttributeValues=values,
-            ExpressionAttributeNames=names,
-        )
+        _get_dynamodb().Table(get_table_name("access_requests")).update_item(Key={"request_id": request_id}, **write)
         return True
     except ClientError as error:
         if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
@@ -2275,24 +2367,30 @@ def transition_agent_admin_decision(
     next_status: str,
     admin_approver_id: str,
     admin_decided_at: str,
+    denial_reason: str | None = None,
 ) -> bool:
+    update_expression = (
+        "SET #status = :next_status, status_updated_at = :now, resolved_at = :now, "
+        "admin_approver_id = :admin_approver_id, admin_decided_at = :admin_decided_at, "
+        "admin_decision_status = :next_status"
+    )
+    values = {
+        ":expected_status": expected_status,
+        ":next_status": next_status,
+        ":now": _utc_now().isoformat(),
+        ":admin_approver_id": admin_approver_id,
+        ":admin_decided_at": admin_decided_at,
+    }
+    if denial_reason is not None:
+        update_expression += ", denial_reason = :denial_reason"
+        values[":denial_reason"] = denial_reason
     try:
         _get_dynamodb().Table(get_table_name("access_requests")).update_item(
             Key={"request_id": request_id},
-            UpdateExpression=(
-                "SET #status = :next_status, status_updated_at = :now, resolved_at = :now, "
-                "admin_approver_id = :admin_approver_id, admin_decided_at = :admin_decided_at, "
-                "admin_decision_status = :next_status"
-            ),
+            UpdateExpression=update_expression,
             ConditionExpression="#status = :expected_status",
             ExpressionAttributeNames={"#status": "status"},
-            ExpressionAttributeValues={
-                ":expected_status": expected_status,
-                ":next_status": next_status,
-                ":now": _utc_now().isoformat(),
-                ":admin_approver_id": admin_approver_id,
-                ":admin_decided_at": admin_decided_at,
-            },
+            ExpressionAttributeValues=values,
         )
         return True
     except ClientError as error:
@@ -2301,12 +2399,32 @@ def transition_agent_admin_decision(
         raise
 
 
+def latest_agent_credential_expiry(request_id: str) -> Optional[str]:
+    """When the last credential recorded for ``request_id`` in the issuance ledger expires.
+
+    ``None`` when the ledger has no row for it. A read failure or a malformed row raises.
+    Read with short timeouts and no SDK retries: a revocation waits on the answer.
+    """
+    table = get_interaction_dynamodb().Table(get_table_name("agent_issuances"))
+    query = {"KeyConditionExpression": Key("request_id").eq(request_id), "ConsistentRead": True}
+    latest = None
+    while True:
+        page = table.query(**query)
+        for item in page.get("Items", []):
+            expiry = datetime.fromisoformat(item["issued_at"]) + timedelta(seconds=int(item["ttl_seconds"]))
+            latest = expiry if latest is None else max(latest, expiry)
+        if not page.get("LastEvaluatedKey"):
+            return latest.isoformat() if latest else None
+        query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
 def claim_request_processing(
     request_id: str,
     *,
     approver_id: str,
     attempt_id: str,
     lease_seconds: int,
+    approval_started_at: Optional[str] = None,
 ) -> bool:
     for field_name, value in (
         ("request_id", request_id),
@@ -2328,7 +2446,7 @@ def claim_request_processing(
             UpdateExpression=(
                 "SET #status = :processing, status_updated_at = :now, "
                 "processing_started_at = :now, processing_attempt_id = :attempt_id, "
-                "approver_id = :approver_id "
+                "approver_id = :approver_id, approval_started_at = :approval_started_at "
                 "REMOVE resolved_at, denial_reason, provider_operation_id, grant_started_at, "
                 "granted_at, scheduler_arn, scheduler_name, expires_at, "
                 "provider_principal_id, provider_permission_id, "
@@ -2353,6 +2471,7 @@ def claim_request_processing(
                 ":now": now_iso,
                 ":attempt_id": attempt_id,
                 ":approver_id": approver_id,
+                ":approval_started_at": approval_started_at or now_iso,
             },
         )
         return True
@@ -2366,7 +2485,7 @@ def claim_request_processing(
             UpdateExpression=(
                 "SET #status = :processing, status_updated_at = :now, "
                 "processing_started_at = :now, processing_attempt_id = :attempt_id, "
-                "approver_id = :approver_id "
+                "approver_id = :approver_id, approval_started_at = :approval_started_at "
                 "REMOVE resolved_at, denial_reason, provider_operation_id, "
                 "superseded_by_request_id"
             ),
@@ -2382,6 +2501,7 @@ def claim_request_processing(
                 ":stale_before": stale_before,
                 ":attempt_id": attempt_id,
                 ":approver_id": approver_id,
+                ":approval_started_at": approval_started_at or now_iso,
             },
         )
         return True
@@ -2590,7 +2710,7 @@ def _provider_transition_parts(
 ) -> _TransitionParts:
     """Pure builder for the SET / REMOVE / condition of a fenced provider-request transition.
 
-    Arguments are already validated by the caller. Shared by ``_transition_provider_request`` and
+    Arguments are already validated by the caller. Shared by ``_provider_transition_write`` and
     ``lane_request_store`` so the OCI ``-> granted`` transactions can never drift from the plain update.
     Names: ``#status`` -> ``status``.
     """
@@ -2668,7 +2788,7 @@ def _provider_transition_parts(
     return _TransitionParts(setters, removals, condition, values)
 
 
-def _transition_provider_request(
+def _provider_transition_write(
     request_id: str,
     *,
     expected_status: str,
@@ -2683,7 +2803,8 @@ def _transition_provider_request(
     reconciliation_owner: str | None = None,
     clear_schedule: bool = False,
     denial_reason: str | None = None,
-) -> bool:
+) -> dict:
+    """Validate a fenced provider-request transition and return ``update_item``'s expression arguments."""
     for field_name, value in (
         ("request_id", request_id),
         ("attempt_id", attempt_id),
@@ -2740,14 +2861,20 @@ def _transition_provider_request(
         clear_schedule=clear_schedule,
         denial_reason=denial_reason,
     )
+    return {
+        "UpdateExpression": parts.update_expression,
+        "ConditionExpression": parts.condition,
+        "ExpressionAttributeNames": {"#status": "status"},
+        "ExpressionAttributeValues": parts.values,
+    }
+
+
+def _transition_provider_request(request_id: str, *, status: str, **transition) -> bool:
+    if status == "granted":
+        raise ValueError(_RECORDS_A_GRANT)
+    write = _provider_transition_write(request_id, status=status, **transition)
     try:
-        _get_dynamodb().Table(get_table_name("access_requests")).update_item(
-            Key={"request_id": request_id},
-            UpdateExpression=parts.update_expression,
-            ConditionExpression=parts.condition,
-            ExpressionAttributeNames={"#status": "status"},
-            ExpressionAttributeValues=parts.values,
-        )
+        _get_dynamodb().Table(get_table_name("access_requests")).update_item(Key={"request_id": request_id}, **write)
         return True
     except ClientError as error:
         if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
@@ -4605,40 +4732,6 @@ def touch_scim_token_last_used(token_id: str, *, now_iso: str, cutoff_iso: str) 
         raise
 
 
-def write_scim_token_bucket_tokens(
-    token_id: str,
-    *,
-    tokens: Decimal,
-    updated_at: Decimal,
-    expected_tokens: Optional[Decimal],
-    expected_updated_at: Optional[Decimal],
-) -> bool:
-    """Conditional bucket write on the ScimTokens table. Same algorithm and
-    same condition discipline as ``write_api_key_bucket_tokens`` above -- see
-    that docstring for why the condition keys on the stored token count."""
-    values: dict = {":tokens": tokens, ":now": updated_at}
-    if expected_tokens is None or expected_updated_at is None:
-        condition = "attribute_exists(token_id) AND attribute_not_exists(bucket_updated_at)"
-    else:
-        condition = (
-            "attribute_exists(token_id) AND bucket_tokens = :expected_tokens AND bucket_updated_at = :expected_at"
-        )
-        values[":expected_tokens"] = expected_tokens
-        values[":expected_at"] = expected_updated_at
-    try:
-        _get_dynamodb().Table(get_table_name("scim_tokens")).update_item(
-            Key={"token_id": token_id},
-            UpdateExpression="SET bucket_tokens = :tokens, bucket_updated_at = :now",
-            ConditionExpression=condition,
-            ExpressionAttributeValues=values,
-        )
-        return True
-    except ClientError as error:
-        if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
-            return False
-        raise
-
-
 # --- Phase 6: SCIM users and groups (src/core/scim_store.py) ---------------
 #
 # Raw table operations only. Mirrors the Phase 5 api_keys / Phase 6
@@ -4738,22 +4831,28 @@ def scan_scim_user_items() -> list[dict]:
     return items
 
 
-def update_scim_user_attributes(scim_id: str, attributes: dict) -> bool:
+def update_scim_user_attributes(scim_id: str, attributes: dict, *, expected_email: Optional[str] = None) -> bool:
     """SET the given top-level attributes on an existing user row.
 
-    Returns False if the row does not exist. Callers never pass ``group_ids``
-    here -- the derived index has its own writer below.
+    Returns False if the row does not exist, or if ``expected_email`` is given and
+    the row no longer holds it. Callers never pass ``group_ids`` here -- the
+    derived index has its own writer below.
     """
     if not attributes:
         return True
     names = {f"#a{i}": key for i, key in enumerate(attributes)}
     values = {f":v{i}": value for i, value in enumerate(attributes.values())}
     assignments = ", ".join(f"{name} = {value}" for name, value in zip(names, values))
+    condition = "attribute_exists(scim_id)"
+    if expected_email is not None:
+        names["#email"] = "email"
+        values[":expected_email"] = expected_email
+        condition += " AND #email = :expected_email"
     try:
         _get_dynamodb().Table(get_table_name("scim_users")).update_item(
             Key={"scim_id": scim_id},
             UpdateExpression=f"SET {assignments}",
-            ConditionExpression="attribute_exists(scim_id)",
+            ConditionExpression=condition,
             ExpressionAttributeNames=names,
             ExpressionAttributeValues=values,
         )
@@ -4764,14 +4863,25 @@ def update_scim_user_attributes(scim_id: str, attributes: dict) -> bool:
         raise
 
 
-def update_scim_user_group_ids(scim_id: str, group_ids: list, updated_at: str) -> bool:
-    """Overwrite the DERIVED group_ids index on one user row."""
+def _list_unchanged_condition(attribute: str, expected: Optional[list]) -> tuple[str, dict]:
+    """The condition that a list attribute still holds what the caller read (``None``: the row had none)."""
+    if expected is None:
+        return f"attribute_exists(scim_id) AND attribute_not_exists({attribute})", {}
+    return f"attribute_exists(scim_id) AND {attribute} = :expected", {":expected": expected}
+
+
+def update_scim_user_group_ids(scim_id: str, group_ids: list, updated_at: str, *, expected: Optional[list]) -> bool:
+    """Replace the DERIVED group_ids index on one user row, only if it still equals ``expected``.
+
+    False if the row is gone or the list changed since it was read.
+    """
+    condition, values = _list_unchanged_condition("group_ids", expected)
     try:
         _get_dynamodb().Table(get_table_name("scim_users")).update_item(
             Key={"scim_id": scim_id},
             UpdateExpression="SET group_ids = :g, updated_at = :now",
-            ConditionExpression="attribute_exists(scim_id)",
-            ExpressionAttributeValues={":g": group_ids, ":now": updated_at},
+            ConditionExpression=condition,
+            ExpressionAttributeValues={":g": group_ids, ":now": updated_at, **values},
         )
         return True
     except ClientError as error:
@@ -4880,14 +4990,45 @@ def batch_get_scim_group_ids(scim_ids) -> set[str]:
     return found
 
 
-def update_scim_group_member_ids(scim_id: str, member_ids: list, updated_at: str) -> bool:
-    """Overwrite the AUTHORITATIVE member_ids list on one group row."""
+def batch_get_scim_user_items(scim_ids) -> dict[str, dict]:
+    """``{scim_id: row}`` for the ids which name a user row, by key (consistent, chunks of 100).
+
+    Keys still unprocessed after five retries RAISE: a user who was merely not read must not look unknown.
+    """
+    wanted = sorted({i for i in scim_ids if isinstance(i, str) and i and not i.startswith(SCIM_TOMBSTONE_PREFIX)})
+    if not wanted:
+        return {}
+    table_name = get_table_name("scim_users")
+    resource = _get_dynamodb()
+    found: dict[str, dict] = {}
+    for start in range(0, len(wanted), _BATCH_GET_MAX_KEYS):
+        keys = [{"scim_id": i} for i in wanted[start : start + _BATCH_GET_MAX_KEYS]]
+        pending = {table_name: {"Keys": keys, "ConsistentRead": True}}
+        for attempt in range(_BATCH_GET_RETRIES + 1):
+            response = resource.batch_get_item(RequestItems=pending)
+            found.update((item["scim_id"], item) for item in response.get("Responses", {}).get(table_name, []))
+            pending = response.get("UnprocessedKeys") or {}
+            if not pending:
+                break
+            if attempt < _BATCH_GET_RETRIES:
+                time.sleep(_BATCH_GET_BACKOFF_SECONDS * 2**attempt)
+        else:
+            raise RuntimeError("scim user lookup incomplete")
+    return found
+
+
+def update_scim_group_member_ids(scim_id: str, member_ids: list, updated_at: str, *, expected: Optional[list]) -> bool:
+    """Replace the AUTHORITATIVE member_ids list on one group row, only if it still equals ``expected``.
+
+    False if the row is gone or the list changed since it was read.
+    """
+    condition, values = _list_unchanged_condition("member_ids", expected)
     try:
         _get_dynamodb().Table(get_table_name("scim_groups")).update_item(
             Key={"scim_id": scim_id},
             UpdateExpression="SET member_ids = :m, updated_at = :now",
-            ConditionExpression="attribute_exists(scim_id)",
-            ExpressionAttributeValues={":m": member_ids, ":now": updated_at},
+            ConditionExpression=condition,
+            ExpressionAttributeValues={":m": member_ids, ":now": updated_at, **values},
         )
         return True
     except ClientError as error:
@@ -5254,10 +5395,12 @@ def scan_oauth_token_items() -> list[dict]:
     """Every token row. Used ONLY by the two revoke-sweep paths (session-family
     kill on refresh reuse, and SCIM de-provision by email) -- never on the
     request hot path, where verification is a single keyed GetItem. See
-    dynamodb.tf on why no GSI backs these two reads."""
+    dynamodb.tf on why no GSI backs these two reads.
+
+    Strongly consistent: a revoke must see a token issued just before it."""
     table = _get_dynamodb().Table(get_table_name("oauth_tokens"))
     items: list[dict] = []
-    kwargs: dict = {}
+    kwargs: dict = {"ConsistentRead": True}
     while True:
         response = table.scan(**kwargs)
         items.extend(response.get("Items", []))

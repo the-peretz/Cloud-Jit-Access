@@ -1,7 +1,6 @@
 """Read-only probe: can the GitHub App see the facts team requests depend on?
 
-Run it with an installation token of the App (docs/github-jit-operations.md,
-"Team probe"). It reuses the read-only transport of ``github_jit_probe``: GET
+Run it with an installation token of the App. It reuses the read-only transport of ``github_jit_probe``: GET
 requests and GraphQL queries only.
 
 Each answer is a number, a boolean, a list of team ids, or null for "could not

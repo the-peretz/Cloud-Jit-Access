@@ -59,7 +59,7 @@ the public table still held five older rows -- GitHub silently enforcing a
 one-rule subset of what the console displays, which is this blocker's own
 failure mode in a new outfit. Seeding stays the out-of-band, provenance-
 recorded act; ``scripts/seed_protected_policy.py`` covers the document and the
-rollout gate in ``docs/github-jit-operations.md`` moves ``workflows`` from
+rollout gate moves ``workflows`` from
 optional to required-before-authoring.
 
 NO CLIENT VERSION ON A WORKFLOW BODY. ``WorkflowWriteRequest`` carries none and
