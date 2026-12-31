@@ -141,13 +141,16 @@ def _revoke_record(table, key_id: str, *, actor: str, actor_type: str, details: 
     emit(actor=actor, actor_type=actor_type, action="api_key.revoked", details={"key_id": key_id, **details})
 
 
-def revoke_keys_for_owner(owner_email: str, *, reason: str) -> list[str]:
+def revoke_keys_for_owner(owner_email: str, *, reason: str, covers=None, unclear: list | None = None) -> list[str]:
     """Revoke every live key of an offboarded user, in both tables. Idempotent.
 
     Two rules select a key: the user owns it, or the user created it (they saw
     its secret, whoever owns it now). Each table is processed independently: a
     failure in one never skips the other, and is logged with the lost-event
     token. Keys are never un-revoked, so a reactivated user does not get them back.
+
+    For an earlier address, ``covers`` is asked for each key's ``created_at``:
+    only ``True`` revokes, and ids it cannot place (``None``) go to ``unclear``.
     """
     from src.services.scim_deprovision import ALARM_TOKEN_EXTRA, DEPROVISION_LOST_EVENT
 
@@ -175,6 +178,12 @@ def revoke_keys_for_owner(owner_email: str, *, reason: str) -> list[str]:
                 why = "creator_offboarded"
             else:
                 continue
+            if covers is not None:
+                covered = covers(row.get("created_at"))
+                if covered is not True:
+                    if covered is None and unclear is not None:
+                        unclear.append(row["key_id"])
+                    continue
             try:
                 _revoke_record(
                     table,

@@ -42,6 +42,7 @@ def _exchange_and_authenticate(monkeypatch):
         lambda key, **kwargs: {"api_base_url": BASE}.get(key),
     )
     monkeypatch.setattr(web_ingress, "_policy_authority", lambda: _Authority())
+    monkeypatch.setattr("src.api.routers.oauth.sign_in_closed", lambda **kwargs: False)
     registered = {"client_id": CLIENT_ID, "redirect_uris": [REDIRECT], "client_name": "Connector"}
     with (
         patch("src.api.routers.oauth.consume_oauth_token", return_value=True),

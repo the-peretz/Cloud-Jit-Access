@@ -392,6 +392,12 @@ class TestSuccessPathEndToEnd:
                 AttributeDefinitions=[{"AttributeName": "account_id", "AttributeType": "S"}],
                 BillingMode="PAY_PER_REQUEST",
             )
+            client.create_table(
+                TableName="CloudAccess-DeprovisionMarkers",
+                KeySchema=[{"AttributeName": "email", "KeyType": "HASH"}],
+                AttributeDefinitions=[{"AttributeName": "email", "AttributeType": "S"}],
+                BillingMode="PAY_PER_REQUEST",
+            )
             from src.services import dynamo
 
             dynamo.reset_dynamodb()
@@ -503,3 +509,82 @@ class TestSuccessPathEndToEnd:
         # is a genuine no-op and not a path that never executed.
         client.chat_postMessage.assert_called_once()
         assert client.chat_postMessage.call_args.kwargs["channel"] == "U_REQUESTER"
+
+
+class TestOffboardedBeforeReconciliation(TestSuccessPathEndToEnd):
+    """A pending assignment confirmed after its requester was offboarded is removed, not completed."""
+
+    def _offboard(self, dynamodb, at="2026-08-25T09:00:00+00:00"):
+        dynamodb.Table("CloudAccess-DeprovisionMarkers").put_item(
+            Item={"email": "user@example.com", "deprovisioned_at": at}
+        )
+
+    def test_the_access_is_removed(self, dynamodb):
+        from src.services.dynamo import get_access_request
+
+        self._seed(dynamodb, pending_request())
+        self._offboard(dynamodb)
+        with patch("src.core.grants.revoke", return_value=MagicMock(status="revoked")) as revoke:
+            result = self._reconcile(MagicMock(), pending_request())
+
+        assert result == {"statusCode": 200, "result": "revoked"}
+        assert revoke.call_args.args[0] == "req-1"
+        assert get_access_request("req-1", consistent=True).status == "grant_pending"  # revoke is stubbed
+
+    def test_a_failed_removal_alerts_and_is_retried(self, dynamodb):
+        from src.services.dynamo import get_access_request
+
+        self._seed(dynamodb, pending_request())
+        self._offboard(dynamodb)
+        with (
+            patch("src.core.grants.revoke", side_effect=RuntimeError("provider down")),
+            patch("src.core.grants.notify_reconciliation_operators") as alert,
+            patch("src.services.grant_reconciliation.enqueue_grant_reconciliation") as enqueue,
+        ):
+            result = self._reconcile(MagicMock(), pending_request())
+
+        assert result == {"statusCode": 202, "result": "pending"}
+        alert.assert_called_once()
+        enqueue.assert_called_once()
+        assert get_access_request("req-1", consistent=True).status == "grant_pending"
+
+    def test_a_queued_removal_is_not_reported_as_done(self, dynamodb):
+        self._seed(dynamodb, pending_request())
+        self._offboard(dynamodb)
+        client = MagicMock()
+        with (
+            patch("src.core.grants.revoke", return_value=MagicMock(status="grant_pending")),
+            patch("src.services.grant_reconciliation.enqueue_grant_reconciliation") as enqueue,
+        ):
+            result = self._reconcile(client, pending_request())
+
+        assert result == {"statusCode": 202, "result": "pending"}
+        enqueue.assert_called_once()
+        client.chat_update.assert_not_called()
+
+    def test_a_removal_which_keeps_failing_alerts_once(self, dynamodb):
+        from src.core import grants
+
+        self._seed(dynamodb, pending_request())
+        with (
+            patch("src.core.grants.revoke", side_effect=RuntimeError("provider down")),
+            patch("src.core.grants.notify_reconciliation_operators", side_effect=[False, True, True]) as alert,
+        ):
+            outcomes = [grants.end_offboarded_grant("req-1", client=MagicMock(), alert_once=True) for _ in range(4)]
+
+        assert outcomes == [grants.NOT_REMOVED] * 4
+        # An undelivered alert is tried again; a delivered one is not repeated.
+        assert alert.call_count == 2
+
+    def test_an_offboarding_before_the_approval_does_not_block_it(self, dynamodb):
+        from src.services.dynamo import get_access_request
+
+        self._seed(dynamodb, pending_request())
+        self._offboard(dynamodb, at="2026-08-25T08:00:30+00:00")  # reactivated, then approved at 08:01
+
+        assert self._reconcile(MagicMock(), pending_request()) == {"statusCode": 200, "result": "granted"}
+        assert get_access_request("req-1", consistent=True).status == "approved"
+
+    # The inherited cases are already run by the parent class.
+    test_the_success_path_reaches_the_approved_rendering = None
+    test_without_coordinates_the_same_path_edits_nothing = None

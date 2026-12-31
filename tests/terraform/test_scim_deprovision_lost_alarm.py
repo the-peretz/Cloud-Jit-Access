@@ -140,7 +140,7 @@ def test_every_emission_is_marked_so_the_log_guard_passes_it_untouched():
             extra = [k for k in node.keywords if k.arg == "extra"]
             assert extra and getattr(extra[0].value, "id", "") == "ALARM_TOKEN_EXTRA", (rel, node.lineno)
             marked += 1
-    assert marked == 10
+    assert marked == 13
 
 
 def test_the_alarm_description_names_the_team_revoke_queue():

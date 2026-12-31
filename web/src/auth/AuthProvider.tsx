@@ -104,6 +104,9 @@ export function AuthProvider({ config, children, transport }: AuthProviderProps)
   // Bumped by sign-in and sign-out. An attempt started under an older value
   // must not touch in-memory state, even if its storage commit still matches.
   const epochRef = useRef(0);
+  // Whether the session behind the in-memory token was ever in storage. Where
+  // storage is unusable it never is, and its absence then means nothing.
+  const storedRef = useRef(false);
   // The attempt whose request is out, so a lock hold that expires can tell
   // whether the abandoned attempt still owns the session.
   const inflightRef = useRef<AttemptRef | null>(null);
@@ -130,6 +133,7 @@ export function AuthProvider({ config, children, transport }: AuthProviderProps)
    * a commit that could not be written (see renewUnderLock).
    */
   const adoptInMemory = useCallback((tokens: TokenResponse) => {
+    storedRef.current = readSession() !== null;
     setAccessToken(tokens.access_token);
     accessExpiresAt.current = Date.now() + tokens.expires_in * 1000;
     transition("authenticated", null);
@@ -252,6 +256,16 @@ export function AuthProvider({ config, children, transport }: AuthProviderProps)
     }
     return outcome;
   };
+
+  const endIfSessionGone = useCallback((): boolean => {
+    // `storedRef` stays set until the next sign-in, so every caller that still
+    // holds the old token, before the re-render, is told the same.
+    if (!storedRef.current || readSession() !== null) return false;
+    cancelTimers();
+    setAccessToken(null);
+    if (statusRef.current === "authenticated") transition("unauthenticated", null);
+    return true;
+  }, [cancelTimers, transition]);
 
   // Boot: restore from the stored refresh token, or show sign-in.
   useEffect(() => {
@@ -379,8 +393,8 @@ export function AuthProvider({ config, children, transport }: AuthProviderProps)
   }, [client, clientId, accessToken, cancelTimers, transition]);
 
   const value: AuthContextValue = useMemo(
-    () => ({ status, accessToken, error, signIn, signOut, completeSignIn }),
-    [status, accessToken, error, signIn, signOut, completeSignIn],
+    () => ({ status, accessToken, error, signIn, signOut, completeSignIn, endIfSessionGone }),
+    [status, accessToken, error, signIn, signOut, completeSignIn, endIfSessionGone],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

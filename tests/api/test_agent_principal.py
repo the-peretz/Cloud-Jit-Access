@@ -59,6 +59,7 @@ def oauth_tables(monkeypatch):
             ("CloudAccess-OauthClients", "client_id"),
             ("CloudAccess-OauthFlows", "flow_id"),
             ("CloudAccess-OauthTokens", "token_id"),
+            ("CloudAccess-TokenFamilyTombstones", "family_id"),
         ):
             resource.create_table(
                 TableName=name,

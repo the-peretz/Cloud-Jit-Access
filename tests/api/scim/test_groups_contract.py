@@ -358,7 +358,8 @@ class TestPatchContract:
         response = _patch(client, group_id, {"op": "remove", "path": f'members[value eq "{user_id}"]'})
         assert response.status_code == 200
         assert "scim.group_member_removed" not in _actions(stub_audit)
-        stub_enqueue.assert_not_called()
+        # A named removal is always queued: an earlier attempt may have removed the member and then failed.
+        assert [call.args[0] for call in stub_enqueue.call_args_list] == [user_id]
 
     def test_member_removal_enqueues_deprovision_with_the_removed_user_ids(self, client, stub_enqueue):
         first = _make_user(client, "dana")
@@ -417,7 +418,8 @@ class TestPatchContract:
         response = _patch(client, group_id, {"op": "replace", "path": "displayName", "value": "Data Team"})
         assert response.status_code == 200
         assert store.get_group(group_id)["member_ids"] == [user_id]
-        assert _actions(stub_audit) == []
+        assert store.get_group(group_id)["display_name"] == "Data Team"
+        assert _actions(stub_audit) == ["scim.group_updated"]
 
     def test_an_unparseable_member_filter_is_400_invalidPath(self, client):
         user_id = _make_user(client, "dana")
@@ -699,3 +701,125 @@ class TestWireLogging:
 
         records = [r for r in caplog.records if r.name == "src.api.scim.wirelog"]
         assert records == []
+
+
+class TestRepeatedRequestsRepairTheUserRow:
+    def test_removal_of_an_unlisted_member_cleans_the_row_and_deprovisions(self, client, stub_enqueue):
+        from src.api.scim import store
+
+        user_id = _make_user(client, "ann")
+        group_id = _make_group(client)
+        store.set_user_group_ids(user_id, [group_id], expected=[])
+
+        response = _patch(client, group_id, {"op": "remove", "path": f'members[value eq "{user_id}"]'})
+
+        assert response.status_code == 200
+        assert store.get_user(user_id)["group_ids"] == []
+        assert stub_enqueue.call_args.args[0] == user_id
+
+    def test_adding_a_listed_member_again_completes_the_row(self, client):
+        from src.api.scim import store
+
+        user_id = _make_user(client, "ann")
+        group_id = _make_group(client, members=[{"value": user_id}])
+        store.set_user_group_ids(user_id, [], expected=[group_id])
+
+        response = _patch(client, group_id, {"op": "add", "path": "members", "value": [{"value": user_id}]})
+
+        assert response.status_code == 200
+        assert store.get_user(user_id)["group_ids"] == [group_id]
+
+
+class TestPatchRenamesTheGroup:
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            {"op": "Replace", "path": "displayName", "value": "prod-readers"},
+            {"op": "replace", "value": {"id": "x", "displayName": "prod-readers"}},
+            {"op": "replace", "path": f"{GROUP_SCHEMA}:displayName", "value": "prod-readers"},
+        ],
+    )
+    def test_the_new_name_is_stored_and_audited(self, client, stub_audit, operation):
+        group_id = _make_group(client)
+
+        response = _patch(client, group_id, operation)
+
+        assert response.json()["displayName"] == "prod-readers"
+        assert client.get(f"/scim/v2/Groups/{group_id}", headers=AUTH).json()["displayName"] == "prod-readers"
+        assert "scim.group_updated" in _actions(stub_audit)
+
+    def test_a_blank_name_is_400_invalidValue(self, client):
+        response = _patch(client, _make_group(client), {"op": "replace", "path": "displayName", "value": " "})
+
+        assert response.status_code == 400
+        assert response.json()["scimType"] == "invalidValue"
+
+
+class TestNamedRemovalsSurviveARetry:
+    @pytest.mark.parametrize("method", ["patch", "put"])
+    def test_a_removal_which_failed_part_way_is_still_queued(self, client, stub_enqueue, method):
+        user_id = _make_user(client, "dana")
+        group_id = _make_group(client, members=[{"value": user_id}])
+        real = store.remove_group_member
+
+        def removed_then_failed(*args):
+            real(*args)
+            raise store.ConcurrentUpdate("lost the response")
+
+        with patch.object(store, "remove_group_member", side_effect=removed_then_failed):
+            if method == "patch":
+                _patch(client, group_id, {"op": "remove", "path": f'members[value eq "{user_id}"]'})
+            else:
+                client.put(f"/scim/v2/Groups/{group_id}", json={**JUMPCLOUD_CREATE_GROUP, "members": []}, headers=AUTH)
+
+        assert [call.args[0] for call in stub_enqueue.call_args_list] == [user_id]
+
+    def test_the_retry_of_a_patch_removal_is_queued_again(self, client, stub_enqueue):
+        user_id = _make_user(client, "dana")
+        group_id = _make_group(client, members=[{"value": user_id}])
+        operation = {"op": "remove", "path": f'members[value eq "{user_id}"]'}
+
+        _patch(client, group_id, operation)
+        stub_enqueue.reset_mock()
+        _patch(client, group_id, operation)
+
+        assert [call.args[0] for call in stub_enqueue.call_args_list] == [user_id]
+
+
+class TestAnUnchangedPutReadsLittle:
+    def test_members_are_read_in_batches_and_nothing_is_written(self, client, stub_audit, stub_enqueue):
+        members = [{"value": _make_user(client, f"user{index}")} for index in range(5)]
+        group_id = _make_group(client, members=members)
+        stub_audit.reset_mock()
+        core = store._scim_store_core
+
+        with (
+            patch.object(core, "get_user_record", wraps=core.get_user_record) as one_user,
+            patch.object(core, "get_user_records", wraps=core.get_user_records) as batches,
+            patch.object(core, "get_group_record", wraps=core.get_group_record) as groups,
+            patch.object(core, "write_user_group_ids") as user_writes,
+            patch.object(core, "write_group_member_ids") as group_writes,
+        ):
+            body = {**JUMPCLOUD_CREATE_GROUP, "members": members}
+            response = client.put(f"/scim/v2/Groups/{group_id}", json=body, headers=AUTH)
+
+        assert response.status_code == 200
+        assert one_user.call_count == 0
+        assert batches.call_count <= 2
+        assert groups.call_count <= 2
+        user_writes.assert_not_called()
+        group_writes.assert_not_called()
+        assert _actions(stub_audit) == ["scim.group_updated"]
+        stub_enqueue.assert_not_called()
+
+    def test_only_the_member_whose_row_disagrees_is_repaired(self, client):
+        members = [_make_user(client, "dana"), _make_user(client, "eli")]
+        group_id = _make_group(client, members=[{"value": member} for member in members])
+        store.set_user_group_ids(members[1], [], expected=[group_id])
+
+        with patch.object(store, "add_group_member", wraps=store.add_group_member) as add:
+            body = {**JUMPCLOUD_CREATE_GROUP, "members": [{"value": member} for member in members]}
+            client.put(f"/scim/v2/Groups/{group_id}", json=body, headers=AUTH)
+
+        assert [call.args[1] for call in add.call_args_list] == [members[1]]
+        assert store.get_user(members[1])["group_ids"] == [group_id]

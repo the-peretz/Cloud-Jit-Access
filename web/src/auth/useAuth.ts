@@ -9,6 +9,12 @@ export interface AuthContextValue {
   signIn(): Promise<void>;
   signOut(): Promise<void>;
   /**
+   * Call before using `accessToken`. True when the stored session this page was
+   * running on is gone (idle cap, or signed out elsewhere): the in-memory token
+   * has then been dropped, must not be sent, and a new sign-in is asked for.
+   */
+  endIfSessionGone(): boolean;
+  /**
    * Finish an authorization-code redirect, given the callback URL's query
    * string. Called only by CallbackPage. Resolves with the outcome — never
    * rejects — so the caller branches on the returned value rather than on
