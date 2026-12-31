@@ -404,7 +404,7 @@ variable "scim_liveness_alarm" {
     NOT a rollout flag and NOT in the flag registry. Set it true by a reviewed terraform.tfvars PR only
     AFTER the cloud_access.scim.request_authenticated line has been seen hourly for 48 h; the alarm treats
     missing data as breaching, so arming it before that would page on a metric with no history. A
-    `make kill` does not silence it (it reads this variable): set it back to false in a tfvars PR.
+    A kill switch does not silence it (it reads this variable): set it back to false in a tfvars PR.
   EOT
   type        = bool
   default     = false
@@ -457,12 +457,11 @@ variable "flag_github_jit_workers_enabled" {
                                            private key -- the ARN only; the PEM
                                            is stored out of band and never
                                            appears in Terraform)
-        image_digest                       sha256:<64 hex>, from `make github-digest`
+        image_digest                       sha256:<64 hex> of the published worker image
                                            (set via CI `-var image_digest=...`,
                                            never in terraform.tfvars)
 
-      See docs/github-jit-operations.md ("Deployment configuration values")
-      for how to obtain each one. Set the flag back to false to apply the
+      See docs/wiki/Providers.md for how to obtain each one. Set the flag back to false to apply the
       inert configuration.
     EOT
   }
@@ -657,12 +656,11 @@ variable "flag_github_jit_accept_requests" {
                                            private key -- the ARN only; the PEM
                                            is stored out of band and never
                                            appears in Terraform)
-        image_digest                       sha256:<64 hex>, from `make github-digest`
+        image_digest                       sha256:<64 hex> of the published worker image
                                            (set via CI `-var image_digest=...`,
                                            never in terraform.tfvars)
 
-      See docs/github-jit-operations.md ("Deployment configuration values")
-      for how to obtain each one. Set the flag back to false to apply the
+      See docs/wiki/Providers.md for how to obtain each one. Set the flag back to false to apply the
       inert configuration.
     EOT
   }
@@ -779,12 +777,11 @@ variable "flag_github_jit_grant_enabled" {
                                            private key -- the ARN only; the PEM
                                            is stored out of band and never
                                            appears in Terraform)
-        image_digest                       sha256:<64 hex>, from `make github-digest`
+        image_digest                       sha256:<64 hex> of the published worker image
                                            (set via CI `-var image_digest=...`,
                                            never in terraform.tfvars)
 
-      See docs/github-jit-operations.md ("Deployment configuration values")
-      for how to obtain each one. Set the flag back to false to apply the
+      See docs/wiki/Providers.md for how to obtain each one. Set the flag back to false to apply the
       inert configuration.
     EOT
   }
@@ -897,6 +894,8 @@ variable "github_actions" {
     branch       = string
     state_bucket = string
     lock_table   = string
+    # An account holds one GitHub OIDC provider. Name an existing one here; empty creates it.
+    oidc_provider_arn = optional(string, "")
   })
   default = null
   validation {
@@ -907,6 +906,13 @@ variable "github_actions" {
       can(regex("^[a-zA-Z0-9_.-]{3,255}$", var.github_actions.lock_table))
     )
     error_message = "Supply an exact owner/repo, branch, S3 state bucket and DynamoDB lock table."
+  }
+  validation {
+    condition = var.github_actions == null ? true : (
+      var.github_actions.oidc_provider_arn == "" ||
+      can(regex("^arn:aws:iam::${var.aws_account_id}:oidc-provider/token[.]actions[.]githubusercontent[.]com$", var.github_actions.oidc_provider_arn))
+    )
+    error_message = "oidc_provider_arn must be this account's token.actions.githubusercontent.com provider ARN."
   }
 }
 
@@ -1101,11 +1107,53 @@ variable "provider_settings" {
         "aws_gov_identity_store_id", "aws_gov_sso_instance_arn", "aws_gov_org_role_arn",
         "azure_primary_role_ids", "azure_primary_role_limits", "azure_dev_role_ids", "azure_dev_role_limits",
         "azure_research_role_ids", "azure_research_role_limits",
-        "gcp_role_ids", "gcp_role_limits", "oci_group_ids", "sandbox_pool_root_ou_id",
+        "gcp_role_ids", "gcp_role_limits", "gcp_excluded_folder_ids", "oci_group_ids", "sandbox_pool_root_ou_id",
+        "sandbox_keep_permission_set_arns", "sandbox_pool_roles", "sandbox_idle_check_mode",
         "role_config_ids", "alicloud_access_config_ids", "aws_permission_set_ids", "aws_gov_permission_set_ids",
         "isb_hub_account_id", "isb_api_url", "isb_lease_template_id", "ops_channel"
       ], key) && can(jsondecode(value))
     ])
     error_message = "Use only documented provider setting names with valid JSON values."
+  }
+  validation {
+    condition     = !var.flag_provider_gcp || contains(keys(var.provider_settings), "gcp_excluded_folder_ids")
+    error_message = "flag_provider_gcp requires gcp_excluded_folder_ids in provider_settings. If the row already exists in the config table, import it before applying (see docs/setup.md)."
+  }
+  validation {
+    condition = !contains(keys(var.provider_settings), "gcp_excluded_folder_ids") || try(
+      length(jsondecode(var.provider_settings["gcp_excluded_folder_ids"])) > 0 &&
+      alltrue([for folder in jsondecode(var.provider_settings["gcp_excluded_folder_ids"]) :
+        can(regex("^(folders/)?[0-9]+$", folder))
+    ]), false)
+    error_message = "gcp_excluded_folder_ids must be a nonempty JSON list of folder ID strings."
+  }
+  validation {
+    condition     = !var.flag_sandbox_leases || contains(keys(var.provider_settings), "sandbox_keep_permission_set_arns")
+    error_message = "flag_sandbox_leases requires sandbox_keep_permission_set_arns in provider_settings. If the row already exists in the config table, import it before applying (see docs/setup.md)."
+  }
+  validation {
+    condition = !contains(keys(var.provider_settings), "sandbox_keep_permission_set_arns") || try(
+      length(jsondecode(var.provider_settings["sandbox_keep_permission_set_arns"])) > 0 &&
+      alltrue([for entry in jsondecode(var.provider_settings["sandbox_keep_permission_set_arns"]) :
+        can(regex("^arn:aws[a-z-]*:sso:::permissionSet/ssoins-[0-9a-f]+/ps-[0-9a-f]+$", entry)) || try(
+          can(regex("^arn:aws[a-z-]*:sso:::permissionSet/ssoins-[0-9a-f]+/ps-[0-9a-f]+$", entry.permission_set_arn)) &&
+          contains(["USER", "GROUP"], entry.principal_type) && length(entry.principal_id) > 0,
+        false)
+    ]), false)
+    error_message = "sandbox_keep_permission_set_arns must be a nonempty JSON list of permission set ARNs, or objects with permission_set_arn, principal_type (USER or GROUP) and principal_id."
+  }
+  validation {
+    condition = !contains(keys(var.provider_settings), "sandbox_pool_roles") || try(
+      length(jsondecode(var.provider_settings["sandbox_pool_roles"])) > 0 &&
+      alltrue([for role in jsondecode(var.provider_settings["sandbox_pool_roles"]) :
+        can(regex("^[A-Za-z0-9_+=,.@-]{1,32}$", role))
+    ]), false)
+    error_message = "sandbox_pool_roles must be a nonempty JSON list of permission set names."
+  }
+  validation {
+    condition = !contains(keys(var.provider_settings), "sandbox_idle_check_mode") || try(
+      contains(["report", "enforce"], jsondecode(var.provider_settings["sandbox_idle_check_mode"])),
+    false)
+    error_message = "sandbox_idle_check_mode must be the JSON string report or enforce."
   }
 }

@@ -201,7 +201,7 @@ resource "aws_lambda_alias" "api_live" {
   function_name    = aws_lambda_function.api.function_name
   function_version = aws_lambda_function.api.version
 
-  # Mirrors aws_lambda_alias.main_live in lambda.tf exactly: make deploy
+  # Mirrors aws_lambda_alias.main_live in lambda.tf exactly: a deploy
   # (scripts/deploy_repoint_alias.py) publishes versions and repoints this
   # alias out-of-band on every code deploy; terraform owns the alias's
   # existence, the deploy pipeline owns which version it points at. Without

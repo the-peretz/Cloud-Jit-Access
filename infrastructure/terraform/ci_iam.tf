@@ -1,6 +1,6 @@
 # Optional plan access for an operator-controlled branch.
 resource "aws_iam_openid_connect_provider" "github" {
-  count          = var.github_actions == null ? 0 : 1
+  count          = try(var.github_actions.oidc_provider_arn == "", false) ? 1 : 0
   url            = "https://token.actions.githubusercontent.com"
   client_id_list = ["sts.amazonaws.com"]
   # `thumbprint_list` is Optional + Computed on this provider (verified
@@ -27,7 +27,7 @@ resource "aws_iam_role" "cab_ci_plan" {
     Version = "2012-10-17"
     Statement = [{
       Effect    = "Allow"
-      Principal = { Federated = aws_iam_openid_connect_provider.github[0].arn }
+      Principal = { Federated = try(aws_iam_openid_connect_provider.github[0].arn, var.github_actions.oidc_provider_arn) }
       Action    = "sts:AssumeRoleWithWebIdentity"
       Condition = {
         StringEquals = {
@@ -67,6 +67,55 @@ resource "aws_iam_role_policy" "cab_ci_plan_state" {
         Effect   = "Allow"
         Action   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"]
         Resource = ["arn:aws:dynamodb:${var.aws_region}:${var.aws_account_id}:table/${var.github_actions.lock_table}"]
+      },
+    ]
+  })
+}
+
+# ReadOnlyAccess reads SSM parameter values. A plan refreshes one parameter under /cloud-access-bot/, the
+# Terraform-managed origin-verify-secret; the sign-in, Slack and provider secrets are kept from this role.
+# The by-name denies list the secret name families, because a Deny cannot say "all but one" without also
+# covering unrelated parameters. The kms:Decrypt deny covers every SecureString in these paths, including
+# names added later, with origin-verify-secret as its one exception. oci_lane.tf denies the Oracle paths too.
+locals {
+  ci_plan_parameter_arn = "arn:aws:ssm:${var.aws_region}:${var.aws_account_id}:parameter"
+  ci_plan_denied_parameters = concat(
+    [for name in [
+      "*/*", "agent-*", "alicloud-*", "isb-*", "jumpcloud-*", "ops-*", "slack-*", "tencent-*",
+    ] : "${local.ci_plan_parameter_arn}/cloud-access-bot/${name}"],
+    ["${local.ci_plan_parameter_arn}${local.console_identity_path}/*", local.broker_secret_arn],
+  )
+}
+
+resource "aws_iam_role_policy" "cab_ci_plan_deny_secrets" {
+  count = var.github_actions == null ? 0 : 1
+  name  = "deny-secrets"
+  role  = aws_iam_role.cab_ci_plan[0].id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Deny"
+        Action   = ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParameterHistory"]
+        Resource = local.ci_plan_denied_parameters
+      },
+      {
+        Effect   = "Deny"
+        Action   = ["kms:Decrypt"]
+        Resource = "*"
+        Condition = {
+          StringLike = {
+            "kms:EncryptionContext:PARAMETER_ARN" = [
+              "${local.ci_plan_parameter_arn}/cloud-access-bot/*",
+              "${local.ci_plan_parameter_arn}${local.console_identity_path}/*",
+              local.broker_secret_arn,
+            ]
+          }
+          StringNotEquals = {
+            "kms:EncryptionContext:PARAMETER_ARN" = "${local.ci_plan_parameter_arn}${aws_ssm_parameter.origin_verify_secret.name}"
+          }
+        }
       },
     ]
   })

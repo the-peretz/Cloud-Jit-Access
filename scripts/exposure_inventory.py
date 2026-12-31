@@ -1,8 +1,7 @@
 """Read-only live-inventory script for rollout step 1 (2026-09-01 minimal
 public-exposure reduction, spec section 4 step 1: "Step 1: Read-only
-inventory"). An operator runs this with standing AdministratorAccess (see
-docs/runbooks/minimal-public-exposure-reduction.md section 8's audit of that
-deploy path), so it MUST be incapable of changing anything.
+inventory"). An operator runs this with standing AdministratorAccess, so it
+MUST be incapable of changing anything.
 
 READ-ONLY BY CONSTRUCTION. This module calls only List*/Get*/Describe* boto3
 APIs -- no create_*/delete_*/update_*/put_*/attach_*/detach_*/add_*/

@@ -508,7 +508,7 @@ resource "aws_cloudwatch_metric_alarm" "github_team_list_unusable" {
   metric_name = aws_cloudwatch_log_metric_filter.github_team_list_unusable_boundary.metric_transformation[0].name
   namespace   = aws_cloudwatch_log_metric_filter.github_team_list_unusable_boundary.metric_transformation[0].namespace
 
-  alarm_description  = "The GitHub team list could not be used, so a team request or approval was refused. Check first which cause= the slack-boundary log shows (search team_list_unavailable). cause=configuration is a deployment fault: the slack-boundary function lacks a setting the list needs, so check the last deploy. cause=damaged means the published list is incomplete or names another organization: check the cloud-access-bot-github-sync log for the last team sync. See docs/github-jit-operations.md, section 12.4."
+  alarm_description  = "The GitHub team list could not be used, so a team request or approval was refused. Check first which cause= the slack-boundary log shows (search team_list_unavailable). cause=configuration is a deployment fault: the slack-boundary function lacks a setting the list needs, so check the last deploy. cause=damaged means the published list is incomplete or names another organization: check the cloud-access-bot-github-sync log for the last team sync."
   alarm_actions      = [aws_sns_topic.ops_email.arn]
   treat_missing_data = "notBreaching"
 }
@@ -612,7 +612,7 @@ resource "aws_cloudwatch_metric_alarm" "sync_account_count_high" {
   metric_name = aws_cloudwatch_log_metric_filter.sync_account_count_high.metric_transformation[0].name
   namespace   = aws_cloudwatch_log_metric_filter.sync_account_count_high.metric_transformation[0].namespace
 
-  alarm_description  = "A provider has 300 or more accounts while the Slack account-search projection is off or killed, so the account picker is back on the paged path that drops accounts past 3 pages of 100. Restore the projection (make unkill FLAG=slack.account_search_projection, or fix flag_slack_account_search_projection) before more accounts are added."
+  alarm_description  = "A provider has 300 or more accounts while the Slack account-search projection is off or killed, so the account picker is back on the paged path that drops accounts past 3 pages of 100. Restore the projection (python -m scripts.operations unkill slack.account_search_projection, see docs/runbooks/operations.md, or fix flag_slack_account_search_projection) before more accounts are added."
   alarm_actions      = [aws_sns_topic.ops_email.arn]
   treat_missing_data = "notBreaching"
 }
@@ -649,7 +649,7 @@ resource "aws_cloudwatch_metric_alarm" "sync_role_catalog_problem" {
   metric_name = aws_cloudwatch_log_metric_filter.sync_role_catalog_problem.metric_transformation[0].name
   namespace   = aws_cloudwatch_log_metric_filter.sync_role_catalog_problem.metric_transformation[0].namespace
 
-  alarm_description  = "The Tencent/Alicloud role catalog sync failed, or a role catalog ops alert (a role or permission set added or removed, any of AWS, AWS GovCloud, Tencent, Alicloud) was not delivered or could not be built. Catalogs are left as they were. If sync-listing-failed is also firing for the same provider, the cause is its credentials or API: fix that first, because killing the flag only hides this stage. Check the revoke log for 'Role catalog' lines; kill switch: make kill FLAG=sync.provider_role_catalogs."
+  alarm_description  = "The Tencent/Alicloud role catalog sync failed, or a role catalog ops alert (a role or permission set added or removed, any of AWS, AWS GovCloud, Tencent, Alicloud) was not delivered or could not be built. Catalogs are left as they were. If sync-listing-failed is also firing for the same provider, the cause is its credentials or API: fix that first, because killing the flag only hides this stage. Check the revoke log for 'Role catalog' lines; kill switch: python -m scripts.operations kill sync.provider_role_catalogs, see docs/runbooks/operations.md."
   alarm_actions      = [aws_sns_topic.ops_email.arn]
   treat_missing_data = "notBreaching"
 }
@@ -671,8 +671,9 @@ resource "aws_cloudwatch_metric_alarm" "main_lambda_duration" {
   }
 }
 
-# Per-table: AWS/DynamoDB ThrottledRequests is published per-TableName, so a
-# dimensionless alarm matches no metric stream. Covers the tables whose
+# Per table: read plus write throttle events, which AWS/DynamoDB publishes by
+# TableName alone (ThrottledRequests also needs an Operation dimension). A side
+# with no events counts as zero. Covers the tables whose
 # throttling has a security consequence (grant ledger, config posture,
 # credentials) -- and the OAuth tables, which anonymous endpoints write.
 resource "aws_cloudwatch_metric_alarm" "dynamodb_throttles" {
@@ -689,16 +690,35 @@ resource "aws_cloudwatch_metric_alarm" "dynamodb_throttles" {
   alarm_name          = "${var.project_name}-dynamodb-throttles-${each.key}"
   comparison_operator = "GreaterThanThreshold"
   evaluation_periods  = 1
-  metric_name         = "ThrottledRequests"
-  namespace           = "AWS/DynamoDB"
-  period              = 300
-  statistic           = "Sum"
   threshold           = 5
   alarm_description   = "DynamoDB throttling on ${each.value}"
   alarm_actions       = local.ops_alarm_actions
+  treat_missing_data  = "notBreaching"
 
-  dimensions = {
-    TableName = each.value
+  metric_query {
+    id          = "throttles"
+    expression  = "SUM([FILL(reads, 0), FILL(writes, 0)])"
+    label       = "Read and write throttle events"
+    return_data = true
+  }
+
+  dynamic "metric_query" {
+    for_each = { reads = "ReadThrottleEvents", writes = "WriteThrottleEvents" }
+
+    content {
+      id = metric_query.key
+
+      metric {
+        metric_name = metric_query.value
+        namespace   = "AWS/DynamoDB"
+        period      = 300
+        stat        = "Sum"
+
+        dimensions = {
+          TableName = each.value
+        }
+      }
+    }
   }
 }
 

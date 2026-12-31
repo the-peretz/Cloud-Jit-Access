@@ -820,6 +820,22 @@ def test_slack_rest_api_is_regional_for_waf_attachment():
     assert 'types = ["REGIONAL"]' in api_tf
 
 
+def test_slack_ingress_common_rules_only_count_request_bodies():
+    """Slack echoes the whole form, with a free-text reason, in the request body."""
+    waf_tf = (TERRAFORM_DIR / "waf.tf").read_text()
+    common = waf_tf.split('name     = "aws-common-rules"', maxsplit=1)[1].split("visibility_config {", maxsplit=1)[0]
+    counted = re.findall(r'rule_action_override \{\s*name = "(\w+)"\s*action_to_use \{\s*count \{\}', common)
+    assert sorted(counted) == [
+        "CrossSiteScripting_BODY",
+        "EC2MetaDataSSRF_BODY",
+        "GenericLFI_BODY",
+        "GenericRFI_BODY",
+        "SizeRestrictions_BODY",
+    ]
+    # The group as a whole still blocks.
+    assert re.search(r"override_action \{\s*none \{\}", common)
+
+
 def test_slack_ingress_has_a_waf_with_rate_limit_and_managed_rules():
     waf_tf = (TERRAFORM_DIR / "waf.tf").read_text()
     assert 'resource "aws_wafv2_web_acl" "slack_ingress"' in waf_tf
@@ -864,9 +880,9 @@ def test_slack_ingress_has_a_waf_with_rate_limit_and_managed_rules():
         "visibility_config {", maxsplit=1
     )[0]
     assert re.search(r"priority = 3\b", common_rules_rule)
-    assert "override_action" in common_rules_rule
-    assert "none {}" in common_rules_rule
-    assert "count {}" not in common_rules_rule
+    # The group keeps its block actions; the named body overrides are pinned above.
+    assert re.search(r"override_action \{\s*none \{\}", common_rules_rule)
+    assert not re.search(r"override_action \{\s*count", common_rules_rule)
 
     # WAF logging REQUIRES the destination log group's NAME ATTRIBUTE to carry
     # this exact prefix -- AWS rejects the logging configuration with a
@@ -1059,11 +1075,10 @@ def test_apigw_5xx_alarm_names_the_real_rest_api():
     assert 'ApiName = "${var.project_name}-api"' in block
 
 
-def test_dynamodb_throttle_alarms_carry_a_table_dimension():
-    """AWS/DynamoDB ThrottledRequests is published per-TableName; the old
-    dimensionless alarm matched no metric stream at all (2026-08-17 audit F8).
-    Now for_each over the tables whose throttling has a security consequence,
-    with the TableName dimension bound to each.value."""
+def test_dynamodb_throttle_alarms_use_metrics_published_by_table_name():
+    """ReadThrottleEvents and WriteThrottleEvents exist per TableName alone
+    (ThrottledRequests also needs Operation). for_each over the tables whose
+    throttling has a security consequence, summing the two with missing as zero."""
     alarms_tf = (TERRAFORM_DIR / "alarms.tf").read_text()
     block = _alarm_block(alarms_tf, "dynamodb_throttles")
 
@@ -1094,8 +1109,11 @@ def test_dynamodb_throttle_alarms_carry_a_table_dimension():
     # metric_name/namespace/threshold are bound to THIS alarm's own block, not
     # anywhere in the file (waf_blocked_requests below also has a Sum
     # statistic and a numeric threshold, for instance).
-    assert 'metric_name         = "ThrottledRequests"' in block
-    assert 'namespace           = "AWS/DynamoDB"' in block
+    assert '{ reads = "ReadThrottleEvents", writes = "WriteThrottleEvents" }' in block
+    assert re.search(r'expression\s+=\s+"SUM\(\[FILL\(reads, 0\), FILL\(writes, 0\)\]\)"', block)
+    assert re.search(r'namespace\s+=\s+"AWS/DynamoDB"', block)
+    assert re.search(r'treat_missing_data\s+=\s+"notBreaching"', block)
+    assert "ThrottledRequests" not in block
     assert re.search(r"threshold\s+=\s+5\b", block)
 
 

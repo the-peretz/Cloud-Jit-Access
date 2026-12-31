@@ -236,6 +236,7 @@ export function makeSandboxHandlers({
         teams: state.teams,
         terms: SANDBOX_TERMS,
         accepting: state.accepting,
+        default_role: state.lease?.status === "active" ? "DevAdminAccess" : null,
       };
       return HttpResponse.json(body);
     }),

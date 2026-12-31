@@ -119,6 +119,27 @@ it.each([
   expect(draft().provider_settings[key]).toBe(JSON.stringify({ ReadOnly: value }));
 });
 
+it("drafts the settings Google Cloud and the sandbox require", () => {
+  const arn = "arn:aws:sso:::permissionSet/ssoins-1111111111111111/ps-1111111111111111";
+  const gcp = buildDraft("conservative", ["gcp"], {}, false);
+  expect(gcp.errors.join()).toContain("Folder IDs sync must never list");
+  const result = buildDraft("conservative", ["gcp", "sandbox"], {
+    gcp_excluded_folder_ids: "123, folders/456",
+    sandbox_keep_permission_set_arns: arn,
+    sandbox_pool_roles: "PowerUserAccess, ViewOnlyAccess",
+    sandbox_idle_check_mode: "enforce",
+  }, false);
+  expect(result.values.provider_settings).toMatchObject({
+    gcp_excluded_folder_ids: '["123","folders/456"]',
+    sandbox_keep_permission_set_arns: JSON.stringify([arn]),
+    sandbox_pool_roles: '["PowerUserAccess","ViewOnlyAccess"]',
+    sandbox_idle_check_mode: '"enforce"',
+  });
+  const without = buildDraft("conservative", ["sandbox"], {}, false);
+  expect(without.errors.join()).toContain("cleanup must keep");
+  expect(without.errors.join()).not.toContain("Optional");
+});
+
 const org = {
   login: "example", app_id: "1", organization_id: "2", installation_id: "3",
   private_key_secret_arn: "arn:aws:secretsmanager:us-east-1:000000000000:secret:example",

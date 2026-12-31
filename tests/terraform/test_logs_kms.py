@@ -219,9 +219,11 @@ def test_every_iam_kms_statement_names_specific_keys_never_star():
     assert statements, "the repo has IAM kms statements (the assertion-key Sign/Verify grants); the scan found none"
     for filename, statement in statements:
         if re.search(r'Effect\s*=\s*"Deny"', statement):
-            # A Deny on "*" restricts access, so it is not the finding this test guards against. The only one is
-            # cab-ci-plan's kms:Decrypt Deny for the OCI parameter keys (oci_lane.tf), conditioned on the parameter ARN.
-            assert filename == "oci_lane.tf" and "PARAMETER_ARN" in statement, f"{filename}: unexpected kms Deny"
+            # A Deny on "*" restricts access, so it is not the finding this test guards against. The only ones are
+            # cab-ci-plan's kms:Decrypt Denies (oci_lane.tf, ci_iam.tf), each conditioned on the parameter ARN.
+            assert filename in {"oci_lane.tf", "ci_iam.tf"} and "PARAMETER_ARN" in statement, (
+                f"{filename}: unexpected kms Deny"
+            )
             continue
         resource = re.search(r"Resource\s*=\s*(.*)", statement, re.S)
         assert resource, f"{filename}: kms statement without a Resource"

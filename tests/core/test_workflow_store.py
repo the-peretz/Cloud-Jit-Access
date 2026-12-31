@@ -82,6 +82,7 @@ def test_stored_numbers_keep_order_time_limit_and_duration_condition():
         BillingMode="PAY_PER_REQUEST",
     )
     with (
+        dynamo.default_resource_override(boto3.resource("dynamodb")),
         patch.object(dynamo, "get_workflow_item", _REAL_GET),
         patch.object(dynamo, "scan_workflow_items", _REAL_SCAN),
     ):

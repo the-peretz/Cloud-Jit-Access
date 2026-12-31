@@ -50,6 +50,27 @@ resource "aws_scheduler_schedule" "sandbox_idle_check" {
   }
 }
 
+# Grant-invariant sweep: the revoke Lambda's `sweep_grant_invariants` action, every 15 minutes on the live
+# alias. Always scheduled; the function's flags decide what a run does. With revoke.expiry_sweep off (the
+# default) or killed it returns "disabled" without reading any request.
+resource "aws_scheduler_schedule" "sweep_grant_invariants" {
+  name       = "${var.project_name}-sweep-grant-invariants"
+  group_name = aws_scheduler_schedule_group.main.name
+
+  schedule_expression          = "rate(15 minutes)"
+  schedule_expression_timezone = "UTC"
+
+  flexible_time_window {
+    mode = "OFF"
+  }
+
+  target {
+    arn      = aws_lambda_alias.revoke_live.arn
+    role_arn = aws_iam_role.scheduler_role.arn
+    input    = jsonencode({ action = "sweep_grant_invariants" })
+  }
+}
+
 # Keep-warm: ping the main Lambda every 5 minutes so it never goes Inactive
 # (cold reactivation is ~21s, which exceeds Slack's 3s timeout). Targets the
 # :live alias so the aliased/provisioned version stays warm.

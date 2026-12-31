@@ -19,7 +19,7 @@ tests/services/test_grant_execution_flag_migration.py.
 ABSENT MEANS `default`, WHICH IS WHY THE TIERS DIFFER. Rollout flags default
 False, so a deployment that forgot the variable is dark, not open. Kill-tier
 flags have no terraform variable at all and default True, so they are on
-everywhere until `make kill` subtracts them.
+everywhere until `scripts/kill_switch.py kill` subtracts them.
 
 THE KILL TIER SUBTRACTS, NEVER ADDS. `is_enabled` is
 `rollout_value(name) and not _killed(name)`, and `_killed` reads
@@ -475,7 +475,7 @@ FLAGS: dict[str, Flag] = {
             "source mapping and the grant credential broker -- AND whether new grants are "
             "authorized at all. Both a terraform `count` gate and a runtime flag: the authority "
             "(step 7, before a token is sent) and the grant worker (before execute_grant, so "
-            "it also stops a token already queued) read it through is_enabled, so `make kill` "
+            "it also stops a token already queued) read it through is_enabled, so a kill switch "
             "is the EMERGENCY BRAKE and stops new grants within ~30 s with no release. A kill "
             "cannot enable anything, and a grant already inside execute_grant completes. "
             "SEPARATE FROM INTAKE ON PURPOSE (accepting requests for review "
@@ -570,7 +570,7 @@ FLAGS: dict[str, Flag] = {
             "Exercises the kill-switch path end to end and gates nothing else. Spec 8's "
             "phase-5 live test kills it against production and expects every function's "
             "readiness action to report it false within 60 seconds, then unkills it. "
-            "Kill-tier: no terraform variable, default True, so `make kill` is the only thing "
+            "Kill-tier: no terraform variable, default True, so a kill switch is the only thing "
             "that can move it. PERMANENT ON PURPOSE -- it is the only way to prove the "
             "mechanism still works without subtracting something real."
         ),
@@ -620,7 +620,7 @@ def rollout_value(name: str) -> bool:
 
     ABSENT falls back to `flag.default` rather than to False. That is what
     makes the kill tier work: `platform.kill_switch_selftest` has no terraform
-    variable and no projection, so it is True everywhere until `make kill`
+    variable and no projection, so it is True everywhere until a kill switch
     subtracts it. For the rollout tier the default is False, so the fallback
     is the dark answer anyway.
 

@@ -32,12 +32,21 @@ def test_schedule_exists_maps_not_found_to_false_and_other_errors_to_none(outcom
 
 def test_schedule_exists_queries_the_revoke_group(monkeypatch):
     monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("SCHEDULE_GROUP", raising=False)
     client = MagicMock()
     with patch("src.services.scheduler.boto3.client", return_value=client) as make_client:
         scheduler.revocation_schedule_exists("revoke-r1")
     make_client.assert_called_once_with("scheduler", region_name="us-east-1")
     client.get_schedule.assert_called_once_with(Name="revoke-r1", GroupName=SCHEDULE_GROUP)
     assert SCHEDULE_GROUP == "cloud-access-bot"
+
+
+def test_schedule_exists_uses_the_configured_group(monkeypatch):
+    monkeypatch.setenv("SCHEDULE_GROUP", "another-project")
+    client = MagicMock()
+    with patch("src.services.scheduler.boto3.client", return_value=client):
+        assert scheduler.revocation_schedule_exists("revoke-r1") is True
+    client.get_schedule.assert_called_once_with(Name="revoke-r1", GroupName="another-project")
 
 
 def test_schedule_exists_only_reads_aws_region_from_environment():

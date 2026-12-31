@@ -12,8 +12,9 @@ def test_only_the_selected_branch_may_assume_the_optional_role():
     assert '"token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"' in IAM
     assert '"repo:${var.github_actions.repository}:ref:refs/heads/${var.github_actions.branch}"' in IAM
     assert "pull_request" not in IAM
-    assert "StringLike" not in IAM
-    assert "StringEquals" in IAM
+    trust = IAM.split('resource "aws_iam_role" "cab_ci_plan"', 1)[1].split("\nresource ", 1)[0]
+    assert "StringLike" not in trust
+    assert "StringEquals" in trust
 
 
 def test_no_administrative_ci_role_or_function_update():
