@@ -352,6 +352,7 @@ resource "aws_lambda_function" "revoke" {
       # only the env var was missing.
       TENCENT_USERS_TABLE           = aws_dynamodb_table.tencent_users.name
       ALICLOUD_USERS_TABLE          = aws_dynamodb_table.alicloud_users.name
+      AGENT_ISSUANCES_TABLE         = aws_dynamodb_table.agent_issuances.name
       TOKEN_FAMILY_TOMBSTONES_TABLE = aws_dynamodb_table.token_family_tombstones.name
       # The scheduled-expiry path (app_revoke.py:288) re-queues grant
       # reconciliation for a request that was still grant_pending when its

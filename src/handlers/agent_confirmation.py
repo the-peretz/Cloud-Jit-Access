@@ -12,7 +12,7 @@ never derived from the row's current status.
 import logging
 
 from src.core import agent_grants
-from src.core.errors import InvalidState, NotAuthorized, NotFound, PolicyViolation, ProviderDisabled
+from src.core.errors import InvalidState, NotAuthorized, NotFound, PolicyViolation, ProviderDisabled, Transient
 from src.handlers.slack_presenter import SlackMessagePresenter
 from src.models.request import AccessRequest
 from src.services.agent_confirmation_delivery import (  # noqa: F401 -- re-exported for existing callers/tests
@@ -255,6 +255,10 @@ def handle_agent_admin_action(body, client, respond=None) -> None:
         return
     except PolicyViolation:
         _rerender_terminal(client, body, None, request_id)
+        return
+    except Transient as exc:
+        # Nothing was decided: the message keeps its buttons.
+        presenter.notify_actor(actor_id, str(exc))
         return
 
     _rerender_terminal(client, body, request.status, request_id, denial_reason=request.denial_reason)

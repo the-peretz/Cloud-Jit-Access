@@ -16,9 +16,10 @@
  * WRAPPED IN AN EXPIRY STAMP and every read enforces it. The stamp is the
  * whole security property of this module: without it there is no cap.
  *
- * The cap is an IDLE timeout. `saveSession`/`touchSession` push the deadline
- * out a fresh hour, so someone actively working is never interrupted, while a
- * session left alone for an hour is gone.
+ * The cap is an IDLE timeout. `saveSession` (sign-in) and `touchSession` (user
+ * activity) push the deadline out a fresh hour, so someone actively working is
+ * never interrupted, while a session left alone for an hour is gone. A token
+ * rotation and an API request leave the deadline where it is.
  *
  * READ-TIME ENFORCEMENT, not timer-time. `loadSession` refuses and deletes an
  * expired entry itself, so a timer that never fired (laptop asleep, tab
@@ -283,13 +284,14 @@ export function ownsAttempt(attempt: AttemptRef): boolean {
 
 /**
  * Adopts the rotated token for an attempt that still owns the session, as a
- * new generation with no marker. Returns false when the attempt no longer owns
+ * new generation with no marker and the same idle deadline. Returns false when the attempt no longer owns
  * it (sign-in or sign-out intervened), and then writes nothing. THROWS when
  * the write itself fails.
  */
 export function commitAttempt(attempt: AttemptRef, token: string): boolean {
-  if (!ownsAttempt(attempt)) return false;
-  writeRecord({ token, gen: newId(), expiresAt: Date.now() + IDLE_TIMEOUT_MS, attemptId: null });
+  const current = readSession();
+  if (current === null || !ownsAttempt(attempt)) return false;
+  writeRecord({ token, gen: newId(), expiresAt: current.expiresAt, attemptId: null });
   return true;
 }
 

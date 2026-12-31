@@ -20,7 +20,7 @@ describe("humanizeAction", () => {
   /**
    * No single generic rule satisfies both shapes below: "request.created" uses
    * BOTH segments ("Request created") while an unknown "weird.custom_thing"
-   * uses only the LAST ("Custom thing"). So the nine shipped actions
+   * uses only the LAST ("Custom thing"). So the shipped actions
    * (src/core/audit.py ACTIONS) take a known-vocabulary branch, and anything
    * else falls back to the last segment.
    */
@@ -66,6 +66,13 @@ describe("humanizeAction", () => {
     for (const [action, label] of Object.entries(expected)) {
       expect(humanizeAction(action)).toBe(label);
     }
+  });
+
+  it("names the object of a change", () => {
+    expect(humanizeAction("ruleset.updated")).toBe("Ruleset updated");
+    expect(humanizeAction("api_key.revoked")).toBe("API key revoked");
+    expect(humanizeAction("grant.expire_failed")).toBe("Grant expire failed");
+    expect(humanizeAction("scim.user_deactivated")).toBe("SCIM user deactivated");
   });
 
   it("falls back to the sentence-cased last segment for an unknown action", () => {

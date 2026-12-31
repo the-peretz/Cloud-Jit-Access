@@ -602,17 +602,7 @@ def authenticate_request(authorization: str | None, request: Request | None = No
             if record is None:
                 logger.warning("scim token authentication failed")  # no credential material
                 return None
-            principal = principal_from_scim_token_record(record)
-            try:
-                allowed = rate_limit.consume_scim_token(record["token_id"])
-            except Exception:
-                # Fail OPEN like the cab_ branch: a verified credential
-                # must not be 429'd by a Dynamo blip.
-                logger.warning("scim rate limit check failed")
-                allowed = True
-            if not allowed and request is not None:
-                request.state.rate_limited = True
-            return principal
+            return principal_from_scim_token_record(record)
 
         if credential.startswith(API_KEY_PREFIX):
             # Production keys are authenticated only by trusted ingress.
@@ -728,11 +718,6 @@ class PrincipalMiddleware(BaseHTTPMiddleware):
                 enforce_path_binding(principal, request.url.path)
             except ApiError as error:
                 return self._binding_rejection(request, error)
-            # SCIM routes never depend on require_principal (the dependency
-            # that converts request.state.rate_limited into a 429 for /v1),
-            # so the exhausted-bucket rejection must happen here, SCIM-shaped.
-            if getattr(principal, "actor_type", "") == "scim" and getattr(request.state, "rate_limited", False):
-                return scim_error_response(429, "Too many requests")
             return await call_next(request)
         finally:
             current_session_id.reset(session_token)

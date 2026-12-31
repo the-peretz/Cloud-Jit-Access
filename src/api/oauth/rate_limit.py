@@ -58,9 +58,10 @@ SESSION_REFILL_PER_SECOND = 1.0
 #: /oauth/authorize and /oauth/callback are the anonymous browser legs of a
 #: login. authorize WRITES a flow row per request, so both legs share one
 #: per-IP bucket sized for a human retrying a login, not a scripted flood.
-#: Both legs of one login consume from the SAME bucket, so one login costs
-#: TWO tokens: capacity 30 = 15 back-to-back logins per IP, refill 0.5/s =
-#: one sustained login per ~4s.
+#: All steps of one login consume from the SAME bucket. A first-party login
+#: costs TWO tokens (authorize, callback): capacity 30 = 15 back-to-back logins
+#: per IP, refill 0.5/s = one sustained login per ~4s. A registered client login
+#: costs THREE (the confirmation form POST too): 10 back-to-back, one per ~6s.
 AUTHORIZE_CAPACITY = 30
 AUTHORIZE_REFILL_PER_SECOND = 0.5
 
