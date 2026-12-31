@@ -23,6 +23,7 @@ from src.core.lanes import (
 from src.core.flags import is_enabled
 from src.core.presenter import NULL_PRESENTER
 from src.core.sandbox import work_hook
+from src.services import direct_assignment
 from src.services.dynamo import (
     claim_grant_reconciliation,
     claim_retire_enqueue_alert,
@@ -1226,6 +1227,8 @@ def _fail_definitively(request, result, client, *, presenter_factory) -> dict:
             return _manual_review(client, request)
         if cancelled is not True:
             return _manual_review(client, request)
+    if request.direct_assignment_check:
+        direct_assignment.release_check(request.request_id, request.processing_attempt_id)
     lane_refusal = provider_error in LANE_DEFINITE_FAILURES and is_lane_provider(request.cloud_provider)
     reason = lane_notices.requester_refusal_text(request, provider_error) if lane_refusal else None
     if not _transition_reconciled(

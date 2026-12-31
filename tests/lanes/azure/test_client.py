@@ -260,17 +260,18 @@ def test_principal_name_is_a_get_by_object_id(client, fake_http):
     assert client.principal_name("object-id") is None
 
 
-def test_get_user_selects_exactly_three_fields(client, fake_http):
+def test_get_user_selects_the_account_state_and_addresses(client, fake_http):
     fake_http.reply_fixture(200, "user.json")
     assert client.get_user("a+x@example.net") == {
         "id": "object-id",
         "user_type": "Member",
         "account_enabled": True,
+        "addresses": [None],
     }
     (req,) = fake_http.requests
     assert (
         req.full_url
-        == "https://graph.microsoft.com/v1.0/users/a%2Bx%40example.net?$select=id,userType,accountEnabled"
+        == "https://graph.microsoft.com/v1.0/users/a%2Bx%40example.net?$select=id,userType,accountEnabled,mail,otherMails"
     )
     assert req.get_header("Authorization") == f"Bearer {GRAPH_SCOPE}"
     fake_http.reply(404)

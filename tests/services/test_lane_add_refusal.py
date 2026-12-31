@@ -224,6 +224,15 @@ def test_create_path_keeps_the_schedule_for_a_lane_refusal(scheduled_row, keep_f
     assert record.call_args.kwargs["schedule_kept"] is True
 
 
+def test_create_path_drops_the_schedule_when_the_account_is_someone_elses(scheduled_row, keep_flag_off):
+    with (
+        patch.object(approvals, "_record_provider_failure", return_value=True) as record,
+        patch.object(approvals.lane_notices, "notify_add_refusal"),
+    ):
+        _run(lambda *a, **k: failure("lane_user_email_mismatch"))
+    assert record.call_args.kwargs["schedule_kept"] is False
+
+
 def test_create_path_still_cancels_for_a_non_lane_failure(scheduled_row, keep_flag_off):
     with (
         patch.object(approvals, "_record_provider_failure", return_value=True) as record,

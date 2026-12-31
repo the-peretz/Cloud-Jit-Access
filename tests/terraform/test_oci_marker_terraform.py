@@ -170,7 +170,12 @@ def test_the_grant_worker_updates_access_requests_in_its_own_statement_and_keeps
     statements = _statements_naming(role, "aws_dynamodb_table.access_requests.arn")
 
     by_actions = {frozenset(_actions(s)): (policy, siblings) for policy, s, siblings in statements}
-    assert set(by_actions) == {frozenset({"dynamodb:GetItem"}), frozenset({"dynamodb:UpdateItem"})}
+    # Query is the status-index read for the existing-assignment check, again in a statement of its own.
+    assert set(by_actions) == {
+        frozenset({"dynamodb:GetItem"}),
+        frozenset({"dynamodb:UpdateItem"}),
+        frozenset({"dynamodb:Query"}),
+    }
     policy, siblings = by_actions[frozenset({"dynamodb:UpdateItem"})]
     assert len(siblings) == 1, f"policy {policy} must hold nothing but the UpdateItem grant"
     assert policy != "grant_worker_exec"

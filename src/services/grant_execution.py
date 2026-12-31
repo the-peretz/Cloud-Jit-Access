@@ -59,6 +59,7 @@ from src.core.sandbox_gate import NOT_LEASED_MESSAGE, SANDBOX_NOT_LEASED, requir
 from src.core.errors import PolicyViolation
 from src.security.request_budget import current_budget
 from src.services import lane_end
+from src.services.direct_assignment import guarded_assign
 from src.services.dynamo import stamp_sandbox_lease_id
 
 logger = logging.getLogger(__name__)
@@ -431,12 +432,7 @@ def execute_assign_role(provider, request, provider_kwargs: dict) -> dict:
             request.cloud_provider,
         )
         return {"status": "pending", "success": False, "error": None}
-    return provider.assign_role(
-        request.user_email,
-        request.account_id,
-        request.permission,
-        **provider_kwargs,
-    )
+    return guarded_assign(provider, request, provider_kwargs)
 
 
 def execute_check_role_assignment(provider, request) -> dict:

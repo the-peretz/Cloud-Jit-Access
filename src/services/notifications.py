@@ -744,6 +744,10 @@ _DEFAULT_REJECTION_COPY = (
 #: that WOULD have worked discloses org structure to an unprivileged caller,
 #: and this text can be rendered where others can read it.
 _REJECTION_COPY: dict[str, str] = {
+    "requester_address_mismatch": (
+        "Could not submit this request: the Slack account found for the signed-in address does not use that "
+        "address. Please contact an administrator."
+    ),
     # Its OWN copy, deliberately not the default: the selected permission may
     # be stale for this account, or the account may not be configured. The
     # shared policy-flavored default obscures both actionable causes.

@@ -125,6 +125,8 @@ def e2e(aws_gov_flag_state, monkeypatch):
                 "provider_permission_id": PERMISSION_ID,
             },
         )
+        # The requester holds nothing yet. The lookup is its own request and is left out of the create/check queue.
+        monkeypatch.setattr(AWSProvider, "has_direct_assignment", lambda _self, **_identifiers: False)
         monkeypatch.setattr(approvals, "get_provider", lambda _name: provider)
         monkeypatch.setattr(app_grant_worker, "get_provider", lambda _name: provider)
         monkeypatch.setattr(app_revoke, "get_provider", lambda _name: provider)

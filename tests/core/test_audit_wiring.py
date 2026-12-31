@@ -17,6 +17,12 @@ from unittest.mock import MagicMock, patch
 
 from src.models.request import AccessRequest
 
+import pytest
+
+from tests.support.provider_stubs import without_existing_assignment
+
+pytestmark = pytest.mark.usefixtures("stored_assignment_marks")
+
 
 def _request(**overrides):
     request = AccessRequest(
@@ -324,6 +330,7 @@ class TestApprovalEmission:
         request = _request()
         account = _account()
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.assign_role.return_value = {"success": True}
 
         def transition(_request_id, *, expected_statuses, status, **_kwargs):
@@ -377,6 +384,7 @@ class TestApprovalEmission:
         request = _request()
         account = _account()
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.assign_role.return_value = {"success": True}
 
         def transition(_request_id, *, expected_statuses, status, **_kwargs):
@@ -530,6 +538,7 @@ class TestApprovalEmission:
 
         request = _request()
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.assign_role.return_value = {"success": True}
 
         with (
@@ -552,6 +561,7 @@ class TestApprovalEmission:
 
         request = _request()
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.assign_role.return_value = {"success": False, "status": "failure"}
 
         with (
@@ -659,6 +669,7 @@ class TestRevokeEmission:
 
         request = _request(status="granted", scheduler_arn=None, source="api")
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.revoke_role.return_value = {"success": True}
 
         with (
@@ -719,6 +730,7 @@ class TestRevokeEmission:
 
         request = _request(status="granted")
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.revoke_role.return_value = {"success": False}
 
         with (
@@ -744,6 +756,7 @@ class TestRevokeEmission:
 
         request = _request(status="granted")
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.revoke_role.return_value = {"success": True}
 
         with (
@@ -808,6 +821,7 @@ class TestScheduledExpiryEmission:
         import src.app_revoke as revoke_module
 
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.revoke_role.return_value = {"success": True}
         slack_sdk = MagicMock()
         slack_sdk.WebClient.return_value = MagicMock()
@@ -860,6 +874,7 @@ class TestReconciliationExpiryEmission:
         request.reconciliation_owner = "owner-1"
 
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.revoke_role.return_value = {"success": True}
 
         with (
@@ -925,6 +940,7 @@ class TestReconciliationExpiryEmission:
 
         request = _scheduled_request()
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.revoke_role.return_value = {"success": False}
         with (
             patch(

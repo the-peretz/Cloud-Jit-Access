@@ -58,6 +58,8 @@ class AccessRequest:
     provider_operation_id: Optional[str] = None
     provider_principal_id: Optional[str] = None
     provider_permission_id: Optional[str] = None
+    # "required", "declined" or the attempt id that passed the check; see services.direct_assignment.
+    direct_assignment_check: Optional[str] = None
     # The sandbox lease this request was authorized under (Plan 2, F2). Stamped
     # with a conditional write, so it can never move to another lease; absent
     # for every non-sandbox request.
@@ -159,6 +161,8 @@ class AccessRequest:
     # Absent means "not proven" and fails closed. Read only by
     # core.request_replacement.replacement_permitted.
     self_submitted: Optional[bool] = None
+    # The address an API, web or MCP request was filed under, as given at creation; None for Slack requests.
+    requester_address: Optional[str] = None
     # Agent-session grant fields: what kind of grant this is, which vending
     # generation minted it, the scopes/resources actually requested, the
     # captured request facts (and their integrity hash), and the two-stage
@@ -279,6 +283,7 @@ class AccessRequest:
             provider_operation_id=item.get("provider_operation_id"),
             provider_principal_id=item.get("provider_principal_id"),
             provider_permission_id=item.get("provider_permission_id"),
+            direct_assignment_check=item.get("direct_assignment_check"),
             sandbox_lease_id=item.get("sandbox_lease_id"),
             grant_started_at=item.get("grant_started_at"),
             approval_started_at=item.get("approval_started_at"),
@@ -336,6 +341,7 @@ class AccessRequest:
             superseded_by_request_id=item.get("superseded_by_request_id"),
             replaced_by_request_id=item.get("replaced_by_request_id"),
             self_submitted=item.get("self_submitted"),
+            requester_address=item.get("requester_address"),
             grant_kind=item.get("grant_kind"),
             vending_generation=item.get("vending_generation"),
             requested_scopes=item.get("requested_scopes"),

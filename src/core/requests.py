@@ -399,6 +399,7 @@ def build_provisional(
     requested_duration_hours: int = None,
     origin_source: str = None,
     self_submitted: bool = None,
+    requester_address: str = None,
 ) -> AccessRequest:
     """Build the in-memory provisional record; performs no I/O.
 
@@ -438,6 +439,7 @@ def build_provisional(
         self_submitted=True if self_submitted is True else None,
     )
     request.submission_identity = submission_identity
+    request.requester_address = requester_address
     request.submission_delivery_status = "initializing"
     request.submission_delivered_destinations = []
     return request
@@ -456,6 +458,7 @@ def begin_submission(
     requested_duration_hours: int = None,
     origin_source: str = None,
     self_submitted: bool = None,
+    requester_address: str = None,
     _persist=None,
     _gate_dynamodb_resource=None,
 ) -> AccessRequest:
@@ -500,6 +503,7 @@ def begin_submission(
         requested_duration_hours=requested_duration_hours,
         origin_source=origin_source,
         self_submitted=self_submitted,
+        requester_address=requester_address,
     )
     persist = _persist or dynamo_service.create_or_get_submission_request
 
@@ -999,7 +1003,10 @@ def create_request(
     # pure uuid5 over (source, token) and does not read slack_user_id, so the
     # identity it produces is byte-identical either way -- and identities
     # already in DynamoDB must not change.)
+    requester_address = None
     if not isinstance(slack_user_id, str) or not slack_user_id.strip():
+        # Kept on the row so the address read back from the Slack account can be compared with it.
+        requester_address = requester_email.strip().lower()
         if client is None:
             raise ValueError("client is required to resolve requester_email to a Slack ID")
         slack_user_id = resolve_slack_user_id(requester_email, client=client)
@@ -1017,6 +1024,7 @@ def create_request(
         source=source,
         requested_duration_hours=requested_duration_hours,
         self_submitted=True if self_submitted else None,
+        requester_address=requester_address,
     )
     # Pass the record begin_submission just committed/reconciled through as
     # `expected=` so resume_submission verifies the resumed row against it

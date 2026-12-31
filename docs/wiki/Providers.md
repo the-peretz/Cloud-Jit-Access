@@ -18,6 +18,16 @@ Choose the hosting account and target accounts separately. Start with all reques
 
 For example, `jit_providers = ["aws"]` selects AWS from the base provider list. Check the independent GovCloud, Google, Oracle, Azure and GitHub switches as well.
 
+On AWS, GovCloud, Tencent and Alibaba, directory users are matched to the requester by email address, ignoring letter case and surrounding spaces. If two directory users have addresses that differ only in those, neither is matched and the sync logs their user IDs. Give each user a distinct address.
+
+### Existing direct assignments
+
+AWS, GovCloud, Tencent and Alibaba keep one assignment per user, account and role. A request is refused if the requester already holds that assignment and no other request on this platform accounts for it, so that expiry never removes access the platform did not grant. The existing assignment may come from outside the platform, or from a permanent or not-yet-removed earlier grant here. To move standing access to temporary access, remove that assignment first.
+
+The lookup runs before the first grant attempt. If it cannot run, nothing is granted and the approval can be retried. The provider identity therefore needs `sso:ListAccountAssignments` on the AWS and GovCloud organization roles, `organization:ListRoleAssignments` for Tencent and `cloudsso:ListAccessAssignments` for Alibaba. Add these before upgrading.
+
+Tencent assigns and removes roles through asynchronous tasks. A grant or removal counts only when the task reports success. A grant that is still running is checked again, and a removal that is still running or failed is retried or reported to operators like any other failed removal. The platform key therefore also needs `organization:GetTaskStatus`. A later removal that answers `RoleConfigurationAuthorizationNotFound` counts as removed only when `organization:ListRoleAssignments` shows the assignment is gone. `flag_revoke_tencent_absent_codes` also lets `UserNotExist` count as removed.
+
 ## Terraform ownership
 
 | Root | Purpose |
@@ -35,6 +45,7 @@ Use a unique backend key per root and target account. External identities, appli
 
 1. Keep tenant switches off. Set `provision_azure_lane = true`. Use [Azure federation](../../infrastructure/vendors/azure/README.md) per tenant with the shared `azure_lane_role_arn`. Verify issuer, role subject and audience. Grant consent for required Graph user reads and restrict ARM assignment read, write and delete to the intended subscriptions, roles and principals.
 2. Populate `azure_source_domains` and each `azure_tenants` entry with its tenant ID, client ID and user domain. Follow the [example](../../infrastructure/terraform/terraform.tfvars.example) for `azure_primary_role_ids` and `azure_primary_role_limits` in `provider_settings`. Use matching `azure_dev_` or `azure_research_` keys for other slots. Require an explicit positive whole-hour `max_hours` per role. Start with Reader for one hour.
+   A requester is matched to the tenant account with the same name before the @. When `azure_source_domains` lists more than one domain, two people can share that name, so the account must also carry the requester's address as its user principal name, `mail` or one of `otherMails`, ignoring letter case. Otherwise the grant is refused. Because removal goes by the tenant account name, an expiry also leaves the assignment in place while a later grant for the same name is still live. Before adding a second domain, check those attributes and confirm the Graph permission can read `mail` and `otherMails`.
 3. Verify readiness and subscription discovery. Enable one tenant switch at a time, require human approval and test disabled or mismatched identities. Compare assignments before and after [a test request](Request-and-review.md#try-a-tenant-or-organization-request). Disable only intake during recovery. Keep the lane, tenant bindings, domains and federation until cleanup is complete.
 
 ## GitHub repository and team access

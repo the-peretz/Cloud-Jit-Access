@@ -14,6 +14,10 @@ from src.handlers.actions import (
 )
 from src.models.request import AccessRequest
 
+from tests.support.provider_stubs import SNAPSHOT, without_existing_assignment
+
+pytestmark = pytest.mark.usefixtures("stored_assignment_marks")
+
 
 APPROVAL_BODY = {
     "user": {"id": "U_ADMIN"},
@@ -208,7 +212,8 @@ def test_one_click_approval_grants_and_finalizes_without_duplicate_work():
     account = _make_account()
     events = []
     provider = MagicMock()
-    provider.assign_role.side_effect = lambda *_args: events.append("provider") or {"success": True}
+    without_existing_assignment(provider)
+    provider.assign_role.side_effect = lambda *_args, **_identifiers: events.append("provider") or {"success": True}
 
     def respond_action(**kwargs):
         if kwargs.get("replace_original"):
@@ -245,7 +250,7 @@ def test_one_click_approval_grants_and_finalizes_without_duplicate_work():
         handle_approve_lazy(APPROVAL_BODY, MagicMock(), respond)
         handle_approve_lazy(APPROVAL_BODY, MagicMock(), respond)
 
-    provider.assign_role.assert_called_once_with("user@example.com", "100012345678", "AdminPermissions")
+    provider.assign_role.assert_called_once_with("user@example.com", "100012345678", "AdminPermissions", **SNAPSHOT)
     assert events.index("Approval in progress") < events.index("schedule")
     assert events.index("schedule") < events.index("provider")
     assert events.index("provider") < events.index("Finalizing approved access")
@@ -277,6 +282,9 @@ def test_time_limited_approval_uses_one_provider_identity_snapshot():
     provider_calls = []
 
     class SnapshotProvider:
+        def has_direct_assignment(self, **_kwargs):
+            return False
+
         def prepare_role_assignment(self, email, account_id, role_name):
             provider_calls.append(("prepare", email, account_id, role_name))
             return {
@@ -335,7 +343,8 @@ def test_approve_updates_message_before_provider_call():
     request = _make_request()
     events = []
     provider = MagicMock()
-    provider.assign_role.side_effect = lambda *_args: events.append("provider") or {"success": True}
+    without_existing_assignment(provider)
+    provider.assign_role.side_effect = lambda *_args, **_identifiers: events.append("provider") or {"success": True}
 
     def respond(**kwargs):
         if kwargs.get("replace_original") is True:
@@ -358,6 +367,7 @@ def test_approve_updates_message_before_provider_call():
 def test_provider_failure_returns_to_failed_with_retry_and_deny(caplog):
     request = _make_request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     secret = "PROVIDER_RESULT_SECRET_SENTINEL"
     provider.assign_role.return_value = {"success": False, "error": secret}
     respond = MagicMock()
@@ -393,6 +403,7 @@ def test_provider_failure_returns_to_failed_with_retry_and_deny(caplog):
 def test_provider_exception_stays_processing_without_deny(caplog):
     request = _make_request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     secret = "PROVIDER_EXCEPTION_SECRET_SENTINEL"
     provider.assign_role.side_effect = RuntimeError(secret)
     respond = MagicMock()
@@ -445,6 +456,7 @@ def test_false_claim_stops_provider_and_refreshes_current_state():
 def test_failed_processing_to_granted_transition_stops_safely(grant_transition):
     request = _make_request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {"success": True}
     respond = MagicMock()
 
@@ -1191,6 +1203,7 @@ def test_policy_drift_after_grant_returns_to_granted_without_scheduling():
     valid_account = _make_account()
     drifted_account = {**_make_account(), "available_roles": []}
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {"success": True}
     respond = MagicMock()
 
@@ -1222,6 +1235,7 @@ def test_policy_drift_after_grant_returns_to_granted_without_scheduling():
 def test_synchronous_approve_acks_and_remains_compatible_without_respond():
     request = _make_request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {"success": True}
     ack = MagicMock()
 
@@ -1937,6 +1951,7 @@ def test_maybe_auto_approve_drives_engine_and_reports_approved():
         return True
 
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {"success": True}
 
     with (
@@ -1967,6 +1982,7 @@ def test_maybe_auto_approve_returns_false_when_grant_not_approved():
     request = _make_request()
     account = _make_account()
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {"success": False}
 
     with (
@@ -2000,6 +2016,7 @@ def test_system_approver_bypasses_admin_authorization():
         return True
 
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {"success": True}
     body = {"user": {"id": SYSTEM_APPROVER_ID}, "actions": [{"value": "req-1"}]}
 

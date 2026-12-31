@@ -24,6 +24,7 @@ from src.core import agent_session_expiry, continuous_hold
 from src.core.grants import emit_access_ended
 from src.core.manifest import EntrypointManifest
 from src.core.provider_catalog import shares_membership
+from src.services.direct_assignment import REQUIRED as DIRECT_ASSIGNMENT_REQUIRED
 from src.core.lanes import is_lane_provider
 from src.core.provider_catalog import get as get_provider_entry
 from src.core import sandbox_gate
@@ -1189,11 +1190,16 @@ def lambda_handler(event: dict, context) -> dict:
     return run_scheduled_expiry(event, context, origin="schedule")
 
 
-def run_scheduled_expiry(event: dict, context, *, origin: Literal["schedule", "sweep"] = "schedule") -> dict:
+def run_scheduled_expiry(
+    event: dict, context, *, origin: Literal["schedule", "sweep"] = "schedule", reread: bool = False
+) -> dict:
     """The scheduled-expiry revoke path; ``origin="sweep"`` is the sweep's re-drive of the same path.
 
     A sweep re-drive never restarts the retry ladder and never sends the per-attempt failure alert (the sweep's own
     events replace them), and it never acts on a row whose coverage is unknown.
+
+    ``reread`` is this function's own second pass, taken when a create call started after it decided there was
+    nothing to remove.
     """
     if origin not in ("schedule", "sweep"):
         raise NotImplementedError(f"origin={origin!r}")
@@ -1256,6 +1262,7 @@ def run_scheduled_expiry(event: dict, context, *, origin: Literal["schedule", "s
             isinstance(schedule_name, str) and schedule_name and isinstance(expires_at, str) and expires_at
         ) or _retry_would_exit_stale(request_before, schedule_name, expires_at):
             return {"statusCode": 200, "body": "stale"}
+    if retry_attempt is not None and not reread:  # the first pass already spent this attempt
         try:
             claim = claim_expiry_attempt(request_id, schedule_name=schedule_name, expires_at=expires_at)
         except Exception as error:
@@ -1470,7 +1477,15 @@ def run_scheduled_expiry(event: dict, context, *, origin: Literal["schedule", "s
             # Never an inline delete: that would be a second writer. Convergence closes the account at lease end.
             raise
     provider_revoke = None
-    if covering is None and not queued_for_pool:
+    # A grant refused or stopped before its create call owns no assignment: one found now is someone else's.
+    if (
+        request_before is not None
+        and request_before.status in ("processing", "failed")
+        and request_before.direct_assignment_check == DIRECT_ASSIGNMENT_REQUIRED
+    ):
+        logger.info("Skipped the provider revoke: nothing was granted (request_id=%s)", request_id)
+        provider_revoke = "nothing_granted"
+    elif covering is None and not queued_for_pool:
         # Issue #46: a failed delete is alerted. When the bounded retry flag
         # is on, the fenced schedule happens above; this branch alerts after
         # retries are unavailable, fail to schedule, or reach their budget.
@@ -1724,11 +1739,13 @@ def run_scheduled_expiry(event: dict, context, *, origin: Literal["schedule", "s
             logger.info("Skipped stale scheduled expiry write")
             return {"statusCode": 200, "body": "stale"}
 
+    nothing_granted = provider_revoke == "nothing_granted"
     try:
         expired = expire_request_for_matching_schedule(
             request_id,
             schedule_name=schedule_name,
             expires_at=expires_at,
+            **({"require_direct_assignment_check": True} if nothing_granted else {}),
         )
     except Exception as error:
         _alert_expiry_status_write_failed(
@@ -1741,6 +1758,9 @@ def run_scheduled_expiry(event: dict, context, *, origin: Literal["schedule", "s
         )
         return {"statusCode": 500, "body": "status update failed"}
     if not expired:
+        if nothing_granted and not reread:
+            # A reclaimed attempt may have started its create call since the row was read: decide again.
+            return run_scheduled_expiry(event, context, origin=origin, reread=True)
         logger.info("Skipped stale scheduled expiry write")
         return {"statusCode": 200, "body": "stale"}
     logger.info("Marked matching request as expired")

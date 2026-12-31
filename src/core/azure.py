@@ -93,6 +93,19 @@ def tenant_upn(email: object, tenant_domain: str) -> str | None:
     return f"{user_key(source)}@{tenant_domain.lower()}" if source else None
 
 
+def belongs_to_requester(email: object, upn: str, addresses) -> bool:
+    """Whether the directory user found under ``upn`` is the person who signed in as ``email``.
+
+    With one source domain the name before the @ identifies them. With several, equal names on different domains
+    are different people, so the address must be the account's UPN, mail or one of its other mail addresses.
+    """
+    if len(set(SOURCE_EMAIL_DOMAINS)) < 2:
+        return True
+    requester = source_email(email)
+    known = {value.strip().lower() for value in (upn, *addresses) if isinstance(value, str)}
+    return requester is not None and requester in known
+
+
 def user_key(upn_or_email: str) -> str:
     return upn_or_email.partition("@")[0].lower()
 

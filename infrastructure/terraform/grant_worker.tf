@@ -276,6 +276,24 @@ resource "aws_iam_role_policy" "grant_worker_oci_request_update" {
   })
 }
 
+# Before a first create, the worker asks whether another of the platform's requests accounts for an assignment that
+# already exists (src/services/direct_assignment.py). Query on the status index only, in its own policy resource.
+resource "aws_iam_role_policy" "grant_worker_request_status_query" {
+  name = "${var.project_name}-grant-worker-request-status-query-policy"
+  role = aws_iam_role.grant_worker_exec.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query"]
+        Resource = "${aws_dynamodb_table.access_requests.arn}/index/by_status"
+      },
+    ]
+  })
+}
+
 resource "aws_lambda_function" "grant_worker" {
   function_name = "${var.project_name}-grant-worker"
   role          = aws_iam_role.grant_worker_exec.arn

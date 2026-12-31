@@ -60,7 +60,9 @@ MAIN = MAIN_NAME
 API = f"{PROJECT}-api"
 BOUNDARY = f"{PROJECT}-slack-boundary"
 
-SLACK_PATH_ORDER = [API, BOUNDARY, MAIN]
+#: Shifted one at a time, callee first. The grant worker leads: the API and main functions record state on a
+#: request that only a current worker reads.
+SLACK_PATH_ORDER = [f"{PROJECT}-grant-worker", API, BOUNDARY, MAIN]
 
 #: Lane functions (spec 5.1a), one per catalog entry that carries a `lane`. A lane is a pure executor with exactly
 #: two direct callers (grant_worker, revoke) and NO deploy-hook invoke grant, so a hook probe cannot reach it: it

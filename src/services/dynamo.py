@@ -3,7 +3,7 @@ import logging
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Literal, NamedTuple, Optional, Sequence
@@ -384,8 +384,13 @@ def _submission_payload_matches(
     stored: AccessRequest,
     expected: AccessRequest,
 ) -> bool:
+    fields = _SUBMISSION_IMMUTABLE_FIELDS
+    if expected.requester_address and stored.requester_address == expected.requester_address:
+        # A request named by address: the address says who asked, and the Slack account found for it can change
+        # between a failed submission and its retry.
+        fields = tuple(field_name for field_name in fields if field_name != "slack_user_id")
     return stored.request_id == expected.request_id and all(
-        getattr(stored, field_name) == getattr(expected, field_name) for field_name in _SUBMISSION_IMMUTABLE_FIELDS
+        getattr(stored, field_name) == getattr(expected, field_name) for field_name in fields
     )
 
 
@@ -517,8 +522,11 @@ def initialize_submission_request(
     message_kind: str = "approval",
     approval_mode: str = None,
     approved_duration_hours: int = None,
+    slack_user_id: str = None,
 ) -> AccessRequest:
     """Atomically initialize a provisional row into an approval outbox.
+
+    ``slack_user_id`` replaces the provisional one when the requester was matched to a different account.
 
     ``approval_mode`` and ``approved_duration_hours`` are the DECISION the
     caller (submission_delivery._resolve_submission_snapshot) reached, written
@@ -555,6 +563,9 @@ def initialize_submission_request(
         raise ValueError("approved_duration_hours must be a positive integer when provided")
 
     condition, names, values = _submission_transition_condition(provisional)
+    initialized = provisional
+    if slack_user_id and slack_user_id != provisional.slack_user_id:
+        initialized = replace(provisional, slack_user_id=slack_user_id)
     values.update(
         {
             ":user_email": user_email,
@@ -562,7 +573,7 @@ def initialize_submission_request(
             ":approval_channel": approval_channel,
             ":admin_user_ids": admin_user_ids,
             ":message_kind": message_kind,
-            ":requester_target": provisional.slack_user_id,
+            ":requester_target": initialized.slack_user_id,
             ":delivery_pending": "pending",
             ":empty": [],
         }
@@ -577,6 +588,9 @@ def initialize_submission_request(
         "submission_delivery_status = :delivery_pending",
         "submission_delivered_destinations = :empty",
     ]
+    if initialized is not provisional:
+        assignments.append("slack_user_id = :slack_user_id")
+        values[":slack_user_id"] = initialized.slack_user_id
     if approval_mode is not None:
         assignments.append("approval_mode = :approval_mode")
         values[":approval_mode"] = approval_mode
@@ -598,7 +612,7 @@ def initialize_submission_request(
         )
         return AccessRequest.from_item(response["Attributes"])
     except Exception as error:
-        return _reconcile_submission_transition(provisional, error)
+        return _reconcile_submission_transition(initialized, error)
 
 
 def reject_submission_request(
@@ -1268,7 +1282,9 @@ def expire_request_for_matching_schedule(
     *,
     schedule_name: str,
     expires_at: str,
+    require_direct_assignment_check: bool = False,
 ) -> bool:
+    """``require_direct_assignment_check``: expire only while no create call has been made for the request."""
     for field_name, value in (
         ("request_id", request_id),
         ("schedule_name", schedule_name),
@@ -1280,6 +1296,8 @@ def expire_request_for_matching_schedule(
         raise ValueError("schedule_name must not contain a path separator")
 
     now = _utc_now().isoformat()
+    unchecked_condition = " AND direct_assignment_check = :required" if require_direct_assignment_check else ""
+    unchecked_values = {":required": "required"} if require_direct_assignment_check else {}
     try:
         _get_dynamodb().Table(get_table_name("access_requests")).update_item(
             Key={"request_id": request_id},
@@ -1297,10 +1315,11 @@ def expire_request_for_matching_schedule(
             ConditionExpression=(
                 "#status IN (:approved, :processing, :granted, :finalizing) "
                 "AND expires_at = :expires_at "
-                "AND scheduler_name = :schedule_name"
+                "AND scheduler_name = :schedule_name" + unchecked_condition
             ),
             ExpressionAttributeNames={"#status": "status"},
             ExpressionAttributeValues={
+                **unchecked_values,
                 ":expired": "expired",
                 ":approved": "approved",
                 ":processing": "processing",
@@ -2492,6 +2511,48 @@ def claim_request_processing(
         raise
 
 
+def mark_direct_assignment_checked(request_id: str, attempt_id: str) -> bool:
+    """Record, before the create call, that this attempt passed the existing-assignment check."""
+    try:
+        _get_dynamodb().Table(get_table_name("access_requests")).update_item(
+            Key={"request_id": request_id},
+            UpdateExpression="SET direct_assignment_check = :attempt_id",
+            ConditionExpression=(
+                "#status = :processing AND processing_attempt_id = :attempt_id "
+                "AND direct_assignment_check IN (:required, :declined)"
+            ),
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={
+                ":processing": "processing",
+                ":attempt_id": attempt_id,
+                ":required": "required",
+                ":declined": "declined",
+            },
+        )
+    except ClientError as error:
+        if _is_conditional_failure(error):
+            return False
+        raise
+    return True
+
+
+def release_direct_assignment_check(request_id: str, attempt_id: str, state: str) -> None:
+    """Require the check again after ``attempt_id``, which passed it, definitely created nothing.
+
+    ``state`` is ``declined`` after a create call, or the state the attempt started from when it made none.
+    """
+    try:
+        _get_dynamodb().Table(get_table_name("access_requests")).update_item(
+            Key={"request_id": request_id},
+            UpdateExpression="SET direct_assignment_check = :state",
+            ConditionExpression="direct_assignment_check = :attempt_id",
+            ExpressionAttributeValues={":attempt_id": attempt_id, ":state": state},
+        )
+    except ClientError as error:
+        if not _is_conditional_failure(error):
+            raise
+
+
 def stamp_sandbox_lease_id(request_id: str, lease_id: str) -> bool:
     """Bind a request to the sandbox lease it was authorized under (Plan 2, F2).
 
@@ -2527,6 +2588,7 @@ def persist_processing_grant_safety(
     expires_at: str | None = None,
     provider_principal_id: str | None = None,
     provider_permission_id: str | None = None,
+    require_direct_assignment_check: bool = False,
 ) -> bool:
     for field_name, value in (
         ("request_id", request_id),
@@ -2572,6 +2634,10 @@ def persist_processing_grant_safety(
         "AND (attribute_not_exists(grant_started_at) "
         "OR grant_started_at = :grant_started_at)"
     )
+    if require_direct_assignment_check:
+        # if_not_exists: a mark left by an attempt that already reached the provider is never reset here.
+        setters.append("direct_assignment_check = if_not_exists(direct_assignment_check, :required)")
+        values[":required"] = "required"
     if scheduler_arn is not None:
         setters.extend(
             [
@@ -3740,22 +3806,59 @@ def sync_accounts(cloud_provider: str, fetched_accounts: list) -> dict:
     return {"added": added, "updated": updated, "deleted": deleted}
 
 
+#: Prefixes of the composite Oracle Cloud keys (core.oci.users_cache_key); they stay as written.
+_USER_KEY_PREFIXES = ("DEFAULT", "TEST")
+
+
+def _user_key(value: str) -> str:
+    """The users tables' key: the trimmed, lower-case address, after any tenancy prefix."""
+    prefix, separator, address = value.partition("#")
+    if separator and prefix in _USER_KEY_PREFIXES:
+        return prefix + separator + address.strip().lower()
+    return value.strip().lower()
+
+
 def get_user_id(table_name: str, email: str) -> str | None:
     """Look up a cached user_id by email from a users table."""
-    item = _get_dynamodb().Table(table_name).get_item(Key={"email": email}).get("Item")
+    table = _get_dynamodb().Table(table_name)
+    key = _user_key(email)
+    item = table.get_item(Key={"email": key}).get("Item")
+    if not item and key != email:
+        # A row stored as the provider wrote it, not yet replaced by a sync.
+        item = table.get_item(Key={"email": email}).get("Item")
     return item["user_id"] if item else None
+
+
+def _users_by_email(table_name: str, fetched_users: list) -> dict:
+    """{key: user_id}. An address shared by different users is left out and reported."""
+    ids: dict[str, set] = {}
+    for user in fetched_users:
+        key = _user_key(user["email"])
+        if key:
+            ids.setdefault(key, set()).add(user["user_id"])
+    ambiguous = sorted(user_id for found in ids.values() if len(found) > 1 for user_id in found)
+    if ambiguous:
+        logger.warning(
+            "sync_users [%s]: skipped users whose addresses differ only in letter case or spacing (user_ids=%s)",
+            table_name,
+            ",".join(ambiguous),
+        )
+    return {key: next(iter(found)) for key, found in ids.items() if len(found) == 1}
 
 
 def sync_users(table_name: str, fetched_users: list) -> dict:
     """Upsert/delete users in a provider users table based on a fresh API fetch.
 
     Returns a dict with keys: upserted, deleted.
+    - Keys are the trimmed, lower-case address.
     - Writes only rows that are new or whose user_id changed.
     - If fetched_users is empty, skips all writes/deletes (safety guard).
     """
     if not fetched_users:
         logger.warning(f"sync_users: empty fetch result for {table_name} — skipping to avoid accidental deletes")
         return {"upserted": 0, "deleted": 0}
+
+    fetched = _users_by_email(table_name, fetched_users)
 
     table = _get_dynamodb().Table(table_name)
 
@@ -3770,17 +3873,16 @@ def sync_users(table_name: str, fetched_users: list) -> dict:
         kwargs["ExclusiveStartKey"] = last_key
 
     existing_by_email = {u["email"]: u["user_id"] for u in existing}
-    fetched_emails = {u["email"] for u in fetched_users}
     upserted = deleted = 0
 
     with table.batch_writer(overwrite_by_pkeys=["email"]) as batch:
-        for user in fetched_users:
-            if existing_by_email.get(user["email"]) != user["user_id"]:
-                batch.put_item(Item={"email": user["email"], "user_id": user["user_id"]})
+        for email, user_id in fetched.items():
+            if existing_by_email.get(email) != user_id:
+                batch.put_item(Item={"email": email, "user_id": user_id})
                 upserted += 1
 
         for email in existing_by_email:
-            if email not in fetched_emails:
+            if email not in fetched:
                 batch.delete_item(Key={"email": email})
                 deleted += 1
 
@@ -5156,8 +5258,6 @@ def delete_workflow_item(workflow_id: str) -> bool:
         .delete_item(Key={"workflow_id": workflow_id}, ReturnValues="ALL_OLD")
     )
     return bool(response.get("Attributes"))
-
-
 
 
 def put_oauth_client_item(item: dict) -> None:

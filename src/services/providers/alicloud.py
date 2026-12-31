@@ -288,6 +288,42 @@ class AlicloudProvider:
             }
         return self._poll_task(client, directory_id, operation_id)
 
+    def has_direct_assignment(self, *, account_id: str, principal_id: str, permission_id: str) -> bool:
+        """Whether the user already holds the access configuration on the account. Raises when that cannot be read."""
+        client = self._get_client()
+        directory_id = self._get_directory_id()
+        next_token = None
+        for _ in range(_LIST_MAX_PAGES):
+            req = sso_models.ListAccessAssignmentsRequest(
+                directory_id=directory_id,
+                access_configuration_id=permission_id,
+                target_id=account_id,
+                target_type="RD-Account",
+                principal_id=principal_id,
+                principal_type="User",
+                max_results=20,
+                next_token=next_token,
+            )
+            response, client = self._call(client, lambda c: c.list_access_assignments(req))
+            body = response.body
+            truncated = body.is_truncated
+            if not isinstance(truncated, bool):
+                raise ProviderOperationFailed("alicloud", "list_access_assignments", "MalformedResponse", None)
+            for item in body.access_assignments or []:
+                if (
+                    item.principal_id == principal_id
+                    and item.principal_type == "User"
+                    and str(item.target_id) == str(account_id)
+                    and item.access_configuration_id == permission_id
+                ):
+                    return True
+            if not truncated:
+                return False
+            next_token = body.next_token
+            if not next_token:
+                raise ProviderOperationFailed("alicloud", "list_access_assignments", "MalformedResponse", None)
+        raise ProviderOperationFailed("alicloud", "list_access_assignments", "PaginationLimit", "pagination_limit")
+
     def verify_user(self, email: str) -> bool:
         return self._lookup_user_id(email) is not None
 

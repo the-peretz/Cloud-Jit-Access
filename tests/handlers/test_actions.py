@@ -2,6 +2,12 @@ from unittest.mock import MagicMock, patch
 from datetime import datetime, timezone
 from src.models.request import AccessRequest
 
+import pytest
+
+from tests.support.provider_stubs import without_existing_assignment
+
+pytestmark = pytest.mark.usefixtures("stored_assignment_marks")
+
 
 def _make_request(permission="AdminPermissions"):
     return AccessRequest(
@@ -47,6 +53,7 @@ def test_approve_time_limited_creates_schedule():
     request = _make_request(permission="AdminPermissions")
     account = _make_account()
     mock_provider = MagicMock()
+    without_existing_assignment(mock_provider)
     mock_provider.assign_role.return_value = {"success": True}
 
     def transition_request(_request_id, *, expected_statuses, status, **_kwargs):
@@ -99,6 +106,7 @@ def test_approve_non_time_limited_does_not_create_schedule():
     request = _make_request(permission="Billing")
     account = _make_account()
     mock_provider = MagicMock()
+    without_existing_assignment(mock_provider)
     mock_provider.assign_role.return_value = {"success": True}
 
     def transition_request(_request_id, *, expected_statuses, status, **_kwargs):

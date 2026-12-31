@@ -778,3 +778,14 @@ def azure_flag_state(request, monkeypatch):
     monkeypatch.setattr(flags, "_killed", killed_flags.__contains__)
     yield request.param
     kill_switches.reset_cache()
+
+
+@pytest.fixture
+def stored_assignment_marks():
+    """For approval tests that stub the request row's writes: stubs the two writes of the existing-assignment
+    check as well. The check itself still runs, against the stand-in provider's ``has_direct_assignment``."""
+    with (
+        patch("src.services.direct_assignment.mark_direct_assignment_checked", return_value=True),
+        patch("src.services.direct_assignment.release_direct_assignment_check"),
+    ):
+        yield
