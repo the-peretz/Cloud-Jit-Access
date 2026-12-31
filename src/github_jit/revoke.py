@@ -101,6 +101,7 @@ import logging
 import re
 from collections.abc import Mapping
 from datetime import datetime, timedelta
+from functools import partial
 
 from botocore.exceptions import ClientError
 
@@ -113,6 +114,7 @@ from src.github_jit.entitlement_store import (
     OperationInFlight,
     blocked_by_stale,
 )
+from src.github_jit.incidents import _deduplicated
 from src.github_jit.models import (
     ROLE_ORDER,
     OperationLifecycleState,
@@ -192,7 +194,7 @@ def execute_revoke(
     Every AWS client is a parameter; nothing here constructs one, reads a
     credential, or assumes a role.
     """
-    alert = alert or _default_alert
+    alert = alert or partial(_default_alert, entitlement_store=entitlement_store, now=now)
 
     def _pending(
         reason: str,
@@ -800,18 +802,16 @@ def _flag_for_review(
         )
 
 
-def _default_alert(**fields) -> None:
+def _default_alert(*, entitlement_store: EntitlementStore | None = None, now: datetime | None = None, **fields) -> None:
     """The operator alert: a FIXED log event a metric filter matches, then Slack.
 
     LOG FIRST, SLACK SECOND, never the reverse. The Terraform metric filter and
     its alarm key on the exact token below, so the log line is the guaranteed
     channel; the Slack post is the convenient one and may fail without
-    consequence to cleanup state. Imports and client construction are lazy
-    and inside the guard so a worker missing the gateway variable fails HERE
-    with a logged error, never at cold start.
+    consequence to cleanup state.
 
-    No deduplication on this lane (spec 2026-09-22 §3.3, accepted for the
-    pilot): repeated attempts on the same grant post repeatedly.
+    The log line is written on every attempt. With a store, the Slack message
+    goes once per grant and reason, through the sweep's incident filter.
     """
     logger.error(
         "github_jit.revoke.cleanup_alert entitlement_key=%s grant_id=%s reason=%s",
@@ -819,6 +819,23 @@ def _default_alert(**fields) -> None:
         fields.get("grant_id"),
         fields.get("reason"),
     )
+    post = _post_to_operators
+    if entitlement_store is not None:
+        post = _deduplicated(post, entitlement_store=entitlement_store, now=now)
+    try:
+        post(**fields)
+    except _OperatorsNotNotified:
+        pass  # already logged
+
+
+class _OperatorsNotNotified(RuntimeError):
+    """Raised so the incident filter releases its claim and a later attempt posts."""
+
+
+def _post_to_operators(**fields) -> None:
+    """Imports and client construction are lazy and inside the guard so a worker
+    missing the gateway variable fails HERE with a logged error, never at cold
+    start."""
     try:
         from src.services.ops_notify import notify_operators
         from src.services.slack_client import get_slack_client
@@ -827,8 +844,9 @@ def _default_alert(**fields) -> None:
             f"GitHub revocation needs review: entitlement_key={fields.get('entitlement_key')} "
             f"grant_id={fields.get('grant_id')} reason={fields.get('reason')}"
         )
-        if not notify_operators(get_slack_client(), reason="github_revoke_gave_up", detail=detail):
-            logger.error("github_jit.revoke.ops_slack_failed entitlement_key=%s", fields.get("entitlement_key"))
+        if notify_operators(get_slack_client(), reason="github_revoke_gave_up", detail=detail):
+            return
+        logger.error("github_jit.revoke.ops_slack_failed entitlement_key=%s", fields.get("entitlement_key"))
     except Exception as error:
         # Exception CLASS only: a Slack or SSM error body can carry tokens.
         logger.error(
@@ -836,6 +854,7 @@ def _default_alert(**fields) -> None:
             fields.get("entitlement_key"),
             type(error).__name__,
         )
+    raise _OperatorsNotNotified from None
 
 
 def _user_id_from(entitlement_key: str) -> str:

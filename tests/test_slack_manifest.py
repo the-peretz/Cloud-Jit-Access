@@ -1,6 +1,7 @@
 """Offline checks for the two Slack installation stages."""
 
 import json
+import re
 
 import pytest
 
@@ -21,7 +22,32 @@ def test_bootstrap_is_installable_before_the_gateway_exists():
         "users:read",
         "users:read.email",
         "im:history",
+        "groups:history",
     ]
+
+
+# The bot scopes each Slack method the gateway calls needs, for a private
+# approval channel. An empty set means the method needs none.
+_GATEWAY_METHOD_SCOPES = {
+    "auth.test": set(),
+    "bots.info": {"users:read"},
+    "chat.postEphemeral": {"chat:write"},
+    "chat.postMessage": {"chat:write"},
+    "chat.update": {"chat:write"},
+    "conversations.history": {"groups:history"},
+    "users.info": {"users:read"},
+    "users.lookupByEmail": {"users:read.email"},
+}
+
+
+@pytest.mark.parametrize("name", ["slack-app-manifest.json", "slack-app-bootstrap.json"])
+def test_the_manifest_covers_every_method_the_gateway_calls(name):
+    gateway = (ROOT / "src/security/slack_gateway.py").read_text()
+    called = set(re.findall(r'_invoke\(\s*"([A-Za-z0-9_.]+)"', gateway))
+    assert called <= set(_GATEWAY_METHOD_SCOPES), "add the new method and the scope it needs"
+    granted = set(json.loads((ROOT / name).read_text())["oauth_config"]["scopes"]["bot"])
+    missing = {method: _GATEWAY_METHOD_SCOPES[method] - granted for method in called}
+    assert not {method: scopes for method, scopes in missing.items() if scopes}
 
 
 def test_rendered_manifest_has_matching_callbacks_and_handlers(tmp_path):

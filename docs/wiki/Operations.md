@@ -56,6 +56,10 @@ Disable intake for the affected provider. Keep workers, provider credentials, sc
 
 Before rollback or teardown, reconcile pending actions, confirm removals and retain required audit evidence. See [Recovery and removal](../setup.md#recovery-and-removal).
 
+## GitHub repository grants paused for cleanup
+
+An approved repository request that waits with `last_reason` `cleanup_behind` (log `github_jit.authority.cleanup_unhealthy`) means the five-minute reconciliation sweep has not reported for ten minutes, has not run yet after a first install, or reported three or more stalled removals. A removal is stalled when it is more than 30 minutes late. For its first 24 hours it counts whether or not it is held for manual review or being retried, because every failed attempt sets that hold. After 24 hours a removal held for review no longer counts; one that is not held still does. A grant answered with an invitation does not count while it is held for review. Fewer than three stalled removals pause only new grants for their own person and repository, and so does each older held one. Removal keeps running. Check the sweep's `github_jit.reconcile.sweep_alert` and `pass_degraded` log lines, and clear what they name. The request is tried again every five minutes and expires 24 hours after approval; nobody needs to submit it again. A removal whose access is already gone is closed with [this runbook](../runbooks/github-jit-resolve.md). Team requests are not gated by this status.
+
 ## Share a reproducible issue
 
 Include the release revision, provider type, sanitized steps and expected result. Replace request IDs, account numbers, group names and email addresses with synthetic values. Never attach state files, saved plans, full log exports or tokens. Use a private channel for security reports.
@@ -64,4 +68,4 @@ Include the release revision, provider type, sanitized steps and expected result
 
 * Check [alert delivery and weekly canary](../runbooks/alert-delivery.md) and [sync failures and credentials](../runbooks/provider-sync.md).
 * Investigate [expiry and async failures](../runbooks/expiry-backstop.md) and [access drift](../runbooks/access-drift.md) before closing a grant.
-* For GitHub inspect [snapshot retention](../runbooks/github-catalog-retention.md) and follow [repository unfreeze](../runbooks/github-jit-unfreeze.md) only after reconciling the direct role.
+* For GitHub inspect [snapshot retention](../runbooks/github-catalog-retention.md) and follow [repository unfreeze](../runbooks/github-jit-unfreeze.md) only after reconciling the direct role. Close a grant whose access is already gone with [resolve](../runbooks/github-jit-resolve.md).

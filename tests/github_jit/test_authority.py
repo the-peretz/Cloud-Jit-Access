@@ -1030,10 +1030,10 @@ class TestApprovalBinding:
         the source without updating the classifier is caught here, not
         discovered later as a silent "defaults to configuration" surprise.
 
-        ``reconcile.py``'s ``cleanup_status_unknown`` / ``cleanup_status_stale``
+        ``cleanup_gate.py``'s ``cleanup_status_unknown`` / ``cleanup_status_stale``
         / ``cleanup_overdue`` are excluded on purpose: they are raised by
-        ``assert_cleanup_healthy``, a DIFFERENT call path (the reconciliation
-        sweep's grant gate) that never reaches
+        ``assert_cleanup_healthy``, a DIFFERENT call path (the authority's
+        cleanup gate before signing) that never reaches
         ``GitHubRequestPolicy.authorize_request``'s ``load_inputs``/``_evaluate``
         chain, so classifying them here would say something false about what
         this classifier actually sees.
@@ -1048,7 +1048,7 @@ class TestApprovalBinding:
             *sorted((repo_root / "src" / "github_jit").glob("*.py")),
             repo_root / "src" / "core" / "duration_catalog.py",
         ]
-        excluded_files = {repo_root / "src" / "github_jit" / "reconcile.py"}
+        excluded_files = {repo_root / "src" / "github_jit" / "cleanup_gate.py"}
         pattern = re.compile(r"(?:PolicyBlocked|DurationCatalogBlocked)\(\s*\n?\s*\"([a-z_]+)\"")
 
         found_reasons: set[str] = set()

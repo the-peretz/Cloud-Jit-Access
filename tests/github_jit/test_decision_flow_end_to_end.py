@@ -198,6 +198,8 @@ class Flow:
         )
         self.protected = ProtectedMessageStore(table=self._resource.Table(PROTECTED_TABLE))
         self.entitlements = EntitlementStore(table_name=ENTITLEMENT_TABLE, region_name="us-east-1")
+        # A sweep has reported a clean backlog, which dispatch requires.
+        self.entitlements.publish_cleanup_status(overdue_count=0, now=datetime.now(UTC))
         self.catalog = CatalogStore(table_name=CATALOG_TABLE, region_name="us-east-1")
 
         from src.security.policy_authority import PolicyAuthorityStore
