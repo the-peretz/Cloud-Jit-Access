@@ -5,7 +5,7 @@ import uuid
 from urllib.parse import quote
 from datetime import datetime
 
-from src.models.request import AccessRequest
+from src.models.request import AccessRequest, chosen_duration_hours
 from src.core.provider_catalog import UnknownProvider, get as get_catalog_entry
 from src.core.provider_registry import all_providers, registered_ids
 
@@ -156,6 +156,40 @@ def format_duration_hours(hours) -> str:
     return f"{hours} hour" if hours == 1 else f"{hours} hours"
 
 
+def _read_account(account_id: str) -> dict | None:
+    from src.services.dynamo import get_account
+
+    return get_account(account_id)
+
+
+def format_grant_duration(request: AccessRequest) -> str:
+    """How long approving this request grants access for, for an approver to read."""
+    text = _role_grant_duration(request)
+    if not getattr(request, "sandbox_lease_id", None):
+        return text
+    if text == "No time limit":
+        return "Until the sandbox lease ends"
+    return f"{text}. Access also ends when the sandbox lease ends"
+
+
+def _role_grant_duration(request: AccessRequest) -> str:
+    from src.services.revocation import effective_duration_hours, validate_role_policy
+
+    chosen = None
+    try:
+        chosen = chosen_duration_hours(request)
+        role = validate_role_policy(_read_account(request.account_id), request.cloud_provider, request.permission)
+        if role["time_limited"] is False:
+            return "No time limit"
+        hours = format_duration_hours(effective_duration_hours(request, role, request.permission))
+        return hours if chosen is not None else f"Role maximum ({hours})"
+    except Exception as error:
+        # A message builder must never be the thing that fails a notification.
+        logger.warning("Could not work out the grant duration (exception_class=%s)", type(error).__name__)
+        requested = format_duration_hours(chosen)
+        return f"{requested} or the role maximum, if lower" if requested else "Role maximum"
+
+
 _SOURCE_LABELS = {"mcp": "MCP", "web": "UI", "slack": "Slack", "api": "API", "scim": "SCIM", "sandbox": "Sandbox"}
 
 
@@ -222,6 +256,11 @@ def _build_request_summary_blocks(
         format_request_source(request),
         SLACK_SECTION_FIELD_TEXT_LIMIT,
     )
+    duration_text = _bounded_mrkdwn_value(
+        "*Duration:*\n",
+        format_grant_duration(request),
+        SLACK_SECTION_FIELD_TEXT_LIMIT,
+    )
     normalized_justification = _normalize_plain_summary(request.justification)
     justification_text = _truncate_plain_text(
         f"Justification: {normalized_justification}",
@@ -237,6 +276,7 @@ def _build_request_summary_blocks(
                 {"type": "mrkdwn", "text": account_text, "verbatim": True},
                 {"type": "mrkdwn", "text": permission_text, "verbatim": True},
                 {"type": "mrkdwn", "text": source_text, "verbatim": True},
+                {"type": "mrkdwn", "text": duration_text, "verbatim": True},
             ],
         },
         {
@@ -704,6 +744,10 @@ _DEFAULT_REJECTION_COPY = (
 #: that WOULD have worked discloses org structure to an unprivileged caller,
 #: and this text can be rendered where others can read it.
 _REJECTION_COPY: dict[str, str] = {
+    "requester_address_mismatch": (
+        "Could not submit this request: the Slack account found for the signed-in address does not use that "
+        "address. Please contact an administrator."
+    ),
     # Its OWN copy, deliberately not the default: the selected permission may
     # be stale for this account, or the account may not be configured. The
     # shared policy-flavored default obscures both actionable causes.

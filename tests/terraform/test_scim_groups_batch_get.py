@@ -77,3 +77,12 @@ def test_the_batch_get_grants_are_read_only_and_scoped_to_the_table():
 
 def test_the_scan_grants_are_still_there():
     assert len(_roles_that_scan_scim_groups()) == 5
+
+
+def test_the_boundary_may_batch_get_the_users_the_group_routes_read():
+    holders = {
+        role
+        for _, _, role, statements in _policies()
+        if any("aws_dynamodb_table.scim_users.arn" in s and '"dynamodb:BatchGetItem"' in s for s in statements)
+    }
+    assert holders == {"aws_iam_role.slack_boundary_exec"}

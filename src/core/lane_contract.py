@@ -61,6 +61,7 @@ ADD_REFUSALS = frozenset(
         "subscription_refused",
         "user_not_member",
         "user_disabled",
+        "user_email_mismatch",
         "assignment_exists",
         "assignment_name_taken",
     }

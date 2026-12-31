@@ -3530,7 +3530,7 @@ resource "aws_lambda_function" "github_grant_worker" {
       # function only exists when its gate is on. FLAG_GITHUB_JIT_GRANT_ENABLED
       # is ALSO read at runtime: the handler calls
       # is_enabled("github_jit.grant_enabled") before execute_grant, so a
-      # `make kill` stops a token already queued. Both are projected so the
+      # kill stops a token already queued. Both are projected so the
       # readiness action and tests/terraform/test_flag_contracts.py see every
       # rollout flag uniformly, with no terraform-only exemption attribute to
       # keep in sync (Decision 3).
@@ -4599,7 +4599,7 @@ resource "aws_cloudwatch_metric_alarm" "github_sync_teams_failed" {
 # `github_jit.sync.refused reason=...` (with `organization=<id>` once the
 # organization list has parsed) and records a STATUS row, then returns
 # normally -- so Lambda Errors never fires. A refusal means a misconfigured
-# organization, App or key (docs/github-jit-operations.md 8.5.5a). Same
+# organization, App or key. Same
 # constructed github-sync log group as github_sync_partial_failure above.
 resource "aws_cloudwatch_log_metric_filter" "github_sync_refused" {
   count = var.flag_github_jit_workers_enabled ? 1 : 0
@@ -4631,7 +4631,7 @@ resource "aws_cloudwatch_metric_alarm" "github_sync_refused" {
   metric_name = aws_cloudwatch_log_metric_filter.github_sync_refused[0].metric_transformation[0].name
   namespace   = aws_cloudwatch_log_metric_filter.github_sync_refused[0].metric_transformation[0].namespace
 
-  alarm_description  = "The GitHub sync refused to run (misconfigured organization, App or private key); no snapshot is being refreshed. Runbook: docs/github-jit-operations.md 8.5.5a."
+  alarm_description  = "The GitHub sync refused to run (misconfigured organization, App or private key); no snapshot is being refreshed. The github-sync log names the reason; see docs/wiki/Providers.md."
   alarm_actions      = [aws_sns_topic.ops_email.arn]
   treat_missing_data = "notBreaching"
 }

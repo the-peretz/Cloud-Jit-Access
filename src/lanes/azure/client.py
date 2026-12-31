@@ -222,13 +222,14 @@ class AzureClient:
         return _subscription(row, require_state=False) if row is not None else None
 
     def get_user(self, upn: str) -> dict | None:
-        user = self._lookup(f"{GRAPH_USERS}/{quote(upn, safe='')}?$select=id,userType,accountEnabled")
+        user = self._lookup(f"{GRAPH_USERS}/{quote(upn, safe='')}?$select=id,userType,accountEnabled,mail,otherMails")
         if user is None:
             return None
         return {
             "id": _field(user, "id"),
             "user_type": user.get("userType"),
             "account_enabled": user.get("accountEnabled"),
+            "addresses": [user.get("mail"), *(user.get("otherMails") or [])],
         }
 
     def principal_name(self, object_id: str) -> str | None:

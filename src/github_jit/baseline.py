@@ -72,7 +72,7 @@ grant demonstrably EXISTS and its role is unrepresentable, so neither absence
 nor a guessed role is honest.
 
 Roles are matched EXACTLY, with no case normalization. ``roleName``'s live
-casing is unverified (see ``docs/github-jit-feasibility.md``); exact matching
+casing is unverified; exact matching
 fails toward UNKNOWN, which is the safe direction, whereas ``.lower()`` would
 be a guess about an API behaviour nobody has observed.
 """
@@ -525,7 +525,7 @@ class AdminAttestation:
     where no live source-specific read can establish it.
 
     Design section 6 permits this as the ONLY alternative to a live API read,
-    and ``docs/github-jit-feasibility.md`` records its required content: the
+    and fixes its required content: the
     administrator's identity, the state they observed, WHEN they observed it,
     a citable evidence reference, and an operational commitment that no other
     administrator will change this user's direct role on this repository for

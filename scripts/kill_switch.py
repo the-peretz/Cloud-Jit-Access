@@ -1,10 +1,10 @@
-"""Write a kill-switch row. Behind `make kill` and `make unkill`.
+"""Write a kill-switch row. Kill and unkill.
 
-    make kill FLAG=github_jit.accept_requests REASON="intake storm, INC-412"
-    make unkill FLAG=github_jit.accept_requests
+    python -m scripts.kill_switch kill --flag github_jit.accept_requests --reason "intake storm, INC-412"
+    python -m scripts.kill_switch unkill --flag github_jit.accept_requests
 
 RUNS UNDER THE OPERATOR'S OWN CREDENTIALS, deliberately. Spec 4.4: "Writes go
-through make kill / make unkill, which use the operator's credentials, record
+through these two commands, which use the operator's credentials, record
 `by` and `at`, and post to the ops channel. No API route, no console UI in
 this phase." No Lambda holds a write grant on this table -- a subtract-only
 operational store that a compromised function could write is not subtract-only.

@@ -772,6 +772,15 @@ class AWSProvider:
             )
             return {"verified": None}
 
+    def has_direct_assignment(self, *, account_id: str, principal_id: str, permission_id: str) -> bool:
+        """Whether the user already holds the permission set on the account. Raises when that cannot be read."""
+        verified = self.verify_role_assignment(
+            account_id=account_id, provider_principal_id=principal_id, provider_permission_id=permission_id
+        )["verified"]
+        if verified is None:
+            raise ProviderOperationFailed(self.entry.id, "list_account_assignments", "Unverified", None)
+        return verified
+
     def revoke_role(
         self,
         email: str,

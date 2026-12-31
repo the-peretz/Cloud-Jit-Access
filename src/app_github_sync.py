@@ -500,7 +500,7 @@ def lambda_handler(event, context):
         # THE INSTALLATION'S capability, not this lane's. Sync is minted
         # `administration: read` by design and only `write` can add a
         # collaborator, so deriving from the lane's own scope made every
-        # repository unwritable (docs/github-jit-empty-picker-findings.md).
+        # repository unwritable.
         # `installation_permissions` is the broker's own capability lookup --
         # `None` on a failed/unknown lookup, which fails closed here exactly
         # like any other unrecognised shape. Computed PER organization: two

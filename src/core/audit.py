@@ -108,6 +108,7 @@ ACTIONS: frozenset[str] = frozenset(
         # end, which makes its audit trail the ONLY record a human ever sees
         # of what it asked for and who let it through.
         "agent.request.created",
+        "agent.request.create_failed",
         "agent.request.deduped",
         "agent.owner.approved",
         "agent.owner.denied",

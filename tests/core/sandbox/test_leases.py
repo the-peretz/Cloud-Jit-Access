@@ -1253,6 +1253,22 @@ class TestExtend:
 
 
 class TestMyView:
+    @pytest.mark.parametrize(
+        "account, expected",
+        [({"available_roles": [{"name": "PowerUserAccess"}, {"name": "ViewOnlyAccess"}]}, "PowerUserAccess"), ({}, None)],
+    )
+    def test_the_default_role_is_the_first_the_leased_account_offers(
+        self, world, queue, store, monkeypatch, account, expected
+    ):
+        lease = _request(world, queue)
+        assert leases.mine(ALICE)["default_role"] is None  # nothing to request until the lease is active
+        row = {**store.get_lease(lease["lease_id"]), "status": "active", "account_id": AWS_ACCOUNT}
+        monkeypatch.setattr(leases, "my_view", lambda email: {"lease": row, "accepting": True})
+        monkeypatch.setattr(leases, "_grants_for", lambda _lease: [])
+        monkeypatch.setattr(leases, "get_account", lambda account_id: {**account, "account_id": account_id})
+
+        assert leases.mine(ALICE)["default_role"] == expected
+
     def test_a_holder_with_nothing_gets_an_empty_view(self, world):
         view = leases.my_view(ALICE)
 

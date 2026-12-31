@@ -17,6 +17,8 @@ a malformed credential never becomes a DynamoDB call, and never distinguishes
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import os
 import secrets
@@ -164,6 +166,7 @@ def create_flow(
     jumpcloud_nonce: str,
     resource: str = "",
     flow_id: str | None = None,
+    browser_hash: str | None = None,
     now: datetime | None = None,
 ) -> dict:
     """Open a pending authorization flow. 10-minute TTL.
@@ -176,6 +179,9 @@ def create_flow(
     ``flow_id`` defaults to fresh entropy but /oauth/authorize passes the
     JumpCloud-leg ``state``, so the callback resolves the flow with a single
     keyed GetItem against a table with no index.
+
+    ``browser_hash`` is the digest of the cookie /oauth/callback must see for a
+    registered client. A first-party flow has none.
     """
     moment = now or _utc_now()
     item = {
@@ -191,10 +197,90 @@ def create_flow(
         "created_at": moment.isoformat(),
         "ttl": int(moment.timestamp()) + _tokens.FLOW_TTL_SECONDS,
     }
+    if browser_hash:
+        item["browser_hash"] = browser_hash
     _oauth_core.put_oauth_flow_record(item)
     # The flow ID doubles as live anti-CSRF state.
     logger.info("oauth flow opened")
     return item
+
+
+#: Marks a row awaiting the person's confirmation. It holds no provider state or
+#: nonce, and /oauth/callback refuses it. '.' is outside the token_urlsafe
+#: alphabet, so no provider-leg state starts this way.
+CONFIRMATION_PREFIX = "confirm."
+
+
+def new_cookie_secret() -> tuple[str, str]:
+    """``(value for the cookie, digest to store)``."""
+    value = secrets.token_urlsafe(32)
+    return value, _cookie_digest(value)
+
+
+def _cookie_digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def cookie_matches(stored_digest, presented) -> bool:
+    """Constant-time. False when either side is absent."""
+    presented = presented if isinstance(presented, str) else ""
+    stored = stored_digest if isinstance(stored_digest, str) else ""
+    same = hmac.compare_digest(_cookie_digest(presented).encode(), stored.encode())
+    return same and bool(presented)
+
+
+def create_confirmation(
+    *,
+    client_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    client_state,
+    resource: str,
+    now: datetime | None = None,
+) -> tuple[str, str]:
+    """Hold a validated authorize request until the person confirms it.
+
+    Returns ``(confirmation_id, page cookie value)``. 10-minute TTL, on the
+    flows table.
+    """
+    moment = now or _utc_now()
+    confirmation_id = CONFIRMATION_PREFIX + secrets.token_urlsafe(32)
+    page_secret, page_hash = new_cookie_secret()
+    _oauth_core.put_oauth_flow_record(
+        {
+            "flow_id": confirmation_id,
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "code_challenge": code_challenge,
+            "client_state": client_state,
+            "resource": resource,
+            "page_hash": page_hash,
+            "code_used": False,
+            "created_at": moment.isoformat(),
+            "ttl": int(moment.timestamp()) + _tokens.FLOW_TTL_SECONDS,
+        }
+    )
+    return confirmation_id, page_secret
+
+
+def claim_confirmation(confirmation_id, page_secret, *, now: datetime | None = None) -> dict | None:
+    """Use a pending confirmation exactly once, or ``None``.
+
+    The cookie is checked before the claim, so a request without it cannot use
+    up someone else's pending sign-in. The claim is the same conditional
+    ``code_used`` update that makes an authorization code single-use.
+    """
+    if not isinstance(confirmation_id, str) or not confirmation_id.startswith(CONFIRMATION_PREFIX):
+        return None
+    moment = now or _utc_now()
+    row = get_flow(confirmation_id)
+    if row is None or not cookie_matches(row.get("page_hash"), page_secret):
+        return None
+    if int(moment.timestamp()) >= int(row.get("ttl", 0)):
+        return None
+    if not _oauth_core.consume_oauth_flow_code_record(confirmation_id):
+        return None
+    return row
 
 
 def get_flow(flow_id) -> dict | None:

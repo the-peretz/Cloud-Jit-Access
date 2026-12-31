@@ -3,7 +3,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from src.models.request import AccessRequest
+from src.models.request import AccessRequest, chosen_duration_hours
 from src.core.provider_catalog import all_providers, get as get_provider_entry, registered_ids
 from src.core.flags import is_enabled
 from src.core.azure import AZURE_PROVIDERS, RULE_TIMED_ROLES, clamp_azure_role
@@ -297,6 +297,26 @@ def _uncapped_revocation_deadline(request: AccessRequest, duration_hours: int):
     return None
 
 
+def effective_duration_hours(request: AccessRequest, role_entry: dict, permission: str) -> int:
+    """How long a grant of a time-limited role lasts: the smallest of the role maximum (for rule-timed
+    Azure roles, also the rule's), the approved time and the requested time.
+
+    ``role_entry`` is :func:`validate_role_policy`'s return value for ``permission``.
+    """
+    hours = int(role_entry["duration_hours"])
+    if request.cloud_provider in AZURE_PROVIDERS and permission in RULE_TIMED_ROLES:
+        from src.core.policies import evaluate_request
+
+        decision = evaluate_request(
+            request.user_email, request.cloud_provider, request.account_id, permission
+        )
+        if decision.action == "deny" or not decision.azure_max_hours:
+            _catalog_error("azure_rule_required", "Azure access requires a matching rule with a duration")
+        hours = min(hours, decision.azure_max_hours)
+    chosen = chosen_duration_hours(request)
+    return hours if chosen is None else min(hours, chosen)
+
+
 def _schedule_arguments(
     request: AccessRequest, account: dict, permission: str, lease_end_cap: datetime | None
 ) -> dict | None:
@@ -308,32 +328,12 @@ def _schedule_arguments(
     if role_entry["time_limited"] is False:
         return None
 
-    # The DECIDED duration wins over the catalog default; the catalog stays the
-    # ceiling. Read off the request rather than taken as a parameter, so the two
-    # call sites (core/approvals.py finalize_approval and the processing path)
-    # cannot pass different values and a third added later inherits this for
-    # free.
-    #
-    # The min() here is defense in depth, not the primary clamp: the ladder
-    # (services/submission_delivery) already clamps a workflow override to the
-    # role maximum. This is the LAST point before a real EventBridge schedule
-    # exists, so a hand-edited row or a future writer that forgets the clamp
-    # still cannot extend a grant past what the catalog permits.
-    catalog_hours = int(role_entry["duration_hours"])
-    if request.cloud_provider in AZURE_PROVIDERS and permission in RULE_TIMED_ROLES:
-        from src.core.policies import evaluate_request
-
-        decision = evaluate_request(request.user_email, request.cloud_provider, request.account_id, permission)
-        if decision.action == "deny" or not decision.azure_max_hours:
-            _catalog_error("azure_rule_required", "Azure access requires a matching rule with a duration")
-        catalog_hours = min(catalog_hours, decision.azure_max_hours)
-        if _positive_integer(request.requested_duration_hours):
-            catalog_hours = min(catalog_hours, int(request.requested_duration_hours))
-    approved = request.approved_duration_hours
-    if isinstance(approved, int) and not isinstance(approved, bool) and approved >= 1:
-        duration_hours = min(approved, catalog_hours)
-    else:
-        duration_hours = catalog_hours
+    # Read off the request rather than taken as a parameter, so the two call
+    # sites (core/approvals.py finalize_approval and the processing path)
+    # cannot pass different values. This is the LAST point before a real
+    # EventBridge schedule exists, so a hand-edited row still cannot extend a
+    # grant past what the catalog permits.
+    duration_hours = effective_duration_hours(request, role_entry, permission)
     revoke_lambda_arn = os.environ.get("REVOKE_LAMBDA_ARN", "")
     scheduler_role_arn = os.environ.get("SCHEDULER_ROLE_ARN", "")
     return dict(

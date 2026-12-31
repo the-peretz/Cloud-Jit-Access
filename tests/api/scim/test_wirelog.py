@@ -83,7 +83,7 @@ def test_enqueue_error_is_private(caplog, monkeypatch):
 
     monkeypatch.setattr(users, "enqueue_scim_deprovision", fail)
     monkeypatch.setattr(groups, "enqueue_scim_deprovision", fail)
-    monkeypatch.setattr(groups.store, "get_user", lambda _: None)
+    monkeypatch.setattr(groups.store, "get_user", lambda _: {})
     users._enqueue_deprovision("private-id", reason="deleted", email=None)
     groups._enqueue_membership_removed("private-id")
     assert "private@example.invalid" not in caplog.text

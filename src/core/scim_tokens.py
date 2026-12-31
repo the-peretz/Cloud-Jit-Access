@@ -26,18 +26,9 @@ while satisfying that constraint -- mirroring the precedent
 
 from __future__ import annotations
 
-import logging
 from datetime import datetime, timedelta
-from decimal import Decimal
 
 from src.services import dynamo
-
-logger = logging.getLogger(__name__)
-
-# Bounds the read-write race retry below. Losing the ConditionExpression race
-# twice in a row on a single request is treated as contention, not a bug --
-# see consume_bucket_token's docstring.
-_BUCKET_CONTENTION_RETRIES = 2
 
 #: SCIM tokens never expire by age; the boundary records when one was last
 #: used, at most once per this interval.
@@ -80,80 +71,3 @@ def touch_scim_token_record_last_used(token_id: str, *, last_used: str | None, n
         if stored is not None and stored.tzinfo is not None and stored.utcoffset() is not None and stored >= cutoff:
             return False
     return dynamo.touch_scim_token_last_used(token_id, now_iso=now.isoformat(), cutoff_iso=cutoff.isoformat())
-
-
-def consume_bucket_token(
-    token_id: str,
-    *,
-    now: datetime,
-    capacity: int,
-    refill_per_second: float,
-) -> bool:
-    """Take one token from ``token_id``'s bucket. False when empty or unknown.
-
-    The refill math (an allow/deny DECISION) lives here rather than in
-    ``src/api/rate_limit.py`` -- ``src/api/`` is required to hold zero
-    business logic (see this module's own docstring). Only the conditional
-    write itself is a raw DynamoDB op, delegated to
-    ``dynamo.write_scim_token_bucket_tokens`` -- deliberately named
-    differently from THIS function for the exact reason
-    ``src.core.api_keys.consume_bucket_token`` already documents: the
-    layering guard matches a forbidden writer name against any attribute
-    access with that name regardless of root module, so sharing the writer's
-    name here would make this legitimate delegate look like a direct reach
-    into dynamo.py's writer from src/api/.
-
-    Retries once on lost ConditionExpression race (see
-    ``dynamo.write_api_key_bucket_tokens``'s docstring -- mirrored verbatim
-    by ``write_scim_token_bucket_tokens`` -- for why the condition keys on
-    the stored token count, not only the timestamp).
-    """
-    moment = now.timestamp()
-    for _attempt in range(_BUCKET_CONTENTION_RETRIES):
-        item = dynamo.get_scim_token_item(token_id)
-        if item is None:
-            return False
-
-        stored_tokens_raw = item.get("bucket_tokens")
-        stored_at_raw = item.get("bucket_updated_at")
-        if stored_tokens_raw is None or stored_at_raw is None:
-            tokens = float(capacity)
-            expected_tokens = None
-            expected_at = None
-        else:
-            try:
-                stored_tokens = float(stored_tokens_raw)
-                stored_at = float(stored_at_raw)
-            except (TypeError, ValueError, ArithmeticError):
-                # A corrupt/crafted row must be DENIED, never treated as "no
-                # bucket state yet" -- that direction would silently grant a
-                # fresh full bucket to a broken row forever.
-                logger.warning("scim rate limit corrupt bucket row token_id=%s", token_id)
-                return False
-            # max(0.0, ...) is load-bearing, not a tidy-up: it is what stops a
-            # future-dated bucket_updated_at (clock skew, or a crafted row)
-            # from minting extra tokens via a negative-elapsed refill. Do not
-            # remove it.
-            elapsed = max(0.0, moment - stored_at)
-            tokens = min(float(capacity), stored_tokens + elapsed * refill_per_second)
-            expected_tokens = Decimal(str(stored_tokens_raw))
-            expected_at = Decimal(str(stored_at_raw))
-
-        if tokens < 1.0:
-            return False
-
-        remaining = tokens - 1.0
-        wrote = dynamo.write_scim_token_bucket_tokens(
-            token_id,
-            tokens=Decimal(str(round(remaining, 4))),
-            updated_at=Decimal(str(moment)),
-            expected_tokens=expected_tokens,
-            expected_updated_at=expected_at,
-        )
-        if wrote:
-            return True
-        # Lost the race -- another request updated this row between our read
-        # and write. Re-read the fresh state and retry once.
-
-    logger.warning("scim rate limit contention token_id=%s", token_id)
-    return False

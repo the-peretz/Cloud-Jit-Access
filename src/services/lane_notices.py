@@ -33,6 +33,10 @@ REQUESTER_REFUSAL_TEXT: dict[str, str] = {
         "Your account in the Azure tenant {tenant} is disabled, so {role} on subscription {subscription} was "
         "not granted."
     ),
+    "lane_user_email_mismatch": (
+        "The account with your name in the Azure tenant {tenant} does not list your work email, so {role} on "
+        "subscription {subscription} was not granted. Ask IT to add your work email to your own account there."
+    ),
     "lane_assignment_exists": (
         "An existing role assignment conflicts with your request for {role} on subscription {subscription} "
         "in {tenant}. The bot did not grant access. Ask the access team to review the assignment."

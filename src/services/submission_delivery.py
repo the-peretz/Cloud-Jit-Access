@@ -1,18 +1,18 @@
 """Durable, idempotent delivery for Slack access-request submissions."""
 
+import dataclasses
 import json
 import logging
 import os
 import re
 import uuid
-from decimal import Decimal
 
 import boto3
 
-from src.core.azure import AZURE_PROVIDERS, RULE_TIMED_ROLES
 from src.core import audit
 from src.core import config as core_config
-from src.core.errors import PolicyViolation
+from src.core.errors import PolicyViolation, Transient
+from src.core.slack_identity import resolve_slack_user_id
 from src.core.policies import check_eligibility, evaluate_request, user_group_ids
 from src.core.risk import requires_manual_review
 from src.core.workflows import EvaluationContext, evaluate, get_workflow, list_workflows
@@ -273,17 +273,6 @@ def normalize_submission_delivery_targets(
     return normalized_channel, normalized_admins
 
 
-def _azure_workflow_values(value):
-    """Restore whole numbers read from DynamoDB before the strict workflow evaluator."""
-    if isinstance(value, dict):
-        return {key: _azure_workflow_values(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_azure_workflow_values(item) for item in value]
-    if isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value():
-        return int(value)
-    return value
-
-
 def _workflow_decision(request: AccessRequest, requester_email: str):
     """The first matching workflow, or None -- never a raise.
 
@@ -314,8 +303,6 @@ def _workflow_decision(request: AccessRequest, requester_email: str):
         )
         group_ids = None
     try:
-        if request.cloud_provider in AZURE_PROVIDERS and request.permission in RULE_TIMED_ROLES:
-            workflows = _azure_workflow_values(workflows)
         return evaluate(
             workflows,
             EvaluationContext(
@@ -445,6 +432,22 @@ def _refuse_duplicate(
     raise _SubmissionInitializationRejected(reason or "duplicate_request")
 
 
+def _rematch_requester(client, request: AccessRequest, address: str) -> tuple[AccessRequest, str]:
+    """Look ``address`` up in Slack again, ignoring the stored match; refuse unless the account carries it."""
+    try:
+        slack_user_id = resolve_slack_user_id(address, client=client, use_cache=False)
+    except PolicyViolation as error:
+        raise _SubmissionInitializationRejected("requester_address_mismatch") from error
+    except Transient as error:
+        raise _SubmissionInitializationTransient("requester_lookup_unavailable") from error
+    user_email = _resolve_requester_email(client, slack_user_id)
+    if not user_email:
+        raise _SubmissionInitializationTransient("profile_email_unavailable")
+    if user_email.strip().casefold() != address.casefold():
+        raise _SubmissionInitializationRejected("requester_address_mismatch")
+    return dataclasses.replace(request, slack_user_id=slack_user_id), user_email
+
+
 def _resolve_submission_snapshot(client, request: AccessRequest) -> dict:
     account = get_account(request.account_id, consistent=True)
     try:
@@ -471,6 +474,13 @@ def _resolve_submission_snapshot(client, request: AccessRequest) -> dict:
         # of permanently rejecting an otherwise-valid request with a policy-
         # flavored message.
         raise _SubmissionInitializationTransient("profile_email_unavailable")
+
+    # An API, web or MCP request names its requester by address, and the Slack account was found through a
+    # stored match that may be out of date. Both must agree before anything is decided for that account.
+    address = request.requester_address
+    rematched = bool(address) and user_email.strip().casefold() != address.casefold()
+    if rematched:
+        request, user_email = _rematch_requester(client, request, address)
 
     # The eligibility boundary for every entry path. It MUST sit here, AFTER
     # the email is resolved and proven non-empty: this is the lazy seam's first
@@ -704,6 +714,8 @@ def _resolve_submission_snapshot(client, request: AccessRequest) -> dict:
         )
         if outcome.still_blocking is not None:
             _refuse_duplicate(request, resolved_email, outcome.still_blocking)
+    if rematched:
+        snapshot["slack_user_id"] = request.slack_user_id
     return snapshot
 
 

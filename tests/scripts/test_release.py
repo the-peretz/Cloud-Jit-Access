@@ -193,11 +193,12 @@ def test_slack_path_deploys_callee_first_and_sequentially():
     sequential, parallel, last = order
     assert last == []
     assert sequential == [
+        "cloud-access-bot-grant-worker",
         "cloud-access-bot-api",
         "cloud-access-bot-slack-boundary",
         "cloud-access-bot-main",
     ]
-    assert set(parallel) == {"cloud-access-bot-grant-worker", "cloud-access-bot-revoke"}
+    assert set(parallel) == {"cloud-access-bot-revoke"}
 
 
 def test_a_function_whose_version_did_not_change_is_skipped():

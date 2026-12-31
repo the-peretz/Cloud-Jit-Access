@@ -324,3 +324,30 @@ class TestMalformedIsLoud:
         with pytest.raises(ScimError) as excinfo:
             parse_member_operations([{"op": "add", "path": "members", "value": [{"value": 12345}]}])
         assert excinfo.value.scim_type == "invalidValue"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        'members[value eq "a" or value eq "b"]',
+        "members[value eq 'a' or value eq 'b']",
+        'urn:ietf:params:scim:schemas:core:2.0:Group:members[value eq "a" and value eq "b"]',
+    ],
+)
+def test_a_compound_member_filter_is_refused(path):
+    with pytest.raises(ScimError) as error:
+        parse_member_operations([{"op": "remove", "path": path}])
+    assert error.value.scim_type == "invalidPath"
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["urn:ietf:params:scim:schemas:core:2.0:Group:", "URN:IETF:PARAMS:SCIM:SCHEMAS:CORE:2.0:GROUP:"],
+)
+def test_the_group_schema_prefix_is_understood(prefix):
+    path = prefix + "members"
+    assert parse_member_operations([{"op": "remove", "path": path}]).replaced == ()
+    assert parse_member_operations([{"op": "replace", "path": path, "value": []}]).replaced == ()
+    assert parse_member_operations([{"op": "remove", "path": path, "value": [{"value": "a"}]}]).removed == ("a",)
+    assert parse_member_operations([{"op": "remove", "path": path + '[value eq "a"]'}]).removed == ("a",)
+    assert parse_member_operations([{"op": "add", "value": {path: [{"value": "a"}]}}]).added == ("a",)

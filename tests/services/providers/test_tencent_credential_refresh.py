@@ -1,4 +1,5 @@
 import logging
+from types import SimpleNamespace
 
 import pytest
 from tencentcloud.common.exception.tencent_cloud_sdk_exception import TencentCloudSDKException
@@ -19,12 +20,16 @@ class FakeClient:
         self.errors = errors or {}
         self.calls = {}
 
+    def GetTaskStatus(self, _request):  # the task confirmation; not one of the retried writes counted here
+        return SimpleNamespace(TaskStatus=SimpleNamespace(Status="Success"))
+
     def __getattr__(self, action):
         def call(_request):
             self.calls[action] = self.calls.get(action, 0) + 1
             if action in self.errors:
                 raise self.errors[action]
-            return object()
+            task = SimpleNamespace(TaskId="t-1")
+            return SimpleNamespace(Tasks=[task], Task=task)
 
         return call
 
@@ -45,6 +50,7 @@ def built(monkeypatch):
         return client
 
     monkeypatch.setattr(tencent.organization_client, "OrganizationClient", factory)
+    monkeypatch.setattr(tencent, "POLL_INTERVAL_SECONDS", 0)
     tencent._reset_org_client()
     config._ssm_cache.clear()
     config._gate_stamps.clear()

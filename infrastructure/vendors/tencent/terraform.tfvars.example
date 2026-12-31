@@ -1,2 +1,3 @@
 target_account_id = "REPLACE_TARGET_ACCOUNT"
+trusted_owner_uin = "REPLACE_MAIN_ACCOUNT_UIN"
 trusted_uin       = "REPLACE_DEDICATED_VENDING_UIN"

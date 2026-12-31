@@ -32,12 +32,27 @@ def execute(operation: str, target: str) -> bool:
     target, account = target.split(":")
     if caller["Account"] != account:
         return False
+    from src.core import provider_catalog
     from src.services.providers import get_provider
 
+    lane = provider_catalog.get(target).lane
+    if lane:
+        from scripts.observe_kill_switch import project_name
+
+        os.environ[f"{lane.upper()}_LANE_FUNCTION_NAME"] = f"{project_name()}-{lane}-lane:live"
     provider = get_provider(target)
     # OCI account enumeration only reads local tenancy configuration.
     # Some adapters return [] on SDK failure, so empty is inconclusive.
     return bool(provider.list_users() if target == "oci" else provider.list_accounts())
+
+
+def worker(operation: str, target: str) -> int:
+    """Exit status of one operation. Only the class of an error leaves the subprocess, never its message."""
+    try:
+        return 0 if execute(operation, target) else 1
+    except Exception as error:
+        print(f"error_class={type(error).__name__}")
+        return 1
 
 
 def main(argv=None) -> int:
@@ -65,21 +80,25 @@ def main(argv=None) -> int:
             [
                 sys.executable,
                 "-c",
-                "import sys; from scripts.platform_admin import execute; sys.exit(not execute(*sys.argv[1:]))",
+                "import sys; from scripts.platform_admin import worker; sys.exit(worker(*sys.argv[1:]))",
                 args.operation,
                 args.target,
             ],
             cwd=Path(__file__).resolve().parents[1],
             timeout=60,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            text=True,
         )
     except (subprocess.TimeoutExpired, OSError):
         print("Outcome unknown. Check sync status before retrying." if sync else "Connection unverified.")
         return 1
     if result.returncode:
         print("Queueing unverified." if sync else "Connection unverified or no records returned.")
+        error_class = re.search(r"^error_class=([A-Za-z_]\w{0,80})$", str(result.stdout), re.MULTILINE)
+        if error_class:
+            print(f"Error class: {error_class[1]}")
         return 1
     print("Sync queued. Check status in the console." if sync else "Live read succeeded.")
     return 0

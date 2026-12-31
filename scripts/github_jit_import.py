@@ -287,8 +287,7 @@ def _classify_row(row: dict, *, now: datetime) -> dict:
     row also happens to look clean. Only a row whose identity itself never
     resolved (login-only, or missing/malformed ids) carries no
     ``identity_key`` -- that is the one class of row an overlap cannot be
-    detected against, since there is nothing to key it by; see
-    ``docs/github-jit-axiom-cutover.md``.
+    detected against, since there is nothing to key it by.
     """
     row_id = row.get("row_id") or "<missing-row-id>"
 
@@ -400,8 +399,7 @@ def build_manifest(raw_rows, *, now: datetime, export_ref: str) -> dict:
     look clean in isolation. Only rows whose identity itself never
     resolved (login-only, or missing/malformed ids -- no ``identity_key``
     at all) are excluded from overlap detection: there is nothing to key
-    them by (documented as a known gap in
-    ``docs/github-jit-axiom-cutover.md``).
+    them by (a known gap).
 
     A row found to overlap keeps its OWN original disposition and reason
     (an adoptable row moves to ``needs_admin_resolution`` with

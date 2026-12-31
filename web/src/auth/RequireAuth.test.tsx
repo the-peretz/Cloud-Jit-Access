@@ -7,7 +7,7 @@ import { ThemeProvider } from "../theme/ThemeProvider";
 function withAuth(value: Partial<AuthContextValue>, children: React.ReactNode) {
   const full: AuthContextValue = {
     status: "unauthenticated", accessToken: null, error: null,
-    signIn: vi.fn(), signOut: vi.fn(), completeSignIn: vi.fn().mockResolvedValue({ ok: true, returnTo: "/" }), ...value,
+    signIn: vi.fn(), signOut: vi.fn(), endIfSessionGone: () => false, completeSignIn: vi.fn().mockResolvedValue({ ok: true, returnTo: "/" }), ...value,
   };
   // The children must go THROUGH the guard — rendering them directly into the
   // provider would make "renders children when authenticated" pass vacuously
@@ -30,7 +30,7 @@ describe("RequireAuth", () => {
 
   it("renders the sign-in screen when unauthenticated and never leaks children", () => {
     render(withAuth({ status: "unauthenticated" }, <p>secret</p>));
-    expect(screen.getByRole("button", { name: /sign in with jumpcloud/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^sign in$/i })).toBeInTheDocument();
     expect(screen.queryByText("secret")).not.toBeInTheDocument();
   });
 
@@ -43,6 +43,6 @@ describe("RequireAuth", () => {
   it("shows the error with a retry affordance when auth errored", () => {
     render(withAuth({ status: "error", error: new Error("bad nonce") }, <p>secret</p>));
     expect(screen.getByRole("alert")).toHaveTextContent(/bad nonce/);
-    expect(screen.getByRole("button", { name: /sign in with jumpcloud/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^sign in$/i })).toBeInTheDocument();
   });
 });

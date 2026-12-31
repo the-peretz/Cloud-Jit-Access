@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from scripts.provision_tencent_agent_role import (
@@ -39,6 +40,7 @@ def test_help_exits_zero():
     assert proc.returncode == 0
     assert "--account-id" in proc.stdout
     assert "--trusted-uin" in proc.stdout
+    assert "--trusted-owner-uin" in proc.stdout
     assert "--apply" in proc.stdout
 
 
@@ -55,20 +57,22 @@ def test_missing_required_args_exits_nonzero():
 
 def test_dry_run_is_the_default_and_makes_no_cam_call(capsys):
     with patch("scripts.provision_tencent_agent_role._get_cam_client") as fake_get_client:
-        exit_code = main(["--account-id", "900000001004", "--trusted-uin", "100000000001"])
+        exit_code = main(
+            ["--account-id", "900000001004", "--trusted-owner-uin", "100000000001", "--trusted-uin", "100000000011"]
+        )
     assert exit_code == 0
     fake_get_client.assert_not_called()
     out = capsys.readouterr().out
     assert "DRY RUN" in out
-    assert "100000000001" not in out
+    assert "100000000001" not in out and "100000000011" not in out
 
 
 def test_build_trust_policy_scopes_to_trusted_uin_only():
-    policy = _build_trust_policy("100000000001")
+    policy = _build_trust_policy("100000000001", "100000000011")
     assert policy["version"] == "2.0"
     statement = policy["statement"][0]
     assert statement["effect"] == "allow"
-    assert statement["principal"]["qcs"] == ["qcs::cam::uin/100000000001:uin/100000000001"]
+    assert statement["principal"]["qcs"] == ["qcs::cam::uin/100000000001:uin/100000000011"]
     assert statement["action"] == "name/sts:AssumeRole"
 
 
@@ -150,7 +154,7 @@ def test_apply_skips_create_when_role_and_policy_already_exist(capsys):
     ):
         fake_client = MagicMock()
         fake_get_client.return_value = fake_client
-        provision(account_id="900000001004", trusted_uin="100000000001", apply=True)
+        provision(account_id="900000001004", trusted_owner_uin="100000000001", trusted_uin="100000000011", apply=True)
 
     fake_client.CreateRole.assert_not_called()
     fake_client.CreatePolicy.assert_not_called()
@@ -169,7 +173,7 @@ def test_apply_creates_role_and_policy_when_absent():
         fake_client = MagicMock()
         fake_client.CreatePolicy.return_value = MagicMock(PolicyId=42)
         fake_get_client.return_value = fake_client
-        provision(account_id="900000001004", trusted_uin="100000000001", apply=True)
+        provision(account_id="900000001004", trusted_owner_uin="100000000001", trusted_uin="100000000011", apply=True)
 
     fake_client.CreateRole.assert_called_once()
     create_role_request = fake_client.CreateRole.call_args[0][0]
@@ -188,3 +192,9 @@ def test_apply_creates_role_and_policy_when_absent():
     attach_request = fake_client.AttachRolePolicy.call_args[0][0]
     assert attach_request.AttachRoleName == _ROLE_NAME
     assert attach_request.PolicyId == 42
+
+
+def test_terraform_root_names_the_owner_and_the_sub_account():
+    root = Path(__file__).resolve().parents[2] / "infrastructure" / "vendors" / "tencent"
+    assert "qcs::cam::uin/${var.trusted_owner_uin}:uin/${var.trusted_uin}" in (root / "main.tf").read_text()
+    assert "trusted_owner_uin" in (root / "terraform.tfvars.example").read_text()

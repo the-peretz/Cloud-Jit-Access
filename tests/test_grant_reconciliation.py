@@ -1,10 +1,14 @@
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 from datetime import datetime, timezone
 
 import pytest
 
 from src.handlers.actions import handle_approve_lazy
 from src.models.request import AccessRequest
+
+from tests.support.provider_stubs import without_existing_assignment
+
+pytestmark = pytest.mark.usefixtures("stored_assignment_marks")
 
 
 BODY = {
@@ -65,6 +69,7 @@ def time_limited_account():
 def test_time_limited_safety_is_persisted_before_provider_mutation():
     current = request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {
         "status": "pending",
         "success": False,
@@ -82,7 +87,7 @@ def test_time_limited_safety_is_persisted_before_provider_mutation():
         events.append("persist")
         return True
 
-    provider.assign_role.side_effect = lambda *_args: (
+    provider.assign_role.side_effect = lambda *_args, **_identifiers: (
         events.append("provider")
         or {
             "status": "pending",
@@ -113,6 +118,7 @@ def test_time_limited_safety_is_persisted_before_provider_mutation():
 def test_safety_schedule_failure_stops_before_provider_mutation():
     current = request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     with (
         patch("src.core.approvals.uuid4", return_value="attempt-1"),
         patch("src.core.config.get_config_value", return_value=["U_ADMIN"]),
@@ -135,6 +141,7 @@ def test_safety_schedule_failure_stops_before_provider_mutation():
 def test_verified_synchronous_failure_cancels_schedule_before_failed_write():
     current = request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     events = []
 
     def schedule(req, *_args):
@@ -142,7 +149,7 @@ def test_verified_synchronous_failure_cancels_schedule_before_failed_write():
         req.scheduler_arn = "arn:schedule"
         req.expires_at = "2026-07-13T20:00:00+00:00"
 
-    provider.assign_role.side_effect = lambda *_args: (
+    provider.assign_role.side_effect = lambda *_args, **_identifiers: (
         events.append("provider")
         or {
             "status": "failure",
@@ -185,6 +192,7 @@ def test_unproven_safety_persistence_ambiguity_stops_before_provider_mutation():
     stored = request("processing")
     stored.processing_attempt_id = "attempt-1"
     provider = MagicMock()
+    without_existing_assignment(provider)
 
     def schedule(req, *_args):
         req.scheduler_arn = "arn:schedule"
@@ -211,6 +219,7 @@ def test_unproven_safety_persistence_ambiguity_stops_before_provider_mutation():
 def test_pending_without_operation_id_is_bounded_before_provider_returns():
     current = request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     events = []
 
     def schedule(req, *_args):
@@ -218,7 +227,7 @@ def test_pending_without_operation_id_is_bounded_before_provider_returns():
         req.scheduler_arn = "arn:schedule"
         req.expires_at = "2026-07-13T20:00:00+00:00"
 
-    provider.assign_role.side_effect = lambda *_args: (
+    provider.assign_role.side_effect = lambda *_args, **_identifiers: (
         events.append("provider")
         or {
             "status": "pending",
@@ -259,6 +268,7 @@ def test_fresh_processing_click_only_refreshes_check_action():
     current.processing_attempt_id = "active-attempt"
     current.processing_started_at = "2026-07-13T12:00:00+00:00"
     provider = MagicMock()
+    without_existing_assignment(provider)
     respond = MagicMock()
 
     with (
@@ -275,6 +285,7 @@ def test_fresh_processing_click_only_refreshes_check_action():
         approver_id="U_ADMIN",
         attempt_id="new-attempt",
         lease_seconds=600,
+        approval_started_at=ANY,
     )
     provider.assign_role.assert_not_called()
     assert button_texts(respond) == {"Check / retry grant"}
@@ -285,6 +296,7 @@ def test_stale_processing_is_reclaimed_and_fenced_to_new_attempt():
     current.processing_attempt_id = "old-attempt"
     current.processing_started_at = "2026-07-13T10:00:00+00:00"
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {"status": "pending", "success": False}
     respond = MagicMock()
 
@@ -325,6 +337,7 @@ def test_stale_no_operation_retry_reuses_original_safety_deadline():
     stale = _stale_time_limited_processing()
     reclaimed = _stale_time_limited_processing("new-attempt")
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {"status": "pending", "success": False}
     respond = MagicMock()
 
@@ -363,6 +376,7 @@ def test_response_lost_stale_retry_reuses_deadline_and_can_finalize():
     stale = _stale_time_limited_processing()
     reclaimed = _stale_time_limited_processing("new-attempt")
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {"status": "success", "success": True}
 
     with (
@@ -404,6 +418,7 @@ def test_stale_reclaim_stops_when_consistent_reload_loses_attempt_fence():
     stale = _stale_time_limited_processing()
     raced = _stale_time_limited_processing("different-attempt")
     provider = MagicMock()
+    without_existing_assignment(provider)
 
     with (
         patch("src.core.approvals.uuid4", return_value="new-attempt"),
@@ -423,6 +438,7 @@ def test_stale_reclaim_stops_when_consistent_reload_loses_attempt_fence():
 def test_provider_pending_operation_becomes_non_deniable_grant_pending():
     current = request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {
         "status": "pending",
         "success": False,
@@ -482,6 +498,7 @@ def test_grant_pending_click_only_enqueues_fenced_background_check():
     current.provider_operation_id = "task-1"
     current.reconciliation_generation = 2
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.check_role_assignment.return_value = {
         "status": "success",
         "success": True,
@@ -507,6 +524,7 @@ def test_grant_pending_click_only_enqueues_fenced_background_check():
 def test_provider_exception_remains_processing_and_never_offers_deny():
     current = request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.side_effect = RuntimeError("outcome unknown")
     respond = MagicMock()
 
@@ -528,6 +546,7 @@ def test_provider_exception_remains_processing_and_never_offers_deny():
 def test_inconsistent_provider_success_result_stays_processing():
     current = request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {"status": "success", "success": False}
     respond = MagicMock()
 
@@ -549,6 +568,7 @@ def test_inconsistent_provider_success_result_stays_processing():
 def test_old_owner_cannot_finalize_after_processing_reclaim():
     current = request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {"status": "success", "success": True}
 
     with (
@@ -569,6 +589,7 @@ def test_old_owner_cannot_finalize_after_processing_reclaim():
 def test_ambiguous_granted_write_is_reconciled_by_exact_attempt_state():
     current = request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {"status": "success", "success": True}
 
     def load_request(*_args, **_kwargs):
@@ -598,6 +619,7 @@ def test_ambiguous_granted_write_is_reconciled_by_exact_attempt_state():
 def test_ambiguous_processing_claim_continues_only_for_exact_attempt():
     current = request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {"status": "pending", "success": False}
 
     def ambiguous_claim(*_args, **_kwargs):
@@ -622,6 +644,7 @@ def test_ambiguous_processing_claim_continues_only_for_exact_attempt():
 def test_ambiguous_grant_pending_write_reconciles_exact_operation():
     current = request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {
         "status": "pending",
         "success": False,
@@ -659,6 +682,7 @@ def test_schedule_survives_ambiguous_grant_pending_write_and_still_enqueues():
         "available_roles": [{"name": "AdminAccess", "time_limited": True, "duration_hours": 12}],
     }
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {
         "status": "pending",
         "success": False,
@@ -702,6 +726,7 @@ def test_manual_click_never_competes_with_background_failure_transition():
     current.provider_operation_id = "task-1"
     current.reconciliation_generation = 1
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.check_role_assignment.return_value = {
         "status": "failure",
         "success": False,
@@ -729,6 +754,7 @@ def test_grant_pending_operation_still_pending_keeps_check_only():
     current.provider_operation_id = "task-1"
     current.reconciliation_generation = 3
     provider = MagicMock()
+    without_existing_assignment(provider)
     respond = MagicMock()
 
     with (
@@ -806,6 +832,7 @@ def test_manual_check_enqueue_failure_notifies_operators_without_identifiers():
 def test_initial_enqueue_failure_notifies_operators_without_identifiers():
     current = request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {
         "status": "pending",
         "success": False,
@@ -837,6 +864,7 @@ def test_initial_enqueue_failure_notifies_operators_without_identifiers():
 def test_double_click_during_processing_calls_provider_once():
     current = request()
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {"status": "pending", "success": False}
     claims = iter([True, False])
 

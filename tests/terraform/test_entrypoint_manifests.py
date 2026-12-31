@@ -163,6 +163,9 @@ NOT_REQUIRED = {
         # import-reachable from main (core/grants.py, core/agent_grants.py
         # are both under core/) but neither function main calls.
         "GRANT_TOMBSTONES_TABLE",
+        # core/grants.py's revoke() reads the issuance ledger only for an
+        # agent_session row, whose callers are the api and revoke functions.
+        "AGENT_ISSUANCES_TABLE",
     },
     "src.app_revoke": {
         # Same shared-module pattern as main: services/scim_deprovision.py's
@@ -254,6 +257,8 @@ NOT_REQUIRED = {
         # reachable, not call-time reachable.
         "SLACK_USERS_TABLE",
         "GRANT_TOMBSTONES_TABLE",
+        # Same: this function revokes no agent session.
+        "AGENT_ISSUANCES_TABLE",
         # ACCESS_REQUESTS_TABLE (fix round 2, corrected again in fix round 3
         # -- the round-2 reason was ITSELF wrong, see below): dead here, but
         # NOT for the same reason as the two names above. The SCIM routers

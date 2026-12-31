@@ -19,6 +19,10 @@ import pytest
 from src.core.policies import RuleDecision
 from src.models.request import AccessRequest
 
+from tests.support.provider_stubs import without_existing_assignment
+
+pytestmark = pytest.mark.usefixtures("stored_assignment_marks")
+
 ACCOUNT = "111111111111"
 ALLOW = RuleDecision(action="allow", rule_id="r_ok")
 REASON = "the sandbox closed while access was being granted"
@@ -85,6 +89,7 @@ class _World:
             "available_roles": [{"name": "ReadOnly", "time_limited": False}],
         }
         self.provider = MagicMock()
+        without_existing_assignment(self.provider)
         # The sync marks the account as pool in the gap between assign and finalize.
         self.provider.assign_role.side_effect = self._assign_then_close_pool
         self.provider.revoke_role.return_value = provider_revoke_result or {"success": True}

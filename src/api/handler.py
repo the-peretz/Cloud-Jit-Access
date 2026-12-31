@@ -67,6 +67,7 @@ MANIFEST = EntrypointManifest(
     required_env=(
         "ACCESS_REQUESTS_TABLE",
         "ACCOUNTS_TABLE",
+        "AGENT_ISSUANCES_TABLE",
         "API_KEYS_TABLE",
         "AUDIT_LOG_TABLE",
         "CONFIG_TABLE",

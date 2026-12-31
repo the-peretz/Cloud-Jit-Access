@@ -202,6 +202,7 @@ class TestAuthorizeIsRateLimited:
         must be `authz:<ip>`, never a bare IP -- bucket rows share the
         OauthClients table with real client rows (see rate_limit.py's module
         docstring)."""
+        registered_client.return_value["first_party"] = True
         calls = []
 
         def recording_fake(bucket_key, **kwargs):
@@ -271,3 +272,40 @@ class TestCallbackIsRateLimited:
             )
         assert calls == ["authz:198.51.100.9"]
         get_flow.assert_not_called()
+
+
+class TestVisitorAddressBehindTheEdge:
+    """Through CloudFront, X-Forwarded-For ends ``..., <visitor>, <CloudFront>``."""
+
+    CHAIN = "198.18.0.1, 203.0.113.7, 130.176.0.9"
+
+    def _key_for(self, rl_client, monkeypatch, headers, *, mode="off", secret="edge-secret"):
+        monkeypatch.setenv("ORIGIN_VERIFY_MODE", mode)
+        monkeypatch.setenv("ORIGIN_VERIFY_SECRET", secret)
+        with patch("src.api.routers.oauth.consume_oauth_token", return_value=False) as consume:
+            rl_client.get("/oauth/authorize", headers=headers)
+        return consume.call_args.args[0]
+
+    @pytest.mark.parametrize("mode", ["off", "log", "enforce"])
+    def test_the_visitor_is_used_when_the_origin_header_is_valid(self, rl_client, monkeypatch, mode):
+        headers = {"x-forwarded-for": self.CHAIN, "x-origin-verify": "edge-secret"}
+        key = self._key_for(rl_client, monkeypatch, headers, mode=mode)
+        assert key == rate_limit.authorize_bucket_key("203.0.113.7")
+
+    @pytest.mark.parametrize("origin", [None, "wrong"])
+    def test_the_last_hop_is_used_without_a_valid_origin_header(self, rl_client, monkeypatch, origin):
+        headers = {"x-forwarded-for": self.CHAIN}
+        if origin:
+            headers["x-origin-verify"] = origin
+        key = self._key_for(rl_client, monkeypatch, headers)
+        assert key == rate_limit.authorize_bucket_key("130.176.0.9")
+
+    def test_no_configured_secret_keeps_the_last_hop(self, rl_client, monkeypatch):
+        headers = {"x-forwarded-for": self.CHAIN, "x-origin-verify": ""}
+        key = self._key_for(rl_client, monkeypatch, headers, secret="")
+        assert key == rate_limit.authorize_bucket_key("130.176.0.9")
+
+    def test_a_single_hop_is_used_as_it_is(self, rl_client, monkeypatch):
+        headers = {"x-forwarded-for": "203.0.113.7", "x-origin-verify": "edge-secret"}
+        key = self._key_for(rl_client, monkeypatch, headers)
+        assert key == rate_limit.authorize_bucket_key("203.0.113.7")

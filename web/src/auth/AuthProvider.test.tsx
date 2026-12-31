@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { useState } from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { ApiProvider, useApi } from "../api/ApiProvider";
 import { AuthProvider } from "./AuthProvider";
 import { useAuth } from "./useAuth";
 import { RETURN_TO_KEY } from "./returnTo";
@@ -576,5 +577,96 @@ describe("AuthProvider", () => {
     expect(screen.getByTestId("token")).toHaveTextContent("none");
     expect(storedRefreshToken()).toBeNull();
     expect(window.sessionStorage.getItem(PKCE_KEY)).toBeNull();
+  });
+});
+
+describe("an open tab whose stored session is gone", () => {
+  function RequestProbe() {
+    const api = useApi();
+    const { status } = useAuth();
+    return (
+      <div>
+        <span data-testid="status">{status}</span>
+        <button onClick={() => void api.getMe().catch(() => {})}>request</button>
+      </div>
+    );
+  }
+
+  /** Signs in from a stored session and records every Authorization header sent. */
+  async function openTab() {
+    const sent: Array<string | null> = [];
+    vi.spyOn(window, "fetch").mockImplementation(async (_url, init) => {
+      sent.push(new Headers(init?.headers).get("authorization"));
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    });
+    const transport = fakeTransport(() => tokenResponse());
+    function App() {
+      const { status } = useAuth();
+      // As RequireAuth does, but keeping the button mounted for a second click.
+      return (
+        <ApiProvider config={CONFIG}>
+          <RequestProbe />
+          <span>{status}</span>
+        </ApiProvider>
+      );
+    }
+    render(<AuthProvider config={CONFIG} transport={transport}><App /></AuthProvider>);
+    await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("authenticated"));
+    return sent;
+  }
+
+  const click = () => userEvent.click(screen.getByRole("button", { name: "request" }));
+
+  it.each([
+    ["the idle cap ran out", () => window.localStorage.setItem("cloud-access:rt-idle", String(Date.now() - 1))],
+    ["another tab signed out", () => window.localStorage.removeItem(REFRESH_KEY)],
+  ])("drops the token and asks for a new sign-in when %s", async (_name, lose) => {
+    seedStoredSession("live-rt");
+    const sent = await openTab();
+    await click();
+    expect(sent).toEqual(["Bearer ACCESS-SENTINEL"]);
+
+    lose();
+    await click();
+    await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("unauthenticated"));
+    await click();
+    expect(sent.slice(1)).toEqual([null, null]);
+  });
+
+  it("keeps the token when another tab has rotated the stored session", async () => {
+    seedStoredSession("live-rt");
+    const sent = await openTab();
+    seedStoredSession("rotated-elsewhere");
+    await click();
+    expect(sent).toEqual(["Bearer ACCESS-SENTINEL"]);
+    expect(screen.getByTestId("status")).toHaveTextContent("authenticated");
+  });
+
+  it("keeps the in-memory session when storage never held it", async () => {
+    Object.defineProperty(window, "localStorage", { configurable: true, writable: true, value: undefined });
+    window.sessionStorage.setItem(PKCE_KEY, JSON.stringify({ verifier: "v", state: "s", returnTo: "/" }));
+    const sent: Array<string | null> = [];
+    vi.spyOn(window, "fetch").mockImplementation(async (_url, init) => {
+      sent.push(new Headers(init?.headers).get("authorization"));
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    });
+    function App() {
+      return (
+        <ApiProvider config={CONFIG}>
+          <CallbackProbe search="?code=c&state=s" />
+          <RequestOnly />
+        </ApiProvider>
+      );
+    }
+    function RequestOnly() {
+      const api = useApi();
+      return <button onClick={() => void api.getMe().catch(() => {})}>request</button>;
+    }
+    render(<AuthProvider config={CONFIG} transport={fakeTransport(() => tokenResponse())}><App /></AuthProvider>);
+    await userEvent.click(screen.getByRole("button", { name: "complete" }));
+    await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("authenticated"));
+    await click();
+    expect(sent).toEqual(["Bearer ACCESS-SENTINEL"]);
+    expect(screen.getByTestId("status")).toHaveTextContent("authenticated");
   });
 });

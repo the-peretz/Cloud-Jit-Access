@@ -23,6 +23,7 @@ from src.services.dynamo import (
     put_cached_slack_user_id,
     sync_users,
 )
+from src.services.slack_profile_email import _resolve_requester_email
 
 logger = logging.getLogger(__name__)
 
@@ -87,8 +88,22 @@ def _usable_user_id(response) -> str | None:
     return user_id.strip() if isinstance(user_id, str) and user_id.strip() else None
 
 
-def resolve_slack_user_id(email: str, *, client) -> str:
+def _carries(client, slack_user_id: str, email: str) -> bool:
+    """Whether the account's profile address is ``email``. Raises Transient when it cannot be read."""
+    address = _resolve_requester_email(client, slack_user_id)
+    if not address:
+        raise Transient("Slack profile address is unavailable", reason_code="slack_lookup_failed")
+    return address.casefold() == email.casefold()
+
+
+def resolve_slack_user_id(
+    email: str, *, client, use_cache: bool = True, require_profile_address: bool = False
+) -> str:
     """Return the Slack user ID for ``email``, caching lookups.
+
+    ``use_cache=False`` asks Slack even when a match is stored, and replaces the stored one.
+    ``require_profile_address=True`` returns only an account whose profile carries ``email``: a stored match
+    that no longer does is looked up again, and a lasting difference is a PolicyViolation.
 
     Raises:
         ValueError: ``email`` is not a usable string.
@@ -97,8 +112,17 @@ def resolve_slack_user_id(email: str, *, client) -> str:
     """
     email = _require_email(email)
 
+    if require_profile_address:
+        slack_user_id = resolve_slack_user_id(email, client=client, use_cache=use_cache)
+        if _carries(client, slack_user_id, email):
+            return slack_user_id
+        slack_user_id = resolve_slack_user_id(email, client=client, use_cache=False)
+        if _carries(client, slack_user_id, email):
+            return slack_user_id
+        raise PolicyViolation("the Slack account found for this address does not use it")
+
     try:
-        cached = get_cached_slack_user_id(email)
+        cached = get_cached_slack_user_id(email) if use_cache else None
     except Exception:
         # A broken cache must degrade to a live lookup, never fail the request.
         logger.warning("Slack user cache read failed for %s", email, exc_info=True)

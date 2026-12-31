@@ -141,6 +141,9 @@ def add_member(payload: dict, *, deadline: float) -> dict:
         return _refused("user_not_member")
     if user["account_enabled"] is not True:
         return _refused("user_disabled")
+    # Checked on add only: removal must stay possible whatever the directory says later.
+    if not azure.belongs_to_requester(payload.get("email"), upn, user.get("addresses", ())):
+        return _refused("user_email_mismatch")
 
     # A repeated PUT could overwrite a hand-edited description.
     name = azure.assignment_name(subscription, upn, role)

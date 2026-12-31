@@ -39,14 +39,19 @@ def test_revoke_exec_gets_batchget_on_accounts_only():
 
 
 def test_batchget_appears_only_where_it_is_expected_in_the_whole_configuration():
-    """The revoke_exec accounts statement, plus the five scim_groups grants in scim_groups_batch_get.tf.
+    """The revoke_exec accounts statement, the five scim_groups grants in scim_groups_batch_get.tf, and the
+    boundary's scim_users grant in trusted_authority.tf.
 
     A whole-configuration count, not one file: a grant added to any other role or file fails here even if
     it is written in a file this test does not name. The scim_groups grants are pinned per role by
     test_scim_groups_batch_get.py; this only keeps them out of every other file.
     """
     occurrences = {name: no_comments(text).count(ACTION) for name, text in all_tf_text().items()}
-    assert {k: v for k, v in occurrences.items() if v} == {"grant_worker.tf": 1, "scim_groups_batch_get.tf": 5}
+    assert {k: v for k, v in occurrences.items() if v} == {
+        "grant_worker.tf": 1,
+        "scim_groups_batch_get.tf": 5,
+        "trusted_authority.tf": 1,
+    }
 
 
 def test_no_policy_grants_a_dynamodb_wildcard():

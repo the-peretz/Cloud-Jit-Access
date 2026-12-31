@@ -12,6 +12,10 @@ import pytest
 from src.handlers.actions import handle_approve_lazy
 from src.models.request import AccessRequest
 
+from tests.support.provider_stubs import without_existing_assignment
+
+pytestmark = pytest.mark.usefixtures("stored_assignment_marks")
+
 BODY = {
     "user": {"id": "U_ADMIN"},
     "actions": [{"value": "req-1"}],
@@ -83,6 +87,7 @@ def _approve(provider, *, flag=True):
 
 def _sync_success_provider(verified):
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {
         "status": "success",
         "success": True,
@@ -127,6 +132,7 @@ class TestSynchronousVerification:
         """Without an operation id the reconciliation loop has nothing to
         poll, so demoting would strand the request -- finalize instead."""
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.assign_role.return_value = {
             "status": "success",
             "success": True,

@@ -18,6 +18,7 @@ import json
 from unittest.mock import patch
 
 import pytest
+from slack_sdk.web import SlackResponse
 
 from src.models.request import AccessRequest
 from src.services import agent_confirmation_delivery
@@ -79,6 +80,19 @@ def _make_request(*, status="pending_owner_confirmation", facts=None, **override
     return AccessRequest(**kwargs)
 
 
+def _slack_response(data: dict) -> SlackResponse:
+    """What the real client returns: not a dict."""
+    return SlackResponse(
+        client=None,
+        http_verb="POST",
+        api_url="https://slack.com/api/chat.postMessage",
+        req_args={},
+        data=data,
+        headers={},
+        status_code=200,
+    )
+
+
 class _FakeClient:
     """Captures chat_postMessage / chat_update calls; no network."""
 
@@ -89,7 +103,7 @@ class _FakeClient:
     def chat_postMessage(self, *, channel, **kwargs):
         call = {"channel": channel, **kwargs}
         self.posted.append(call)
-        return {"ok": True, "ts": "999.888", "channel": channel}
+        return _slack_response({"ok": True, "ts": "999.888", "channel": channel})
 
     def chat_update(self, *, channel, ts, **kwargs):
         self.updated.append({"channel": channel, "ts": ts, **kwargs})
@@ -108,7 +122,7 @@ class _ResolvedChannelClient(_FakeClient):
 
     def chat_postMessage(self, *, channel, **kwargs):
         self.posted.append({"channel": channel, **kwargs})
-        return {"ok": True, "ts": "999.888", "channel": "D_DM_RESOLVED"}
+        return _slack_response({"ok": True, "ts": "999.888", "channel": "D_DM_RESOLVED"})
 
 
 def _all_text(blocks) -> str:

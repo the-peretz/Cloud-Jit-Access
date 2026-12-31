@@ -33,6 +33,7 @@ def _tencent(monkeypatch, code):
         raise TencentCloudSDKException(code, "fake failure")
 
     client.DeleteRoleAssignment = delete
+    client.ListRoleAssignments = lambda _request: SimpleNamespace(RoleAssignments=[], IsTruncated=False, NextToken=None)
     monkeypatch.setattr(provider, "_get_org_client", lambda: client)
     return provider
 
@@ -42,10 +43,13 @@ def _observed(caplog):
 
 
 @pytest.mark.parametrize("code", TENCENT_CODES)
-def test_tencent_flag_off_logs_the_candidate_and_still_fails(monkeypatch, caplog, code):
+def test_tencent_flag_off_logs_the_candidate(monkeypatch, caplog, code):
     monkeypatch.delenv(TENCENT_FLAG, raising=False)
     result = _tencent(monkeypatch, code).revoke_role(*ARGS, **IDS)
-    assert result["success"] is False and result["error_code"] == code
+    if code.endswith("RoleConfigurationAuthorizationNotFound"):  # the listing settles this one
+        assert result == {"success": True, "error": None}
+    else:
+        assert result["success"] is False and result["error_code"] == code
     assert _observed(caplog) == [
         f"cloud_access.revoke.absent_observed provider=tencent code={code} account_id=123 flag=off"
     ]

@@ -6,7 +6,8 @@
 // (fixtures.ts), so the BACKEND AS BUILT is what the stub below has to imitate:
 // `src/api/routers/sandbox.py` and `src/core/sandbox/leases.py`.
 //
-//  - `GET /v1/sandbox/leases/mine` answers `{lease, teams, terms, accepting}`.
+//  - `GET /v1/sandbox/leases/mine` answers `{lease, teams, terms, accepting,
+//    default_role}`.
 //  - create and extend answer 202 and require an Idempotency-Key (400
 //    `missing_idempotency_key` otherwise); the extend route reads no body.
 //  - `grants` is `[]` on a lease that is not active (the backend sets it); it is
@@ -106,6 +107,7 @@ async function installSandboxStub(page: Page): Promise<SandboxStub> {
         teams: ["Team-RnD"],
         terms: TERMS,
         accepting: true,
+        default_role: stub.stage === "none" || stub.stage === "provisioning" ? null : "DevAdminAccess",
       });
     }
 
