@@ -4528,40 +4528,6 @@ def touch_scim_token_last_used(token_id: str, *, now_iso: str, cutoff_iso: str) 
         raise
 
 
-def write_scim_token_bucket_tokens(
-    token_id: str,
-    *,
-    tokens: Decimal,
-    updated_at: Decimal,
-    expected_tokens: Optional[Decimal],
-    expected_updated_at: Optional[Decimal],
-) -> bool:
-    """Conditional bucket write on the ScimTokens table. Same algorithm and
-    same condition discipline as ``write_api_key_bucket_tokens`` above -- see
-    that docstring for why the condition keys on the stored token count."""
-    values: dict = {":tokens": tokens, ":now": updated_at}
-    if expected_tokens is None or expected_updated_at is None:
-        condition = "attribute_exists(token_id) AND attribute_not_exists(bucket_updated_at)"
-    else:
-        condition = (
-            "attribute_exists(token_id) AND bucket_tokens = :expected_tokens AND bucket_updated_at = :expected_at"
-        )
-        values[":expected_tokens"] = expected_tokens
-        values[":expected_at"] = expected_updated_at
-    try:
-        _get_dynamodb().Table(get_table_name("scim_tokens")).update_item(
-            Key={"token_id": token_id},
-            UpdateExpression="SET bucket_tokens = :tokens, bucket_updated_at = :now",
-            ConditionExpression=condition,
-            ExpressionAttributeValues=values,
-        )
-        return True
-    except ClientError as error:
-        if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
-            return False
-        raise
-
-
 # --- Phase 6: SCIM users and groups (src/core/scim_store.py) ---------------
 #
 # Raw table operations only. Mirrors the Phase 5 api_keys / Phase 6

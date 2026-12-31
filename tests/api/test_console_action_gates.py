@@ -109,6 +109,13 @@ def test_full_admins_and_api_keys_may_still_approve_their_own(signed, cores, who
     assert cores["approve"].call_args.kwargs["forbid_self_approval_by"] is None
 
 
+def test_an_admin_using_a_registered_client_may_not_approve_their_own(signed, cores):
+    who = dict(ADMIN, first_party=False)
+    assert signed(**who).post(APPROVE).status_code == 200
+    assert cores["approve"].call_args.kwargs["forbid_self_approval_by"] == ADMIN["email"]
+    assert cores["approve"].call_args.kwargs["source"] == "mcp"
+
+
 @pytest.mark.parametrize(
     "scopes",
     [

@@ -44,6 +44,15 @@ def registered_client():
 
 
 @pytest.fixture
+def console_client():
+    """A first-party client goes straight to the provider; registered clients
+    see a confirmation page first (test_oauth_consent.py)."""
+    with patch("src.api.routers.oauth.get_client") as mock:
+        mock.return_value = {"client_id": CLIENT_ID, "redirect_uris": [REDIRECT], "first_party": True}
+        yield mock
+
+
+@pytest.fixture
 def flows():
     with patch("src.api.routers.oauth.create_flow") as mock:
         mock.side_effect = lambda **kwargs: {"flow_id": "flow-123", **kwargs}
@@ -80,32 +89,32 @@ def _params(**overrides):
 
 
 class TestAuthorizeRedirect:
-    def test_redirects_to_jumpcloud(self, client, registered_client, flows):
+    def test_redirects_to_jumpcloud(self, client, console_client, flows):
         response = client.get("/oauth/authorize", params=_params(), follow_redirects=False)
         assert response.status_code == 302, response.text
         location = response.headers["location"]
         assert location.startswith(BROKER["authorization_endpoint"])
 
-    def test_uses_the_broker_client_and_our_callback(self, client, registered_client, flows):
+    def test_uses_the_broker_client_and_our_callback(self, client, console_client, flows):
         response = client.get("/oauth/authorize", params=_params(), follow_redirects=False)
         query = parse_qs(urlsplit(response.headers["location"]).query)
         assert query["client_id"] == [BROKER["client_id"]]
         assert query["redirect_uri"] == [f"{BASE}/oauth/callback"]
         assert query["response_type"] == ["code"]
 
-    def test_requests_openid_email_profile(self, client, registered_client, flows):
+    def test_requests_openid_email_profile(self, client, console_client, flows):
         response = client.get("/oauth/authorize", params=_params(), follow_redirects=False)
         query = parse_qs(urlsplit(response.headers["location"]).query)
         assert set(query["scope"][0].split()) == {"openid", "email", "profile"}
 
-    def test_state_and_nonce_are_server_generated_and_bound_to_the_flow(self, client, registered_client, flows):
+    def test_state_and_nonce_are_server_generated_and_bound_to_the_flow(self, client, console_client, flows):
         response = client.get("/oauth/authorize", params=_params(), follow_redirects=False)
         query = parse_qs(urlsplit(response.headers["location"]).query)
         stored = flows.call_args.kwargs
         assert query["state"] == [stored["jumpcloud_state"]]
         assert query["nonce"] == [stored["jumpcloud_nonce"]]
 
-    def test_our_state_is_not_the_clients_state(self, client, registered_client, flows):
+    def test_our_state_is_not_the_clients_state(self, client, console_client, flows):
         """Forwarding the client's own state to JumpCloud would let a client
         choose the value we later trust to identify the flow."""
         response = client.get("/oauth/authorize", params=_params(), follow_redirects=False)
@@ -113,18 +122,18 @@ class TestAuthorizeRedirect:
         assert query["state"] != ["client-state-abc"]
         assert flows.call_args.kwargs["client_state"] == "client-state-abc"
 
-    def test_the_flow_records_the_client_leg(self, client, registered_client, flows):
+    def test_the_flow_records_the_client_leg(self, client, console_client, flows):
         client.get("/oauth/authorize", params=_params(), follow_redirects=False)
         stored = flows.call_args.kwargs
         assert stored["client_id"] == CLIENT_ID
         assert stored["redirect_uri"] == REDIRECT
         assert stored["code_challenge"] == CHALLENGE
 
-    def test_the_client_ttl_is_refreshed(self, client, registered_client, flows, touched):
+    def test_a_first_party_client_row_is_not_given_a_ttl(self, client, console_client, flows, touched):
         client.get("/oauth/authorize", params=_params(), follow_redirects=False)
-        touched.assert_called_once_with(CLIENT_ID)
+        touched.assert_not_called()
 
-    def test_authorize_never_fetches_the_ssm_secret(self, client, registered_client, flows, monkeypatch):
+    def test_authorize_never_fetches_the_ssm_secret(self, client, console_client, flows, monkeypatch):
         """_get_ssm_secret is uncached, so calling it here would be a paid SSM
         round trip on every single login -- for a value this path never uses."""
 
@@ -135,7 +144,7 @@ class TestAuthorizeRedirect:
         response = client.get("/oauth/authorize", params=_params(), follow_redirects=False)
         assert response.status_code == 302, response.text
 
-    def test_no_verifier_or_secret_reaches_jumpcloud(self, client, registered_client, flows):
+    def test_no_verifier_or_secret_reaches_jumpcloud(self, client, console_client, flows):
         """Our PKCE pair is with the MCP client. The JumpCloud leg is a separate
         exchange with its own confidential-client secret, sent server-side in
         the token POST -- never on a URL the browser follows."""
@@ -144,7 +153,7 @@ class TestAuthorizeRedirect:
         assert CHALLENGE not in location
         assert BROKER["client_secret"] not in location
 
-    def test_the_flow_id_is_the_jumpcloud_state_so_callback_is_one_getitem(self, client, registered_client, flows):
+    def test_the_flow_id_is_the_jumpcloud_state_so_callback_is_one_getitem(self, client, console_client, flows):
         """The flows table has no GSI (spec section 4), and /oauth/callback is
         handed only `state`. Making state BE the flow_id keeps the callback a
         single keyed read instead of a scan. Safe: it is 32 bytes of secrets
@@ -153,7 +162,7 @@ class TestAuthorizeRedirect:
         stored = flows.call_args.kwargs
         assert stored["flow_id"] == stored["jumpcloud_state"]
 
-    def test_neither_jumpcloud_state_nor_its_prefix_reaches_the_log(self, client, registered_client, flows, caplog):
+    def test_neither_jumpcloud_state_nor_its_prefix_reaches_the_log(self, client, console_client, flows, caplog):
         """flow_id IS jumpcloud_state (see test above) -- the live anti-CSRF
         value. Logging it in full while the flow is unconsumed would hand a
         log reader exactly what they need to pair with their own JumpCloud
@@ -173,7 +182,7 @@ class TestAuthorizeResourceIndicator:
     reject one naming a resource it does not serve. Absent is tolerated for
     clients that predate the parameter."""
 
-    def test_the_canonical_resource_is_accepted(self, client, registered_client, flows):
+    def test_the_canonical_resource_is_accepted(self, client, console_client, flows):
         response = client.get(
             "/oauth/authorize",
             params=_params(resource=f"{BASE}/mcp"),
@@ -181,7 +190,7 @@ class TestAuthorizeResourceIndicator:
         )
         assert response.status_code == 302, response.text
 
-    def test_a_trailing_slash_is_the_same_resource(self, client, registered_client, flows):
+    def test_a_trailing_slash_is_the_same_resource(self, client, console_client, flows):
         response = client.get(
             "/oauth/authorize",
             params=_params(resource=f"{BASE}/mcp/"),
@@ -189,19 +198,19 @@ class TestAuthorizeResourceIndicator:
         )
         assert response.status_code == 302, response.text
 
-    def test_the_accepted_indicator_is_stored_on_the_flow(self, client, registered_client, flows):
+    def test_the_accepted_indicator_is_stored_on_the_flow(self, client, console_client, flows):
         """Task 7 re-checks the token request's `resource` against this, so it
         has to be on the row."""
         client.get("/oauth/authorize", params=_params(resource=f"{BASE}/mcp"), follow_redirects=False)
         assert flows.call_args.kwargs["resource"] == f"{BASE}/mcp"
 
-    def test_an_omitted_indicator_stores_the_canonical_uri(self, client, registered_client, flows):
+    def test_an_omitted_indicator_stores_the_canonical_uri(self, client, console_client, flows):
         """An older client that sends nothing still gets a token bound to THIS
         resource -- the absence is tolerated, not propagated as 'any'."""
         client.get("/oauth/authorize", params=_params(), follow_redirects=False)
         assert flows.call_args.kwargs["resource"] == f"{BASE}/mcp"
 
-    def test_a_foreign_resource_is_rejected_with_invalid_target(self, client, registered_client, flows):
+    def test_a_foreign_resource_is_rejected_with_invalid_target(self, client, console_client, flows):
         """THE anti-token-redirection control. RFC 8707 section 2 names
         `invalid_target` as the error for an unacceptable resource."""
         response = client.get(
@@ -213,7 +222,7 @@ class TestAuthorizeResourceIndicator:
         assert response.json()["error"] == "invalid_target"
         flows.assert_not_called()
 
-    def test_a_rejected_resource_does_not_redirect_anywhere(self, client, registered_client, flows):
+    def test_a_rejected_resource_does_not_redirect_anywhere(self, client, console_client, flows):
         response = client.get(
             "/oauth/authorize",
             params=_params(resource="https://evil.test/mcp"),
@@ -221,7 +230,7 @@ class TestAuthorizeResourceIndicator:
         )
         assert "location" not in response.headers
 
-    def test_our_own_base_url_without_the_mcp_path_is_still_rejected(self, client, registered_client, flows):
+    def test_our_own_base_url_without_the_mcp_path_is_still_rejected(self, client, console_client, flows):
         """Same host, different resource. Exact-match, not prefix-match."""
         response = client.get("/oauth/authorize", params=_params(resource=BASE), follow_redirects=False)
         assert response.status_code == 400

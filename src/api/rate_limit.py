@@ -63,13 +63,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from src.core import api_keys as _api_keys_core
-from src.core import scim_tokens as _scim_tokens_core
 
 DEFAULT_CAPACITY = 60
 DEFAULT_REFILL_PER_SECOND = 1.0
-
-SCIM_CAPACITY = 100
-SCIM_REFILL_PER_SECOND = 10.0
 
 
 class RateLimitExceeded(Exception):
@@ -90,13 +86,4 @@ def consume_token(
     moment = now or datetime.now(timezone.utc)
     return _api_keys_core.consume_bucket_token(
         key_id, now=moment, capacity=capacity, refill_per_second=refill_per_second
-    )
-
-
-def consume_scim_token(token_id: str, now: datetime | None = None) -> bool:
-    """Take one token from a SCIM credential's bucket. See ``SCIM_CAPACITY``/
-    ``SCIM_REFILL_PER_SECOND`` above for the burst/refill rationale."""
-    moment = now or datetime.now(timezone.utc)
-    return _scim_tokens_core.consume_bucket_token(
-        token_id, now=moment, capacity=SCIM_CAPACITY, refill_per_second=SCIM_REFILL_PER_SECOND
     )

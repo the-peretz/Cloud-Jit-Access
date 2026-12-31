@@ -127,6 +127,9 @@ def post_approve(
 ):
     principal = approver.principal
     source = source_for(principal)
+    # A console-role holder, or anyone acting through a registered client (the MCP
+    # approve tool refuses the same), may not approve their own request.
+    own_request_refused = approver.via_role or source == "mcp"
     # approver_id=principal.email is UNCHANGED here -- it is the STORED
     # approver identity on the request record and the Slack-visible approver
     # rendered by core/presenters, not an audit-only field. The audit-actor
@@ -147,7 +150,7 @@ def post_approve(
             actor_type=principal.actor_type,
             actor=audit_actor,
             presenter=stored_copies_presenter(client),
-            forbid_self_approval_by=principal.email if approver.via_role else None,
+            forbid_self_approval_by=principal.email if own_request_refused else None,
         )
     except CoreError as exc:
         _audit_failure("request.approve_failed", principal, request_id, exc, source)

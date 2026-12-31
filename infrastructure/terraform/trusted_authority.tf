@@ -742,6 +742,11 @@ resource "aws_lambda_function" "slack_boundary" {
       # holding the JumpCloud client secret (which completes a login for any
       # human) or write access to the OAuth token table (which mints a
       # session for any human). Both moved off the general API role.
+      # Web requests reach this function first, so it checks the CloudFront
+      # origin header itself. Same secret and mode as the api function.
+      ORIGIN_VERIFY_SECRET = random_password.origin_verify.result
+      ORIGIN_VERIFY_MODE   = var.api_edge_origin_verify_mode
+
       WEB_ASSERTION_KEY_ID               = aws_kms_key.web_assertion.key_id
       SPA_ORIGIN                         = "https://${var.site_domain}"
       CONSOLE_OIDC_ISSUERS               = jsonencode(var.console_oidc_issuers)
