@@ -28,6 +28,12 @@ def dynamodb():
             BillingMode="PAY_PER_REQUEST",
         )
         client.create_table(
+            TableName="CloudAccess-DeprovisionMarkers",
+            KeySchema=[{"AttributeName": "email", "KeyType": "HASH"}],
+            AttributeDefinitions=[{"AttributeName": "email", "AttributeType": "S"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        client.create_table(
             TableName="test-access-requests",
             KeySchema=[{"AttributeName": "request_id", "KeyType": "HASH"}],
             AttributeDefinitions=[
@@ -1407,8 +1413,8 @@ def test_processing_lease_reclaims_stale_attempt_and_fences_old_owner(
         get_access_request,
         reset_dynamodb,
         save_access_request,
-        transition_processing_request,
     )
+    from src.services.grant_writes import transition_processing_request
 
     reset_dynamodb()
     request = AccessRequest.create(
@@ -1659,9 +1665,8 @@ def test_processing_transition_requires_operation_id_for_grant_pending(dynamodb)
         get_access_request,
         reset_dynamodb,
         save_access_request,
-        transition_grant_pending_request,
-        transition_processing_request,
     )
+    from src.services.grant_writes import transition_grant_pending_request, transition_processing_request
 
     reset_dynamodb()
     request = AccessRequest.create(
@@ -1813,9 +1818,8 @@ def test_grant_pending_transition_atomically_persists_original_deadline_metadata
         get_access_request,
         reset_dynamodb,
         save_access_request,
-        transition_grant_pending_request,
-        transition_processing_request,
     )
+    from src.services.grant_writes import transition_grant_pending_request, transition_processing_request
 
     reset_dynamodb()
     request = AccessRequest.create(
@@ -1899,8 +1903,8 @@ def test_reconciliation_claim_lease_reclaims_prior_generation_without_increment(
         get_access_request,
         reset_dynamodb,
         save_access_request,
-        transition_grant_pending_request,
     )
+    from src.services.grant_writes import transition_grant_pending_request
 
     reset_dynamodb()
     request = AccessRequest.create(
@@ -1996,8 +2000,8 @@ def test_reconciliation_claim_release_and_manual_marker_are_exactly_fenced(dynam
         restart_grant_reconciliation_after_manual_review,
         reset_dynamodb,
         save_access_request,
-        transition_grant_pending_request,
     )
+    from src.services.grant_writes import transition_grant_pending_request
 
     reset_dynamodb()
     request = AccessRequest.create(
@@ -2667,8 +2671,8 @@ def test_expiry_tombstone_fences_racing_normal_granted_transition(dynamodb):
         mark_grant_expiry_due,
         reset_dynamodb,
         save_access_request,
-        transition_grant_pending_request,
     )
+    from src.services.grant_writes import transition_grant_pending_request
 
     reset_dynamodb()
     request = AccessRequest.create(
@@ -2877,9 +2881,9 @@ def test_finalization_lease_reclaims_abandoned_attempt_and_fences_old_owner(
         get_access_request,
         reset_dynamodb,
         save_access_request,
-        transition_request_status,
         update_request_schedule_metadata,
     )
+    from src.services.grant_writes import transition_request_status
 
     reset_dynamodb()
     request = AccessRequest.create(
@@ -3148,9 +3152,9 @@ def test_update_request_schedule_metadata_requires_expected_status(dynamodb):
         get_access_request,
         reset_dynamodb,
         save_access_request,
-        transition_request_status,
         update_request_schedule_metadata,
     )
+    from src.services.grant_writes import transition_request_status
 
     reset_dynamodb()
     req = AccessRequest.create(

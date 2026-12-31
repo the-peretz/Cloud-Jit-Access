@@ -137,19 +137,20 @@ async def _scim_request(request, call_next):
     return response
 
 
-def offboard_api_keys(email: str | None, *, reason: str) -> list[str]:
+def offboard_api_keys(email: str | None, *, reason: str, **period) -> list[str]:
     """Revoke the API keys of a SCIM user who was just deactivated or deleted.
 
     Dark behind ``api_keys.revoke_on_offboarding``: off (or killed) returns
     ``[]`` without touching key storage. Covers keys the user owns and keys the
-    user created, whoever owns them.
+    user created, whoever owns them. ``period`` (``covers``, ``unclear``)
+    applies to an earlier address: see ``revoke_keys_for_owner``.
     """
     from src.core.flags import is_enabled
     from src.security.api_key_authority import revoke_keys_for_owner
 
     if not is_enabled("api_keys.revoke_on_offboarding"):
         return []
-    return revoke_keys_for_owner(email, reason=reason)
+    return revoke_keys_for_owner(email, reason=reason, **period)
 
 
 async def _authenticate_scim_request(request, call_next):

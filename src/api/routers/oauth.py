@@ -40,6 +40,7 @@ from src.api.oauth.config import (
     resource_indicator_is_acceptable,
 )
 from src.api.oauth.jumpcloud import exchange_code, verify_id_token
+from src.core.oauth_store import sign_in_closed
 from src.api.oauth.rate_limit import (
     AUTHORIZE_CAPACITY,
     AUTHORIZE_REFILL_PER_SECOND,
@@ -711,6 +712,12 @@ def _authorization_code_grant(form, client_id: str, client: dict | None):
         family_expires_at=family_ceiling(),
         first_party=bool((client or {}).get("first_party")),
     )
+    # Checked after issuing: offboarding records the closure before it lists the
+    # tokens, so it either revokes this pair or is seen here.
+    if sign_in_closed(email=email, started_at=flow.get("created_at")):
+        revoke_session(session_id)
+        logger.warning("oauth token: sign-in closed by offboarding")
+        return _oauth_error("invalid_grant", "Invalid or expired authorization code", 400)
     logger.info("oauth tokens issued")
     return _token_response(pair)
 
@@ -742,6 +749,11 @@ def _refresh_token_grant(form, client_id: str):
         logger.warning("oauth refresh: client mismatch")
         return _oauth_error("invalid_grant", "Invalid or expired refresh token", 400)
 
+    if sign_in_closed(session_id=record["session_id"]):
+        revoke_session(record["session_id"])
+        logger.warning("oauth refresh: session closed by offboarding")
+        return _oauth_error("invalid_grant", "Invalid or expired refresh token", 400)
+
     # Rotation: revoke BEFORE issuing, so a crash between the two leaves the
     # client with no usable refresh token (it re-logs in) rather than two live
     # ones (which would make the reuse detector fire on a legitimate client).
@@ -769,6 +781,11 @@ def _refresh_token_grant(form, client_id: str):
         first_party=bool(record.get("first_party")),
         agent_context=bool(record.get("agent_context")),
     )
+    # Again after issuing, for a closure that arrived during the rotation.
+    if sign_in_closed(session_id=record["session_id"]):
+        revoke_session(record["session_id"])
+        logger.warning("oauth refresh: session closed by offboarding")
+        return _oauth_error("invalid_grant", "Invalid or expired refresh token", 400)
     logger.info("oauth tokens rotated")
     return _token_response(pair)
 

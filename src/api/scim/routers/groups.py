@@ -62,7 +62,11 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from src.api.scim import store
 from src.api.scim.auth import require_scim_principal
 from src.api.scim.errors import ScimError
-from src.api.scim.patchops import iter_operations, parse_member_operations
+from src.api.scim.patchops import (
+    iter_operations,
+    parse_group_attribute_operations,
+    parse_member_operations,
+)
 from src.api.scim.responses import scim_json
 from src.api.scim.schemas import (
     group_location,
@@ -160,8 +164,9 @@ def _require_known_users(member_ids) -> None:
     id, which is the right behavior for the authoritative list and the wrong
     answer to give a client.
     """
+    found = store.get_users(member_ids)
     for member_id in member_ids:
-        if store.get_user(member_id) is None:
+        if member_id not in found:
             raise ScimError(400, "members references a user that does not exist", "invalidValue")
 
 
@@ -184,13 +189,17 @@ def _audit_membership(action: str, principal, *, group_id: str, user_id: str) ->
 
 
 def _enqueue_membership_removed(user_id: str) -> None:
-    """Fire the async sweep for one newly-ineligible user. NEVER propagates."""
-    email = None
-    user = store.get_user(user_id)
-    if user is not None:
-        email = user.get("email")
+    """Fire the async sweep for one removed member. NEVER propagates.
+
+    The sweep judges each grant by the directory as it now is, so running it again takes nothing extra away.
+    """
     try:
-        enqueue_scim_deprovision(user_id, reason=MEMBERSHIP_REMOVED_REASON, email=email)
+        user = store.get_user(user_id)
+        if user is None:
+            return
+        previous = user.get("previous_emails")
+        extra = {"previous_emails": previous} if previous else {}
+        enqueue_scim_deprovision(user_id, reason=MEMBERSHIP_REMOVED_REASON, email=user.get("email"), **extra)
     except Exception:
         # Keep exception details and directory identifiers out of the alarm.
         logger.error(
@@ -213,38 +222,50 @@ def _normalize_paging(start_index: int | None, count: int | None) -> tuple[int, 
 
 
 def _resolve_target_membership(current: list[str], ops) -> tuple[list[str], list[str]]:
-    """Turn parsed PatchOp intent into a concrete ``(to_add, to_remove)`` diff.
+    """Turn parsed PatchOp intent into ``(to_add, to_remove)``.
 
     ``ops.replaced is not None`` states ABSOLUTE membership, so it is applied
     first and then the post-replace adds/removes are layered on top (the parser
     already discarded anything staged BEFORE the replace). ``replaced == ()``
     therefore drops every current member -- see decision 2.
+
+    Every member the request names is returned, including an addition the group
+    already lists and a removal it does not: the member's own row may disagree.
+    A current member the request does not name is never re-added.
     """
-    if ops.replaced is None:
-        desired = list(current)
-    else:
-        desired = list(ops.replaced)
-
-    for member_id in ops.added:
-        if member_id not in desired:
-            desired.append(member_id)
-    removed_set = set(ops.removed)
-    desired = [member_id for member_id in desired if member_id not in removed_set]
-
-    to_add = [member_id for member_id in desired if member_id not in current]
-    to_remove = [member_id for member_id in current if member_id not in desired]
+    removed = set(ops.removed)
+    named = [*(ops.replaced or ()), *ops.added]
+    to_add = [member_id for member_id in dict.fromkeys(named) if member_id not in removed]
+    to_remove = list(dict.fromkeys(ops.removed))
+    if ops.replaced is not None:
+        to_remove += [member_id for member_id in current if member_id not in to_add and member_id not in removed]
     return to_add, to_remove
 
 
-def _apply_membership(group_id: str, to_add: list[str], to_remove: list[str], principal) -> list[str]:
-    """Apply the diff one store call per member, auditing what actually changed.
+def _apply_membership(group: dict, to_add: list[str], to_remove: list[str], principal) -> bool:
+    """Apply the request one store call per member whose rows disagree with it, auditing what changed.
 
-    Returns the members that were genuinely removed -- the enqueue list. The
-    store returns ``False`` for a no-op (already a member / not a member), which
-    is what keeps the two idempotency contracts honest.
+    ``to_add`` and ``to_remove`` are what the request names, whether or not the
+    group row already agrees: the store completes a member's own row either way
+    and returns ``False`` only when both rows already did. True if anything changed.
+
+    Every named removal is enqueued at once, also when nothing changed here or
+    the store call failed: an earlier attempt may have removed the member and
+    failed before enqueueing.
     """
+    group_id = group["scim_id"]
+    listed = set(group.get("member_ids") or [])
+    users = store.get_users([*to_add, *to_remove])
+
+    def _indexed(member_id: str) -> bool:
+        return group_id in ((users.get(member_id) or {}).get("group_ids") or [])
+
+    changed = False
     for member_id in to_add:
+        if member_id in listed and _indexed(member_id):
+            continue
         if store.add_group_member(group_id, member_id):
+            changed = True
             _audit_membership(
                 "scim.group_member_added",
                 principal,
@@ -252,17 +273,19 @@ def _apply_membership(group_id: str, to_add: list[str], to_remove: list[str], pr
                 user_id=member_id,
             )
 
-    removed: list[str] = []
     for member_id in to_remove:
-        if store.remove_group_member(group_id, member_id):
-            _audit_membership(
-                "scim.group_member_removed",
-                principal,
-                group_id=group_id,
-                user_id=member_id,
-            )
-            removed.append(member_id)
-    return removed
+        try:
+            if (member_id in listed or _indexed(member_id)) and store.remove_group_member(group_id, member_id):
+                _audit_membership(
+                    "scim.group_member_removed",
+                    principal,
+                    group_id=group_id,
+                    user_id=member_id,
+                )
+                changed = True
+        finally:
+            _enqueue_membership_removed(member_id)
+    return changed
 
 
 @router.post("/scim/v2/Groups", status_code=201)
@@ -355,16 +378,13 @@ async def replace_group(scim_id: str, request: Request, principal=Depends(requir
         raise ScimError(404, "group not found")
 
     current = list(existing.get("member_ids") or [])
-    to_add = [member_id for member_id in desired if member_id not in current]
     to_remove = [member_id for member_id in current if member_id not in desired]
 
     _audit("scim.group_updated", principal, group_id=scim_id)
-    removed = _apply_membership(scim_id, to_add, to_remove, principal)
 
-    for member_id in removed:
-        _enqueue_membership_removed(member_id)
-
-    refreshed = store.get_group(scim_id)
+    refreshed = row
+    if _apply_membership(existing, desired, to_remove, principal):
+        refreshed = store.get_group(scim_id)
     if refreshed is None:
         raise ScimError(404, "group not found")
     return scim_json(group_to_scim(refreshed))
@@ -382,17 +402,21 @@ async def patch_group(scim_id: str, request: Request, principal=Depends(require_
     # iter_operations validates the envelope (Operations present, a list, every
     # element an object); parse_member_operations folds the list into intent.
     ops = parse_member_operations(iter_operations(payload))
+    attributes = {
+        name: value
+        for name, value in parse_group_attribute_operations(payload).items()
+        if value != existing.get(name)
+    }
     current = list(existing.get("member_ids") or [])
     to_add, to_remove = _resolve_target_membership(current, ops)
 
-    _require_known_users(to_add)
+    _require_known_users([member_id for member_id in to_add if member_id not in current])
 
-    if to_add or to_remove:
+    if attributes and store.replace_group_attributes(scim_id, **attributes) is None:
+        raise ScimError(404, "group not found")
+
+    if _apply_membership(existing, to_add, to_remove, principal) or attributes:
         _audit("scim.group_updated", principal, group_id=scim_id)
-    removed = _apply_membership(scim_id, to_add, to_remove, principal)
-
-    for member_id in removed:
-        _enqueue_membership_removed(member_id)
 
     refreshed = store.get_group(scim_id)
     if refreshed is None:

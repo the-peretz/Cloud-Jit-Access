@@ -38,9 +38,13 @@ from src.services.dynamo import (
     get_access_request,
     get_account,
     list_requests_by_status_newest_first,
+    claim_row_alert,
+    release_row_alert,
     revoke_request_for_actor,
+    transition_request_status,
 )
 from src.services import lane_cleanup, lane_request_store
+from src.services.deprovision_identity import DEPROVISION_ACTOR, DEPROVISION_ACTOR_TYPE, DEPROVISION_SOURCE
 from src.services.grant_execution import execute_revoke_role
 from src.services.notifications import (
     build_access_ended_blocks,
@@ -122,6 +126,67 @@ def emit_access_ended(
         )
 
 
+_REMOVAL_ALERT = "offboarded_removal"
+
+#: What :func:`end_offboarded_grant` achieved.
+ACCESS_REMOVED = "removed"
+REMOVAL_QUEUED = "queued"
+NOT_REMOVED = "failed"
+
+
+def end_offboarded_grant(request_id: str, *, client, alert_once: bool = False) -> str:
+    """Remove the access of a request whose approval was refused because its requester was offboarded.
+
+    Uses the ordinary revoke path. ``REMOVAL_QUEUED`` means a queue consumer has yet to remove it (sandbox pool
+    accounts). ``NOT_REMOVED``, with operators alerted, means the access may still be live. A caller which keeps
+    retrying passes ``alert_once``.
+    """
+    try:
+        current = get_grant(request_id)
+        if current.status == "processing":
+            # The provider call has happened; make the row revocable before removing the access.
+            transition_request_status(request_id, expected_statuses=("processing",), status="granted")
+        ended = revoke(
+            request_id,
+            DEPROVISION_ACTOR,
+            DEPROVISION_SOURCE,
+            client=client,
+            reason="access de-provisioned in the identity provider during approval",
+            actor_type=DEPROVISION_ACTOR_TYPE,
+        )
+        # A queued revocation returns the request with its status unchanged.
+        return ACCESS_REMOVED if ended.status in ("revoked", "expired") else REMOVAL_QUEUED
+    except Exception as error:
+        if isinstance(error, InvalidState) and error.current_status in ("revoked", "expired"):
+            return ACCESS_REMOVED
+        logger.error(
+            "Could not remove the access of an offboarded requester (request_id=%s, exception_class=%s)",
+            request_id,
+            type(error).__name__,
+        )
+        _alert_offboarded_removal(client, request_id, once=alert_once)
+        return NOT_REMOVED
+
+
+def _alert_offboarded_removal(client, request_id: str, *, once: bool) -> None:
+    """Never raises. With ``once``, one delivered alert per request."""
+    claimed_at = datetime.now(timezone.utc)
+    claimed = False
+    if once:
+        try:
+            claimed = claim_row_alert(request_id, kind=_REMOVAL_ALERT, now=claimed_at, window=None)
+            if not claimed:
+                return
+        except Exception as error:
+            logger.error("Could not claim the removal alert (exception_class=%s)", type(error).__name__)
+    try:
+        delivered = notify_reconciliation_operators(client, reason="scim_deprovision_failed")
+        if claimed and not delivered:
+            release_row_alert(request_id, kind=_REMOVAL_ALERT, claimed_at=claimed_at)
+    except Exception as error:
+        logger.error("Could not alert operators (exception_class=%s)", type(error).__name__)
+
+
 def list_active_grants(
     *,
     requester_scope: str | None = None,
@@ -130,6 +195,7 @@ def list_active_grants(
     account_id: str | None = None,
     limit: int = 100,
     start_key: dict | None = None,
+    statuses: tuple[str, ...] = ACTIVE_GRANT_STATUSES,
 ) -> tuple[list, dict | None]:
     """Return one page of grants that may still confer live cloud access.
 
@@ -200,7 +266,7 @@ def list_active_grants(
     wanted_filter = normalize_requester_filter(requester_filter)
     wanted_account = normalize_account_filter(account_id)
 
-    statuses = list(ACTIVE_GRANT_STATUSES)
+    statuses = list(statuses)
     resume_key = None
     if start_key is not None:
         resume_status = start_key.get("status")

@@ -496,6 +496,24 @@ resource "aws_iam_role_policy" "slack_boundary_exec" {
   })
 }
 
+# The SCIM group routes read the named members by key (dynamo.batch_get_scim_user_items). A STANDALONE policy with
+# one statement, never a widened one (scripts/plan_policy.py counts widening as removal).
+resource "aws_iam_role_policy" "slack_boundary_scim_users_batch_get" {
+  name = "${var.project_name}-slack-boundary-scim-users-batch-get-policy"
+  role = aws_iam_role.slack_boundary_exec.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:BatchGetItem"]
+        Resource = aws_dynamodb_table.scim_users.arn
+      },
+    ]
+  })
+}
+
 # AWS sandbox lease table (Plan 2). Read-only: the sandbox gate does consistent GetItem reads of the
 # account pointer and the lease it names. A STANDALONE policy resource, never a widened statement
 # (scripts/plan_policy.py counts widening as removal). Nothing here may write the table.
@@ -513,6 +531,25 @@ resource "aws_iam_role_policy" "slack_boundary_sandbox_leases" {
           aws_dynamodb_table.sandbox_leases.arn,
           "${aws_dynamodb_table.sandbox_leases.arn}/index/*",
         ]
+      },
+    ]
+  })
+}
+
+# The refresh and authorization-code grants refuse what offboarding has closed
+# (src/core/oauth_store.py sign_in_closed). GetItem ONLY, in its own policy
+# resource: the boundary never writes or removes a closure.
+resource "aws_iam_role_policy" "slack_boundary_sign_in_closures" {
+  name = "${var.project_name}-slack-boundary-sign-in-closures-policy"
+  role = aws_iam_role.slack_boundary_exec.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem"]
+        Resource = aws_dynamodb_table.token_family_tombstones.arn
       },
     ]
   })
@@ -756,6 +793,7 @@ resource "aws_lambda_function" "slack_boundary" {
       OAUTH_CLIENTS_TABLE                = aws_dynamodb_table.oauth_clients.name
       OAUTH_FLOWS_TABLE                  = aws_dynamodb_table.oauth_flows.name
       OAUTH_TOKENS_TABLE                 = aws_dynamodb_table.oauth_tokens.name
+      TOKEN_FAMILY_TOMBSTONES_TABLE      = aws_dynamodb_table.token_family_tombstones.name
       ADMIN_EMAILS_TABLE                 = aws_dynamodb_table.config.name
       CONFIG_TABLE                       = aws_dynamodb_table.config.name
 
