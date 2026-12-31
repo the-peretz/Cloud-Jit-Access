@@ -151,6 +151,57 @@ def test_short_deadline_and_exclusions(tables, monkeypatch):
     assert not invoke("list")["items"]
 
 
+@pytest.mark.parametrize(
+    "elapsed, overdue, expired",
+    [(299, False, False), (300, True, False), (599, True, False), (600, False, True), (601, False, True)],
+)
+def test_overdue_window(tables, monkeypatch, elapsed, overdue, expired):
+    requests, _ = tables
+    requests.put_item(Item=grant(expires_at=stamp(600)))
+    assert snapshot() == 1
+    monkeypatch.setattr(reviews, "now", lambda: NOW + elapsed)
+    (row,) = invoke("list")["items"]
+    assert row["due_at"] == NOW + 300
+    assert row["expires"] == NOW + 600
+    assert row["overdue"] is overdue
+    assert row["expired"] is expired
+
+
+def test_decided_review_is_no_longer_overdue(tables, monkeypatch):
+    requests, _ = tables
+    requests.put_item(Item=grant(expires_at=stamp(600)))
+    assert snapshot() == 1
+    monkeypatch.setattr(reviews, "now", lambda: NOW + 300)
+    key = invoke("list")["items"][0]["review_id"]
+    invoke("certify", review_id=key, reason="ticket 123")
+    (row,) = invoke("list")["items"]
+    assert row["decision"] == "certify"
+    assert row["overdue"] is False
+    assert row["expired"] is False
+
+
+def test_cursor_reaches_open_review_after_expired_page(tables, monkeypatch):
+    requests, records = tables
+    for request_id in ("a", "b"):
+        requests.put_item(Item=grant(request_id, expires_at=stamp(900)))
+    assert snapshot() == 2
+
+    # Shorten whichever review appears first in the mock table's scan order.
+    (short_review,) = records.scan(Limit=1)["Items"]
+    short_review.update(expires_at=stamp(600), expires=NOW + 600, due_at=NOW + 300)
+    records.put_item(Item=short_review)
+    monkeypatch.setattr(reviews, "now", lambda: NOW + 600)
+    first = invoke("list")
+    (expired,) = first["items"]
+    assert expired["expired"] is True
+    assert expired["overdue"] is False
+    assert first["cursor"]
+    (active,) = invoke("list", cursor=first["cursor"])["items"]
+    assert {expired["request_id"], active["request_id"]} == {"a", "b"}
+    assert active["expired"] is False
+    assert active["overdue"] is True
+
+
 def test_cli_follows_cursor_without_identity_payload(monkeypatch, capsys):
     import io
     import sys

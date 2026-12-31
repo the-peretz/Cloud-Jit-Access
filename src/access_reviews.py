@@ -161,7 +161,8 @@ def handler(event, context):
             for field in ("scheduled_at", "due_at", "ttl", "expires", "decided_at"):
                 if field in row:
                     row[field] = int(row[field])
-            items.append(dict(row, overdue="decision" not in row and row["due_at"] <= ts, expired=row["expires"] <= ts))
+            overdue = "decision" not in row and row["due_at"] <= ts < row["expires"]
+            items.append(dict(row, overdue=overdue, expired=row["expires"] <= ts))
         return {"items": items, "cursor": page.get("LastEvaluatedKey", {}).get("review_id")}
     if event.get("action") in ("certify", "flag-for-revocation"):
         return decide(requests, records, event, actor, identity)
