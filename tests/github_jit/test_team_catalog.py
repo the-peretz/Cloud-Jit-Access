@@ -180,6 +180,13 @@ def test_a_published_list_is_read_back(store):
     assert status(store)["last_success_generation"] == result.generation
 
 
+def test_each_blocked_team_is_logged_with_its_reason(store, caplog):
+    caplog.set_level("INFO")
+    run(store)
+
+    assert f"github_jit.sync.team_blocked team_id={GH_ADMINS} block_reason=pinned_team" in caplog.text
+
+
 def test_blocked_teams_are_stored_but_refused(store):
     result = run(store)
 
@@ -187,12 +194,13 @@ def test_blocked_teams_are_stored_but_refused(store):
     assert refusal(read(store), GH_ADMINS) == "team_blocked"
 
 
-def test_a_team_missing_from_graphql_has_unknown_members(store):
+def test_a_team_missing_from_graphql_has_unknown_members(store, caplog):
     teams = standard_teams(team_row(20), team_row(21), team_row(22))
     github = FakeGitHub(teams)
     del github.members[20]
     github.members[21] = []
     github.more.add(22)
+    caplog.set_level("INFO")
 
     result = run(store, github)
 
@@ -200,7 +208,9 @@ def test_a_team_missing_from_graphql_has_unknown_members(store):
     for unknown in (20, 22):
         assert "member_ids" not in row_of(store, result.generation, f"TEAM#{unknown}")
         assert snapshot.teams[unknown].member_ids is None
-        assert refusal(snapshot, unknown) == "team_unavailable"
+        # Still requestable: the broker checks membership live.
+        assert refusal(snapshot, unknown) is None
+        assert f"github_jit.sync.team_members_unlisted team_id={unknown}" in caplog.text
     assert row_of(store, result.generation, "TEAM#21")["member_ids"] == []
     assert snapshot.teams[21].member_ids == frozenset()
     assert refusal(snapshot, 21) is None

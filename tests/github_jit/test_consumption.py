@@ -32,7 +32,7 @@ NOW = datetime(2026, 9, 6, 12, 0, tzinfo=UTC)
 INTENT_ID = "gh_consume_0001"
 ACTOR = "U0REQUESTER"
 ORG_ID = "O_kgDOAcmeSec"
-REPO_ID = "R_kgDOAbCdEf"
+REPO_ID = "123456789"
 USER_ID = "MDQ6VXNlcjE="
 INSTALLATION_ID = "82000002"
 

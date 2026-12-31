@@ -726,6 +726,23 @@ def test_a_put_that_was_not_attempted_says_not_sent(world):
     assert world.github.writes() == []
 
 
+@pytest.mark.parametrize(
+    ("read_seconds", "expected", "writes"),
+    [(12, answer("added"), ["put"]), (13, answer("not_sent", "github_unavailable"), [])],
+)
+def test_nothing_is_added_without_time_to_read_the_members_back(world, read_seconds, expected, writes):
+    world.adding()
+
+    def slow_read():
+        world.clock.value += read_seconds
+        return world.github._members("/graphql", {"variables": {"slug": "finops"}})
+
+    world.github.override["members"] = slow_read
+
+    assert world.grant().add(INTENT_ID) == expected
+    assert world.github.writes() == writes
+
+
 def test_an_exception_after_the_put_is_unknown(world, monkeypatch):
     world.adding()
     real = team_broker.is_direct_member

@@ -14,6 +14,7 @@ import pytest
 
 from scripts import github_jit_probe as base
 from scripts import github_team_probe as probe
+from src.github_jit import team_policy
 from src.github_jit.team_policy import PINNED_TEAM_IDS
 
 ORG_ID = "10000001"
@@ -470,6 +471,15 @@ def test_no_credential_makes_no_request(monkeypatch, capsys):
     assert run_main(fake, monkeypatch) == 2
     assert fake.requests == []
     assert "GITHUB_JIT_PROBE_TOKEN" in capsys.readouterr().err
+
+
+def test_without_the_team_policy_the_probe_says_why(monkeypatch, capsys):
+    monkeypatch.setattr(team_policy, "NAME_RULES", None)
+
+    assert run_main(FakeGitHub(), monkeypatch) == 2
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["requestable_teams"] is None
+    assert "GITHUB_BLOCKED_TEAM_NAME_RULES" in captured.err
 
 
 def test_the_script_runs_from_outside_the_repository(tmp_path):

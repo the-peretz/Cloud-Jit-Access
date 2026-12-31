@@ -50,6 +50,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from src.github_jit.policy_messages import KEEP_WORK_WARNING
 from src.github_jit.requester_ids import SURFACE_LABELS, email_of, surface_of
 from src.security.evidence import intent_digest
 
@@ -344,7 +345,7 @@ def _limits_note(intent: GrantIntent | None = None) -> dict:
                 "text": (
                     "Expiry removes the managed role assignment, not every possible source of effective "
                     "access. Admin access may create persistent changes or alternate access paths that "
-                    "revoking the role does not undo."
+                    f"revoking the role does not undo. {KEEP_WORK_WARNING}"
                 ),
             }
         ],

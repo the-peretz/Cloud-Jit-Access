@@ -91,6 +91,9 @@ initial_access = {
 # github_team_organization_id = "100002"
 # github_blocked_team_ids     = ["100004"]
 # github_blocked_team_names   = { "100004" = "Protected" }
+# github_blocked_team_name_prefixes  = ["secops-"]
+# github_blocked_team_reserved_names = ["Owners"]
+# github_blocked_team_slugs          = ["owners"]
 # flag_github_jit_team_requests = false
 # flag_github_jit_workers_enabled   = true
 

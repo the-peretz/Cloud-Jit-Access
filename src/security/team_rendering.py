@@ -14,6 +14,7 @@ import unicodedata
 from types import ModuleType
 from typing import TYPE_CHECKING
 
+from src.github_jit.policy_messages import KEEP_WORK_WARNING
 from src.github_jit.team_models import PERMANENT, format_access_end
 
 if TYPE_CHECKING:
@@ -26,7 +27,10 @@ logger = logging.getLogger(__name__)
 APPROVAL_HEADER = "GitHub team membership request"
 AUDIT_HEADER = "GitHub team membership auto-approved"
 
-_TEMPORARY_NOTE = "Membership ends automatically. Anyone who is added by hand while it is active is removed too."
+_TEMPORARY_NOTE = (
+    "Membership ends automatically. Anyone who is added by hand while it is active is removed too. "
+    f"{KEEP_WORK_WARNING}"
+)
 _PERMANENT_NOTE = "The bot never removes a permanent membership."
 _UNCLEAR = "an operator has been alerted and will check it by hand"
 

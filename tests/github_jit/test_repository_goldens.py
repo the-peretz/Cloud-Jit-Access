@@ -65,16 +65,16 @@ def test_the_repository_slack_messages_are_unchanged():
         "granted": sha(r.render_github_status(INTENT, CONTEXT, status="granted", reason=None, actor_id="U2", until=AT)),
         "audit": sha(r.render_github_audit_notice(INTENT, CONTEXT)),
     } == {
-        "approval": "8fa6767c7c1e7f1be8ef37ca52f42ddddf6fb8466095b77587d171d31f2ebdd5",
-        "receipt": "fe84255c6cf27cc7fe428faa7d4b41e98d9dd694db2507fc75a7c1989b1aa273",
+        "approval": "e4b3847af2729f417b67dc52633808c480338bbdf26885fffad38bc07256425c",
+        "receipt": "d7428f76d198dcc2786e8aacd8c44627b5927fbbb436985c7d6c6f031020c32c",
         "granted": "66921c1dcb423fa3c25db82fd298191a62b09e74c55bfef0529a0d9269fc7bc6",
-        "audit": "139f33937e7783232e5653382af3473c09a283cadca3fdc1cea5d4dce1f91f2a",
+        "audit": "61fc5f638840c9b3eb6a4e9a8ea246fde4d147a7fb4148e5ba732a629125ae91",
     }
 
 
 def test_the_repository_form_and_its_metadata_are_unchanged():
     form = github_jit.build_details_blocks(identity=IDENTITY, duration_options=_DURATION_OPTIONS)
-    assert sha(form) == "747b25ae9220312ea480c2ac09bf5d42e6e616cee1046d39671fca8bd91382d8"
+    assert sha(form) == "5214b12dc3a8a67e2ac1295efc1d00ffed1cc6d9af0fe8079ea7a71a46947d0b"
     minted = modal_metadata.mint_metadata(
         key=modal_metadata.derive_metadata_key("secret"),
         organization_id="10000001",

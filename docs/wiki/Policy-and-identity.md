@@ -37,12 +37,12 @@ Use the optional [Terraform input](../../infrastructure/terraform/variables.tf) 
 ```hcl
 risk_approvals = {
   permissions = ["*Admin*", "write"]
-  accounts    = ["R_example"]
+  accounts    = ["123456789"]
   max_hours   = 4
 }
 ```
 
-This sends a GitHub `write` request or any role on repository ID `R_example` to a human. Permission patterns ignore case. Account and repository IDs must match exactly. A five-hour request also needs review even if a workflow shortens it. Four hours alone does not trigger review. Missing cloud duration triggers this check, while GitHub resolves its protected role default first.
+This sends a GitHub `write` request or any role on repository ID `123456789` to a human. A repository ID is numeric and is shown as `id` on the Repository line of the approval message. GitHub's node IDs (`R_...` or the older `MDEwOlJlcG9zaXRvcnk...` form) never match and are refused. Permission patterns ignore case. Account and repository IDs must match exactly. A five-hour request also needs review even if a workflow shortens it. Four hours alone does not trigger review. Missing cloud duration triggers this check, while GitHub resolves its protected role default first.
 
 GitHub rechecks before execution authorization. If a previously automatic approval now requires a human, GitHub cancels the intent. Submit a new request. Existing grants and issued authorizations remain unaffected. Follow the [deployment and validation guide](../risk-approvals.md) to update all handlers together.
 
@@ -71,4 +71,6 @@ Treat edit on rules, SCIM tokens, workflows or requests as administrator-equival
 
 ## Team membership policy
 
-Use the rule-only provider `github-team`, the numeric team ID as account and `member` as permission. For example, allow one test group to request membership of team `100005` in the designated organization for one hour. Review effective repository access through parent teams. Require a different reviewer during the pilot. Verify blocked teams and descendants remain unavailable even with a matching rule. Approve only the exact team and requester presented. Verify existing members retain their membership after cleanup.
+Use the rule-only provider `github-team`, the numeric team ID as account and `member` as permission. For example, allow one test group to request membership of team `100005` in the designated organization for one hour. Review effective repository access through parent teams. Require a different reviewer during the pilot. Teams are blocked by ID through `github_blocked_team_ids` and, only if configured, by the [name settings](Providers.md#github-repository-and-team-access). Verify blocked teams and descendants remain unavailable even with a matching rule. Approve only the exact team and requester presented. Verify existing members retain their membership after cleanup.
+
+The team list records members only for teams with at most 100 direct members. A larger team is still offered, including to someone already in it, and the sync logs `github_jit.sync.team_members_unlisted`. Before adding anyone the broker reads membership from GitHub and refuses an existing direct member, so a temporary request does not end a standing membership. It reads at most 10,000 direct members, and reads them again after adding to confirm the result. Both reads share a 35-second limit: if the time left after the first read is not at least as long as that read took plus five seconds, the request fails without adding anyone. Requests for a very large team can fail this way, or because it exceeds 10,000 direct members.

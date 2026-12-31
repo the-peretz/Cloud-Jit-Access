@@ -8,7 +8,7 @@ hours, even when a workflow matches and global automatic approval is on.
 ```hcl
 risk_approvals = {
   permissions = ["*Admin*", "maintain", "write"]
-  accounts    = ["123456789012", "R_example"]
+  accounts    = ["123456789012", "123456789"]
   max_hours   = 4
 }
 ```
@@ -16,8 +16,9 @@ risk_approvals = {
 - `permissions` matches the whole permission or GitHub role without regard
   to case. Use `*` for any number of characters or `?` for one character.
 - `accounts` matches exact, case-sensitive account or repository IDs across
-  providers. Quote IDs and preserve leading zeroes. Use the repository ID
-  recorded in the GitHub intent.
+  providers. Quote IDs and preserve leading zeroes. For a GitHub repository
+  use its numeric ID, shown as `id` on the Repository line of the approval
+  message. GitHub's node IDs (`R_...` or the older `MDEwOlJlcG9zaXRvcnk...` form) never match and are refused.
 - `max_hours` is a positive whole number. Four hours passes this example's
   duration check. Five requires review even if a workflow would reduce the
   grant to one hour. An unspecified cloud duration requires review when

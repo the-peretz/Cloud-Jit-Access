@@ -588,6 +588,16 @@ def test_a_token_without_exactly_read_access_is_refused_before_any_github_call(w
     assert world.opener.requests == []
 
 
+@pytest.mark.parametrize("variable", ["JIT_RELEASE_PROJECT", "TF_VAR_project_name"])
+def test_the_sync_broker_name_follows_the_project_name(world, monkeypatch, variable):
+    monkeypatch.delenv("JIT_RELEASE_PROJECT", raising=False)
+    monkeypatch.setenv(variable, "acme-access")
+
+    world.run()
+
+    assert [call["FunctionName"] for call in world.lambda_client.calls] == ["acme-access-github-broker-sync"]
+
+
 def test_the_sync_broker_is_invoked_unqualified_for_the_key_organization(world):
     world.run()
     [call] = world.lambda_client.calls

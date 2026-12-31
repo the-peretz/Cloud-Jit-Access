@@ -46,7 +46,7 @@ GRANT_QUEUE_NAME = "cloud-access-bot-github-grant"
 NOW = datetime(2026, 9, 6, 12, 0, tzinfo=UTC)
 INTENT_ID = "gh_exec_0001"
 ACTOR = "U0REQUESTER"
-REPO_ID = "R_kgDOAbCdEf"
+REPO_ID = "123456789"
 ORG_ID = "10000001"
 #: TASK 10: the GitHub App installation the protected document names.
 INSTALLATION_ID = "82000002"

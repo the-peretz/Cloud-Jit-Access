@@ -46,6 +46,10 @@ REMOVE_PERMISSIONS: dict[str, str] = {"members": "write", "metadata": "read"}
 # Reasons that mean the identity could not be read, not that it says no.
 _IDENTITY_UNREAD = ("identity_enumeration_incomplete", "no_saml_provider", ORGANIZATION_MISMATCH)
 
+# Time needed on top of a second membership read before an add is sent: the PUT
+# itself, and a read-back slower than the first read.
+_READ_BACK_MARGIN_SECONDS = 5
+
 
 class _Refused(Exception):
     """A check says no."""
@@ -300,10 +304,15 @@ class TeamGrantBroker(_TeamBroker):
 
         def work():
             nonlocal sent
-            client, organization_login, team, intent, username, member, authorization = self._checks(
+            client, organization_login, team, intent, username, member, authorization, read_seconds = self._checks(
                 intent_id, adding=True
             )
             self._recheck_add(intent, authorization, promotion=member)
+            # An add that cannot be read back ends unknown, and unconfirmed
+            # access is removed again. So it is not sent without time for that.
+            if not member and client.remaining_budget() < read_seconds + _READ_BACK_MARGIN_SECONDS:
+                logger.warning("github_jit.team_broker.no_time_to_confirm team_id=%s", team.team_id)
+                return "not_sent", "github_unavailable"
             sent = not member
             # Someone already in the team is not written: the PUT would set a
             # maintainer back to member. The read-back decides either way.
@@ -441,10 +450,11 @@ class TeamGrantBroker(_TeamBroker):
 
     def _checks(
         self, intent_id: str, *, adding: bool
-    ) -> tuple[GitHubApiClient, str, TeamFacts, TeamIntent, str, bool, dict]:
+    ) -> tuple[GitHubApiClient, str, TeamFacts, TeamIntent, str, bool, dict, float]:
         """Steps 1 to 7, in order. Returns ``(client, organization_login, team,
-        intent, username, member, authorization)``, all read now. ``member`` is True only for
-        a permanent request over a temporary grant."""
+        intent, username, member, authorization, read_seconds)``, all read now.
+        ``member`` is True only for a permanent request over a temporary grant.
+        ``read_seconds`` is how long the membership read took."""
         from src.github_jit.authority import EVALUATION_EVIDENCE_ID
 
         intent, authorization = self._live_authorization(intent_id)
@@ -487,6 +497,7 @@ class TeamGrantBroker(_TeamBroker):
                 raise _Refused("not_org_member")
             raise _Unavailable
 
+        read_started = self._monotonic()
         member = is_direct_member(
             client,
             organization_id=TEAM_ORGANIZATION_ID,
@@ -495,13 +506,14 @@ class TeamGrantBroker(_TeamBroker):
             user_id=user_id,
             username=username,
         )
+        read_seconds = self._monotonic() - read_started
         if member is None:
             raise _Unavailable
         if member and not (
             intent.grant_mode == PERMANENT and self._entitlements.read_current(key).get("temporary_grant_id")
         ):
             raise _Refused("already_direct_member")
-        return client, organization_login, teams[team_id], intent, username, member, authorization
+        return client, organization_login, teams[team_id], intent, username, member, authorization, read_seconds
 
 
 class TeamRevokeBroker(_TeamBroker):

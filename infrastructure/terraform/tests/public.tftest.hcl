@@ -83,7 +83,7 @@ run "all_vendors" {
   variables {
     risk_approvals = {
       permissions = ["Admin*", "write"]
-      accounts    = ["123456789012", "R_example"]
+      accounts    = ["123456789012", "123456789"]
       max_hours   = 4
     }
     route53_zone_id                 = null
@@ -189,6 +189,25 @@ run "reject_untrusted_issuer_format" {
 }
 
 
+run "team_name_rules_within_the_combined_limit" {
+  command = plan
+  variables {
+    github_blocked_team_reserved_names = [join("", [for i in range(160) : "a"])]
+    github_blocked_team_slugs          = [join("", [for i in range(160) : "b"])]
+  }
+}
+
+
+run "team_name_rules_over_the_combined_limit" {
+  command = plan
+  variables {
+    github_blocked_team_reserved_names = [join("", [for i in range(200) : "a"])]
+    github_blocked_team_slugs          = [join("", [for i in range(200) : "b"])]
+  }
+  expect_failures = [var.github_blocked_team_name_prefixes]
+}
+
+
 run "risk_unknown" {
   command = plan
   variables {
@@ -211,6 +230,24 @@ run "risk_numeric_id" {
   command = plan
   variables {
     risk_approvals = { accounts = [123456789012] }
+  }
+  expect_failures = [var.risk_approvals]
+}
+
+
+run "risk_approvals_refuses_github_node_ids" {
+  command = plan
+  variables {
+    risk_approvals = { accounts = ["123456789", "R_kgDOExample"] }
+  }
+  expect_failures = [var.risk_approvals]
+}
+
+
+run "risk_approvals_refuses_older_github_node_ids" {
+  command = plan
+  variables {
+    risk_approvals = { accounts = ["MDEwOlJlcG9zaXRvcnkxMjM0NTY3ODk="] }
   }
   expect_failures = [var.risk_approvals]
 }

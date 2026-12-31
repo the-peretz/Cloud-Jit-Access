@@ -956,6 +956,13 @@ variable "risk_approvals" {
     )
     error_message = "Supply a nonempty object up to 384 JSON bytes with permissions (patterns), accounts (exact string IDs) or max_hours (positive integer). Omit unused fields."
   }
+
+  validation {
+    condition = try(alltrue([for entry in var.risk_approvals.accounts :
+      !startswith(entry, "R_") && !startswith(entry, "MDEwOlJlcG9zaXRvcnk")
+    ]), true)
+    error_message = "risk_approvals accounts take a GitHub repository's numeric ID, not its node ID (R_... or MDEwOlJlcG9zaXRvcnk...)."
+  }
 }
 
 variable "ops_alert_team_email" {
@@ -1051,6 +1058,15 @@ variable "github_blocked_team_ids" {
   }
 }
 
+# The name rules as one environment value, for every function that applies the team policy.
+locals {
+  github_blocked_team_name_rules = jsonencode({
+    names    = sort(tolist(var.github_blocked_team_reserved_names))
+    prefixes = sort(tolist(var.github_blocked_team_name_prefixes))
+    slugs    = sort(tolist(var.github_blocked_team_slugs))
+  })
+}
+
 variable "github_blocked_team_names" {
   description = "Optional display names for blocked team IDs used by catalog sync."
   type        = map(string)
@@ -1058,6 +1074,46 @@ variable "github_blocked_team_names" {
   validation {
     condition     = alltrue([for id, name in var.github_blocked_team_names : contains(var.github_blocked_team_ids, id) && trimspace(name) != ""])
     error_message = "Provide nonempty names only for blocked teams."
+  }
+}
+
+variable "github_blocked_team_name_prefixes" {
+  description = "Teams whose name or slug starts with one of these (ignoring case), and their child teams, cannot be requested. Empty blocks none."
+  type        = set(string)
+  default     = []
+  validation {
+    condition     = alltrue([for value in var.github_blocked_team_name_prefixes : trimspace(value) != ""]) && length(jsonencode(var.github_blocked_team_name_prefixes)) <= 128
+    error_message = "Use nonempty prefixes, at most 128 bytes as JSON."
+  }
+  # Every function that applies the team policy carries all three rules, and
+  # Lambda caps a function's whole environment at 4 KB.
+  validation {
+    condition = length(jsonencode({
+      names    = var.github_blocked_team_reserved_names
+      prefixes = var.github_blocked_team_name_prefixes
+      slugs    = var.github_blocked_team_slugs
+    })) <= 384
+    error_message = "The team name prefixes, reserved names and slugs together must be at most 384 bytes as JSON."
+  }
+}
+
+variable "github_blocked_team_reserved_names" {
+  description = "Teams with one of these names (ignoring case), and their child teams, cannot be requested. Empty blocks none."
+  type        = set(string)
+  default     = []
+  validation {
+    condition     = alltrue([for value in var.github_blocked_team_reserved_names : trimspace(value) != ""]) && length(jsonencode(var.github_blocked_team_reserved_names)) <= 256
+    error_message = "Use nonempty names, at most 256 bytes as JSON."
+  }
+}
+
+variable "github_blocked_team_slugs" {
+  description = "Teams with one of these slugs (ignoring case), and their child teams, cannot be requested. Empty blocks none."
+  type        = set(string)
+  default     = []
+  validation {
+    condition     = alltrue([for value in var.github_blocked_team_slugs : trimspace(value) != ""]) && length(jsonencode(var.github_blocked_team_slugs)) <= 256
+    error_message = "Use nonempty slugs, at most 256 bytes as JSON."
   }
 }
 

@@ -1,3 +1,8 @@
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 from src.github_jit.team_policy import PINNED_TEAM_IDS, TeamFacts, block_reason
@@ -122,6 +127,46 @@ def test_the_prefix_ignores_case_and_surrounding_spaces_in_the_name():
 def test_the_pinned_ids_cannot_be_changed_at_run_time():
     with pytest.raises(TypeError):
         PINNED_TEAM_IDS[1] = "FinOps"
+
+
+def test_without_name_rules_only_ids_block_by_name(monkeypatch):
+    from src.github_jit import team_policy
+
+    monkeypatch.setattr(team_policy, "NAME_RULES", team_policy._name_rules("{}"))
+
+    for name in ("team-payments", "GH-Admins", "Managed Teams"):
+        assert reason(team(1, name)) is None
+    assert reason(team(2, "payments-oncall", parent=1), team(1, "team-payments")) is None
+    assert reason(team(min(PINNED_TEAM_IDS), "Renamed")) == "pinned_team"
+
+
+@pytest.mark.parametrize(
+    "raw", ["", "[]", '{"names": "x"}', '{"prefixes": [""]}', '{"slugs": [1]}', '{"prefix": ["x"]}']
+)
+def test_unreadable_name_rules_block_all_grants(monkeypatch, raw):
+    from src.github_jit import team_policy
+
+    monkeypatch.setattr(team_policy, "NAME_RULES", team_policy._name_rules(raw))
+
+    assert reason(team(1, "Ordinary")) == "unconfigured"
+
+
+@pytest.mark.parametrize(("rules", "configured"), [(None, "False"), ("{}", "True")])
+def test_unset_name_rules_block_all_grants(rules, configured):
+    env = {**os.environ}
+    env.pop("GITHUB_BLOCKED_TEAM_NAME_RULES", None)
+    if rules is not None:
+        env["GITHUB_BLOCKED_TEAM_NAME_RULES"] = rules
+    done = subprocess.run(
+        [sys.executable, "-c", "from src.github_jit import team_policy as p; print(p.team_policy_configured())"],
+        cwd=Path(__file__).resolve().parents[2],
+        env={**env, "GITHUB_TEAM_ORGANIZATION_ID": "10000001", "GITHUB_BLOCKED_TEAM_IDS": "1"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert done.stdout.strip() == configured, done.stderr
 
 
 def test_invalid_team_policy_blocks_all_grants(monkeypatch):

@@ -1830,7 +1830,7 @@ def _web_github_teams(identity) -> dict:
     Only teams an access rule could open. Picker data: the submit checks everything again.
     """
     from src.core.provider_catalog import GITHUB_TEAM_RULE_PROVIDER
-    from src.github_jit.policy import TEAM_ROLE
+    from src.github_jit.policy import TEAM_ROLE, PolicyBlocked, resolve_duration_policy
     from src.github_jit.team_models import TEAM_LIST_UNAVAILABLE
     from src.github_jit.team_policy import TEAM_ORGANIZATION_ID
     from src.handlers import github_jit, github_team
@@ -1895,9 +1895,22 @@ def _web_github_teams(identity) -> dict:
             }
         )
     teams.sort(key=lambda entry: (entry["name"].casefold(), entry["team_id"]))
+    try:
+        policy = resolve_duration_policy(
+            role=TEAM_ROLE, catalog_document=inputs.duration_catalog, provider=GITHUB_TEAM_RULE_PROVIDER
+        )
+        limits = {"maximum_hours": policy.maximum_hours, "default_hours": policy.default_hours}
+    except PolicyBlocked as blocked:
+        logger.warning("github_jit.web.team_duration_policy_unavailable reason=%s", blocked.reason)
+        limits = None
     return _json_response(
         200,
-        {"organization_id": TEAM_ORGANIZATION_ID, "teams": teams, "published_at": snapshot.published_at.isoformat()},
+        {
+            "organization_id": TEAM_ORGANIZATION_ID,
+            "teams": teams,
+            "published_at": snapshot.published_at.isoformat(),
+            "duration_limits": limits,
+        },
     )
 
 
@@ -3737,7 +3750,9 @@ def handle_github_jit_submission(event: dict, assertion, deadline=None) -> dict:
         # for the same argument that gave the refusal a distinct code.
         logger.info("github_jit.submission.policy_blocked reason=%s", blocked.reason)
         _release_view_claim(view_claim_store, key, claimant=claimant, reason="policy_blocked")
-        return _modal_refusal(github_jit.policy_blocked_message(blocked.reason))
+        return _modal_refusal(
+            github_jit.policy_blocked_message(blocked.reason, maximum_hours=blocked.maximum_hours)
+        )
     except (AuthorityRefused, CoreError) as refusal:
         # .message/.args only -- authored in this codebase, never caller text.
         logger.warning("github_jit.submission.authority_refused")
@@ -4226,12 +4241,33 @@ def handle_github_kind_selection(event: dict, assertion) -> dict:
             target_kind="team",
             picker_email=resolution.corporate_email,
         )
-        return _update_response(github_team.build_team_view(identity=identity, private_metadata=metadata))
+        return _update_response(
+            github_team.build_team_view(identity=identity, private_metadata=metadata, policy=_team_duration_policy())
+        )
     except Exception as error:  # noqa: BLE001 -- the class only, never exception text
         logger.error("github_jit.kind_selection.failed exception_class=%s", type(error).__name__)
         return _error_modal_response(
             "GitHub access requests could not be loaded just now. Please try again in a moment."
         )
+
+
+def _team_duration_policy():
+    """The team duration policy the form's choices come from, or ``None`` when it
+    cannot be read: the form then offers "Role default" and the submit decides.
+    """
+    from src.core.provider_catalog import GITHUB_TEAM_RULE_PROVIDER
+    from src.github_jit.inputs import read_duration_policy
+    from src.github_jit.policy import TEAM_ROLE
+    from src.security.policy_authority import PolicyAuthorityStore
+
+    try:
+        store = PolicyAuthorityStore(
+            table_name=os.environ["POLICY_AUTHORITY_TABLE"], dynamodb_resource=_bounded_dynamodb()[0]
+        )
+        return read_duration_policy(role=TEAM_ROLE, provider=GITHUB_TEAM_RULE_PROVIDER, store=store)
+    except Exception as error:  # noqa: BLE001 -- the class only, never exception text
+        logger.warning("github_jit.team_form.duration_policy_unavailable exception_class=%s", type(error).__name__)
+        return None
 
 
 def _team_picker_opened(deps, email, deadline) -> Callable[[str], bool] | None:
@@ -4443,7 +4479,9 @@ def handle_github_team_submission(event: dict, assertion, deadline=None) -> dict
     except github_jit.PolicyBlocked as blocked:
         logger.info("github_jit.submission.policy_blocked reason=%s", blocked.reason)
         release("policy_blocked")
-        return _modal_errors(github_team.policy_message(blocked.reason), field)
+        if blocked.reason == "duration_above_maximum":
+            field = github_team.TEAM_DURATION_BLOCK_ID
+        return _modal_errors(github_team.policy_message(blocked.reason, maximum_hours=blocked.maximum_hours), field)
     except github_jit.IdentityUnresolved as unresolved:
         logger.warning("github_jit.submission.identity_unresolved reason=%s", unresolved.reason)
         release("identity_unresolved")

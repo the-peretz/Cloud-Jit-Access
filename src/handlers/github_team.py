@@ -15,8 +15,13 @@ from datetime import datetime
 
 from src.core.provider_catalog import GITHUB_TEAM_RULE_PROVIDER
 from src.github_jit.config import GitHubJitConfig
+from src.core.duration_catalog import DurationPolicy
 from src.github_jit.policy import TEAM_ROLE, evaluate_github_eligibility
-from src.github_jit.policy_messages import TEAM_POLICY_BLOCKED_FALLBACK, policy_blocked_message
+from src.github_jit.policy_messages import (
+    KEEP_WORK_WARNING,
+    TEAM_POLICY_BLOCKED_FALLBACK,
+    policy_blocked_message,
+)
 from src.github_jit.target_kinds import TEAM
 from src.github_jit.team_authority import TeamRefused, create_team_request
 from src.github_jit.team_catalog import CatalogTeam, TeamListUnavailable, TeamSnapshot, list_failure_cause
@@ -41,20 +46,13 @@ TEAM_DURATION_BLOCK_ID = "team_duration_block"
 TEAM_DURATION_ACTION_ID = "team_duration_select"
 TEAM_ERROR_BLOCK_ID = TEAM_BLOCK_ID
 
-_DURATIONS = (
-    ("9", "9 hours (default)"),
-    ("1", "1 hour"),
-    ("2", "2 hours"),
-    ("4", "4 hours"),
-    ("8", "8 hours"),
-    ("12", "12 hours"),
-    ("24", "1 day"),
-    ("48", "2 days"),
-    ("72", "3 days"),
-    ("168", "7 days"),
-    (PERMANENT, "Permanent (always needs approval)"),
-)
-_DURATION_VALUES = frozenset(value for value, _label in _DURATIONS)
+#: The temporary choices offered, in hours; those above the policy's limit are left out.
+_HOURS_LADDER = (1, 2, 4, 8, 12, 24, 48, 72, 168)
+#: The longest membership any of the three surfaces accepts.
+_LONGEST_HOURS = 168
+#: Sends no duration, so the policy's default applies.
+_ROLE_DEFAULT = "policy"
+_PERMANENT_CHOICE = (PERMANENT, "Permanent (always needs approval)")
 
 IDENTITY_UNRESOLVED_MESSAGE = (
     "Your GitHub account could not be matched to your company login. Sign in to GitHub through "
@@ -69,8 +67,8 @@ STILL_REMOVING_MESSAGE = "Your earlier access to this team is still being remove
 REFUSED_MESSAGE = TEAM_POLICY_BLOCKED_FALLBACK
 
 
-def policy_message(reason: str) -> str:
-    return policy_blocked_message(reason, target_kind=TEAM)
+def policy_message(reason: str, *, maximum_hours: int | None = None) -> str:
+    return policy_blocked_message(reason, target_kind=TEAM, maximum_hours=maximum_hours)
 
 
 def identity_message(reason: str) -> str:
@@ -80,6 +78,38 @@ def identity_message(reason: str) -> str:
 def jit_config() -> GitHubJitConfig:
     """The values the approval check uses, so the list ages the same everywhere."""
     return GitHubJitConfig(clock_allowance_seconds=5, ambiguous_call_quarantine_seconds=180)
+
+
+# -- durations ---------------------------------------------------------------
+
+
+def _duration_label(hours: int) -> str:
+    if hours % 24 == 0:
+        return f"{hours // 24} day{'' if hours == 24 else 's'}"
+    return f"{hours} hour{'' if hours == 1 else 's'}"
+
+
+def duration_choices(policy: DurationPolicy | None) -> tuple[list[tuple[str, str]], str]:
+    """The ``(value, label)`` choices for a team, and the one to preselect.
+    Without a readable policy only "Role default" and permanent are offered.
+    """
+    if policy is None:
+        return [(_ROLE_DEFAULT, "Role default"), _PERMANENT_CHOICE], _ROLE_DEFAULT
+    limit = min(policy.maximum_hours, _LONGEST_HOURS)
+    default = policy.default_hours
+    hours = sorted({value for value in (*_HOURS_LADDER, default, limit) if value <= limit})
+    choices = [(str(value), _duration_label(value) + (" (default)" if value == default else "")) for value in hours]
+    initial = str(default)
+    if default > limit:
+        choices.insert(0, (_ROLE_DEFAULT, "Role default"))
+        initial = _ROLE_DEFAULT
+    return [*choices, _PERMANENT_CHOICE], initial
+
+
+def _is_duration_value(value) -> bool:
+    if value in (_ROLE_DEFAULT, PERMANENT):
+        return True
+    return isinstance(value, str) and value in {str(hours) for hours in range(1, _LONGEST_HOURS + 1)}
 
 
 # -- views -------------------------------------------------------------------
@@ -126,8 +156,10 @@ def build_kind_view(private_metadata: str) -> dict:
     )
 
 
-def build_team_view(*, identity, private_metadata: str) -> dict:
-    durations = [{"text": _plain(label), "value": value} for value, label in _DURATIONS]
+def build_team_view(*, identity, private_metadata: str, policy: DurationPolicy | None) -> dict:
+    choices, initial = duration_choices(policy)
+    durations = [{"text": _plain(label), "value": value} for value, label in choices]
+    initial_option = next(option for option in durations if option["value"] == initial)
     return _modal(
         TEAM_CALLBACK_ID,
         submit="Submit",
@@ -171,10 +203,11 @@ def build_team_view(*, identity, private_metadata: str) -> dict:
                 "element": {
                     "type": "static_select",
                     "action_id": TEAM_DURATION_ACTION_ID,
-                    "initial_option": durations[0],
+                    "initial_option": initial_option,
                     "options": durations,
                 },
             },
+            {"type": "context", "elements": [{"type": "mrkdwn", "text": KEEP_WORK_WARNING}]},
             {
                 "type": "input",
                 "block_id": "justification_block",
@@ -306,13 +339,13 @@ def parse_team_submission(document: dict) -> dict:
     for name, value in (("team", team_id), ("justification", justification)):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"Slack modal {name} is invalid")
-    if not isinstance(duration, str) or duration not in _DURATION_VALUES:
+    if not _is_duration_value(duration):
         raise ValueError("Slack modal duration is invalid")
     permanent = duration == PERMANENT
     return {
         "team_id": team_id,
         "grant_mode": PERMANENT if permanent else TEMPORARY,
-        "requested_duration_hours": None if permanent else int(duration),
+        "requested_duration_hours": None if duration in (PERMANENT, _ROLE_DEFAULT) else int(duration),
         "justification": justification.strip(),
         "metadata": metadata,
     }

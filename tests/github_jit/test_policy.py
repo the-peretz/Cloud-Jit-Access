@@ -45,7 +45,7 @@ from src.github_jit.policy import DurationPolicy, PolicyBlocked, resolve_duratio
 from src.security.policy_authority import PolicyAuthorityStore
 
 AUTHORITY_TABLE = "test-policy-authority"
-REPO_ID = "R_kgDOAbCdEf"
+REPO_ID = "123456789"
 ORG_ID = "O_kgDOAcmeSec"
 
 LIVE_INVENTORY_PATH = (

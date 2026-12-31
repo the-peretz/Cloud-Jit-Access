@@ -606,3 +606,13 @@ def test_an_email_requester_with_a_control_character_cannot_forge_a_line():
     lines = slack_rendering._bound_section(intent, CONTEXT)["text"]["text"].split("\n")
 
     assert not [line for line in lines if line.startswith("*Role:* `admin`")]
+
+
+def test_the_limits_note_warns_that_forks_can_be_deleted():
+    text = slack_rendering._limits_note()["elements"][0]["text"]
+
+    assert (
+        "Before access ends, push your work to the original repository or keep a local clone, "
+        "because GitHub can delete forks of private repositories."
+    ) in text
+    assert len(text) <= 3000

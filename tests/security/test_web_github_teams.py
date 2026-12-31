@@ -402,7 +402,8 @@ def test_the_teams_this_person_may_request(api):
 
     assert response["statusCode"] == 200, response
     body = _json(response)
-    assert set(body) == {"organization_id", "teams", "published_at"}
+    assert set(body) == {"organization_id", "teams", "published_at", "duration_limits"}
+    assert body["duration_limits"] == {"maximum_hours": 168, "default_hours": 9}
     assert body["organization_id"] == TEAM_ORGANIZATION_ID
     assert body["published_at"] == (api.now + timedelta(seconds=1)).isoformat()
     # Every pinned team is left out, and the rest are by name.

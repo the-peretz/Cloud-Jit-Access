@@ -4858,20 +4858,15 @@ def test_the_pass_degraded_pattern_matches_the_token_the_handler_logs():
 
 
 def test_the_stale_blocker_filters_are_gated_and_on_the_right_groups():
-    """The GRANT worker's log group exists live but is NOT declared in
-    terraform (declaring it would fail apply with ResourceAlreadyExists), so
-    the grant filter names it as a constructed string -- the
-    ``github_sync_partial_failure`` precedent -- and is gated exactly like the
-    function it watches. The revoke filter uses the DECLARED revoke-worker
-    group."""
+    """Each filter names its declared log group by reference, so Terraform
+    creates the group first, and is gated like the function it watches."""
     tf = _github_jit_tf()
     grant = _no_comments(_block(tf, "aws_cloudwatch_log_metric_filter", "github_grant_blocked_by_stale_operation"))
     revoke = _no_comments(_block(tf, "aws_cloudwatch_log_metric_filter", "github_revoke_blocked_by_stale_operation"))
 
     grant_counts = [line.strip() for line in grant.splitlines() if line.strip().startswith("count")]
     assert grant_counts == ["count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0"]
-    assert 'log_group_name = "/aws/lambda/${var.project_name}-github-grant-worker"' in grant
-    assert "aws_cloudwatch_log_group.github_grant_worker" not in grant, "the grant worker's log group is undeclared"
+    assert "log_group_name = aws_cloudwatch_log_group.github_grant_worker[0].name" in grant
 
     revoke_counts = [line.strip() for line in revoke.splitlines() if line.strip().startswith("count")]
     assert revoke_counts == ["count = var.flag_github_jit_workers_enabled ? 1 : 0"]
@@ -4881,6 +4876,13 @@ def test_the_stale_blocker_filters_are_gated_and_on_the_right_groups():
         assert "default_value = 0" in block
         assert 'name          = "GitHubBlockedByStaleOperation"' in block
         assert 'namespace     = "CloudAccessBot/GitHubJit"' in block
+
+
+def test_every_log_metric_filter_refers_to_its_log_group_resource():
+    names = re.findall(r"^\s*log_group_name\s*=\s*(.+)$", _no_comments(_github_jit_tf()), re.M)
+
+    assert names
+    assert not [name for name in names if not name.startswith("aws_cloudwatch_log_group.")]
 
 
 def test_the_pass_degraded_filter_is_on_the_declared_reconcile_group():
@@ -5201,6 +5203,7 @@ def _statement(actions, resource):
             {
                 "GITHUB_TEAM_ORGANIZATION_ID",
                 "GITHUB_BLOCKED_TEAM_IDS",
+                "GITHUB_BLOCKED_TEAM_NAME_RULES",
                 "GITHUB_APPS",
                 "GITHUB_ORGANIZATIONS",
                 "POLICY_AUTHORITY_TABLE",
@@ -5222,6 +5225,7 @@ def _statement(actions, resource):
             {
                 "GITHUB_TEAM_ORGANIZATION_ID",
                 "GITHUB_BLOCKED_TEAM_IDS",
+                "GITHUB_BLOCKED_TEAM_NAME_RULES",
                 "GITHUB_APPS",
                 "GITHUB_ORGANIZATIONS",
                 "POLICY_AUTHORITY_TABLE",
@@ -5281,6 +5285,7 @@ _TEAM_GRANT_HANDLER = "app_github_team_grant.py"
 _TEAM_GRANT_ENVIRONMENT = {
     "GITHUB_TEAM_ORGANIZATION_ID",
     "GITHUB_BLOCKED_TEAM_IDS",
+    "GITHUB_BLOCKED_TEAM_NAME_RULES",
     "FLAG_GITHUB_JIT_GRANT_ENABLED",
     "FLAG_GITHUB_JIT_TEAM_REQUESTS",
     "KILL_SWITCHES_TABLE",
@@ -5291,6 +5296,7 @@ _TEAM_GRANT_ENVIRONMENT = {
     "GITHUB_TEAM_GRANT_BROKER_FUNCTION_NAME",
     "GITHUB_TEAM_REVOKE_QUEUE_ARN",
     "GITHUB_TEAM_EXPIRY_SCHEDULER_ROLE_ARN",
+    "SCHEDULE_GROUP",
     "SLACK_GATEWAY_FUNCTION_NAME",
 }
 
@@ -5304,6 +5310,8 @@ def test_the_team_grant_worker_environment_is_exactly_what_it_reads():
     assert "SLACK_GATEWAY_FUNCTION_NAME" in required, "the walk no longer reaches the follow-up nudge"
     assert not required - RUNTIME_PROVIDED_ENV - _TEAM_GRANT_ENVIRONMENT
     assert env_names(_github_jit_tf(), "github_team_grant_worker") == _TEAM_GRANT_ENVIRONMENT
+    worker = _no_comments(_block(_github_jit_tf(), "aws_lambda_function", "github_team_grant_worker"))
+    assert re.search(r"^\s*SCHEDULE_GROUP\s*=\s*var\.project_name$", worker, re.M)
 
 
 def test_the_team_grant_worker_holds_exactly_what_its_code_calls():
@@ -5313,7 +5321,7 @@ def test_the_team_grant_worker_holds_exactly_what_its_code_calls():
         for s in _iam_statements(policy)
     }
     scheduler_arn = (
-        "arn:aws:scheduler:${var.aws_region}:${var.aws_account_id}:schedule/cloud-access-bot/github-team-expiry-*"
+        "arn:aws:scheduler:${var.aws_region}:${var.aws_account_id}:schedule/${var.project_name}/github-team-expiry-*"
     )
     queue_arn = "arn:aws:sqs:${var.aws_region}:${var.aws_account_id}:cloud-access-bot-github-team-grant"
 
@@ -5435,6 +5443,7 @@ _TEAM_REVOKE_HANDLER = "app_github_team_revoke.py"
 _TEAM_REVOKE_ENVIRONMENT = {
     "GITHUB_TEAM_ORGANIZATION_ID",
     "GITHUB_BLOCKED_TEAM_IDS",
+    "GITHUB_BLOCKED_TEAM_NAME_RULES",
     "KILL_SWITCHES_TABLE",
     "GITHUB_TEAM_ENTITLEMENTS_TABLE",
     "GITHUB_TEAM_REVOKE_BROKER_FUNCTION_NAME",

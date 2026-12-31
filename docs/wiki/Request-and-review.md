@@ -28,6 +28,8 @@ If another reviewer acts first, reload the request and check the current decisio
 
 Approval and successful assignment are separate events. Check **Home → My active access** and the expiry time. If approval succeeded but the role is missing, give the operator the request ID through a private channel.
 
+When access to a private GitHub repository ends, directly or through a team, GitHub can delete the person's forks of it. Push work to the original repository or keep a local clone before the access ends.
+
 After expiry, check **Recently ended**. During a pilot, also have an operator confirm removal at the provider. **Request again** starts another request subject to the current rules.
 
 ## Interpret console metrics

@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from src.github_jit.models import VerifiedGitHubIdentity
+from src.github_jit.policy_messages import KEEP_WORK_WARNING
 from src.github_jit.team_models import PERMANENT, TEMPORARY, TeamIntent, format_access_end
 from src.security import slack_rendering as r
 from src.security import team_rendering
@@ -69,7 +70,8 @@ def test_the_approval_card_of_a_temporary_request():
         "*Requested at:* 2026-12-15T14:05:00+00:00",
     ]
     assert "Membership ends automatically. Anyone who is added by hand while it is active is removed too." in body
-    assert "repository" not in (text + body).lower()
+    assert "keep a local clone, because GitHub can delete forks of private repositories." in body
+    assert "repository" not in (text + body.replace(KEEP_WORK_WARNING, "")).lower()
 
 
 def test_the_organization_login_is_shown_beside_the_id():

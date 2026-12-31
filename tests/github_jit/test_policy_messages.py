@@ -26,8 +26,8 @@ REPOSITORY_TEXTS = {
         "You are not eligible for this repository access under the current access rules. "
         "If you need it, ask an administrator to review the GitHub access rules."
     ),
-    "invalid_duration": "This request was refused (invalid_duration).",
-    "duration_above_maximum": "This request was refused (duration_above_maximum).",
+    "invalid_duration": "That duration can't be used. Choose one from the list.",
+    "duration_above_maximum": "That is longer than the policy allows for this role. Choose a shorter duration.",
     "something_new": "This request was refused (something_new).",
 }
 

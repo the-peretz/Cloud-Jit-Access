@@ -7,7 +7,10 @@ from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 
 import pytest
+from src.core.duration_catalog import DurationPolicy
 from src.github_jit.config import GitHubJitConfig
+from src.github_jit.policy import validate_requested_duration
+from src.github_jit.policy_messages import policy_blocked_message
 from src.github_jit.team_catalog import CatalogTeam, TeamSnapshot
 from src.github_jit.team_policy import TeamFacts
 from src.handlers import github_team
@@ -17,12 +20,13 @@ from tests.github_jit.test_team_policy_evaluation import EMAIL, _inputs, _rule
 NOW = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
 CONFIG = GitHubJitConfig(clock_allowance_seconds=5, ambiguous_call_quarantine_seconds=180)
 
+POLICY = DurationPolicy(maximum_hours=168, default_hours=9, provider="github-team", catalog_version=1)
 DURATIONS = [
-    ("9", "9 hours (default)"),
     ("1", "1 hour"),
     ("2", "2 hours"),
     ("4", "4 hours"),
     ("8", "8 hours"),
+    ("9", "9 hours (default)"),
     ("12", "12 hours"),
     ("24", "1 day"),
     ("48", "2 days"),
@@ -56,21 +60,64 @@ def test_the_kind_view():
 
 
 def test_the_team_view():
-    view = github_team.build_team_view(identity=_Identity(), private_metadata="meta")
+    view = github_team.build_team_view(identity=_Identity(), private_metadata="meta", policy=POLICY)
 
     assert view["callback_id"] == "github_team_details_modal"
     assert len(view["title"]["text"]) <= 24
     blocks = _blocks(view)
     assert list(blocks) == ["team_block", "team_duration_block", "justification_block"]
+    assert "delete forks of private repositories" in json.dumps(view)
     team = blocks["team_block"]["element"]
     assert (team["type"], team["action_id"], team["min_query_length"]) == ("external_select", "github_team_select", 0)
     duration = blocks["team_duration_block"]["element"]
     assert duration["action_id"] == "team_duration_select"
     assert [(option["value"], option["text"]["text"]) for option in duration["options"]] == DURATIONS
-    assert duration["initial_option"] == duration["options"][0]
+    assert duration["initial_option"]["value"] == "9"
     assert not any(block.get("optional") for block in view["blocks"])
     assert "github_jit_" not in json.dumps(view)
     assert github_team.TEAM_ERROR_BLOCK_ID == "team_block"
+
+
+@pytest.mark.parametrize(
+    ("maximum", "default", "offered", "initial"),
+    [
+        # What Terraform seeds by default.
+        (1, 1, ["1", "permanent"], "1"),
+        (6, 1, ["1", "2", "4", "6", "permanent"], "1"),
+        (24, 1, ["1", "2", "4", "8", "12", "24", "permanent"], "1"),
+        (400, 200, ["policy", "1", "2", "4", "8", "12", "24", "48", "72", "168", "permanent"], "policy"),
+    ],
+)
+def test_the_choices_stay_within_the_policy(maximum, default, offered, initial):
+    policy = DurationPolicy(maximum_hours=maximum, default_hours=default, provider="github-team", catalog_version=1)
+
+    choices, preselected = github_team.duration_choices(policy)
+
+    assert [value for value, _label in choices] == offered
+    assert preselected == initial
+    for value in offered:
+        fields = github_team.parse_team_submission(_document(value))
+        if fields["grant_mode"] == "temporary":
+            validate_requested_duration(fields["requested_duration_hours"], policy)
+
+
+def test_without_a_policy_the_role_default_is_offered():
+    choices, initial = github_team.duration_choices(None)
+
+    assert [value for value, _label in choices] == ["policy", "permanent"]
+    assert initial == "policy"
+    fields = github_team.parse_team_submission(_document("policy"))
+    assert (fields["grant_mode"], fields["requested_duration_hours"]) == ("temporary", None)
+
+
+@pytest.mark.parametrize(
+    ("kind", "target"), [("team", "team"), ("repository", "role")]
+)
+def test_an_over_limit_refusal_names_the_limit(kind, target):
+    message = policy_blocked_message("duration_above_maximum", target_kind=kind, maximum_hours=1)
+
+    assert f"for this {target}" in message
+    assert "is 1 hour." in message
 
 
 def _document(duration="9", *, drop=None) -> dict:
@@ -133,8 +180,8 @@ def _options(snapshot, *, held=(), query="", user="42", opened=lambda _team_id: 
 def test_the_picker_lists_only_what_can_be_requested():
     snapshot = _snapshot((7, "Zeta", []), (8, "alpha", []), (9, "mine", ["42"]), (10, "unknown", None))
 
-    assert _options(snapshot) == [("8", "alpha"), ("7", "Zeta")]
-    assert _options(snapshot, held={"9"}) == [("8", "alpha"), ("9", "mine"), ("7", "Zeta")]
+    assert _options(snapshot) == [("8", "alpha"), ("10", "unknown"), ("7", "Zeta")]
+    assert _options(snapshot, held={"9"}) == [("8", "alpha"), ("9", "mine"), ("10", "unknown"), ("7", "Zeta")]
     assert _options(snapshot, query=" ZE ") == [("7", "Zeta")]
 
 

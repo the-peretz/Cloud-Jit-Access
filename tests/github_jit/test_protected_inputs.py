@@ -64,7 +64,7 @@ from src.security.policy_authority import (
 )
 
 AUTHORITY_TABLE = "test-policy-authority"
-REPO_ID = "R_kgDOAbCdEf"
+REPO_ID = "123456789"
 REQUESTER = "dana@acme.example"
 ACCOUNT_ID = "900000001002"
 PERMISSION = "AWSReadOnlyAccess"

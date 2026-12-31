@@ -2421,6 +2421,7 @@ resource "aws_lambda_function" "github_team_broker_grant" {
     variables = {
       GITHUB_TEAM_ORGANIZATION_ID    = var.github_team_organization_id
       GITHUB_BLOCKED_TEAM_IDS        = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAME_RULES = local.github_blocked_team_name_rules
       GITHUB_APPS                    = local.github_apps_env
       GITHUB_ORGANIZATIONS           = local.github_organizations_env
       POLICY_AUTHORITY_TABLE         = aws_dynamodb_table.policy_authority.name
@@ -2563,6 +2564,7 @@ resource "aws_lambda_function" "github_team_broker_revoke" {
     variables = {
       GITHUB_TEAM_ORGANIZATION_ID    = var.github_team_organization_id
       GITHUB_BLOCKED_TEAM_IDS        = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAME_RULES = local.github_blocked_team_name_rules
       GITHUB_APPS                    = local.github_apps_env
       GITHUB_ORGANIZATIONS           = local.github_organizations_env
       POLICY_AUTHORITY_TABLE         = aws_dynamodb_table.policy_authority.name
@@ -2680,7 +2682,7 @@ resource "aws_iam_role_policy" "github_team_grant_worker_exec" {
           "scheduler:CreateSchedule",
           "scheduler:GetSchedule",
         ]
-        Resource = ["arn:aws:scheduler:${var.aws_region}:${var.aws_account_id}:schedule/cloud-access-bot/github-team-expiry-*"]
+        Resource = ["arn:aws:scheduler:${var.aws_region}:${var.aws_account_id}:schedule/${var.project_name}/github-team-expiry-*"]
       },
       {
         Effect   = "Allow"
@@ -2833,6 +2835,7 @@ resource "aws_lambda_function" "github_team_grant_worker" {
     variables = {
       GITHUB_TEAM_ORGANIZATION_ID            = var.github_team_organization_id
       GITHUB_BLOCKED_TEAM_IDS                = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAME_RULES         = local.github_blocked_team_name_rules
       FLAG_GITHUB_JIT_GRANT_ENABLED          = tostring(var.flag_github_jit_grant_enabled)
       FLAG_GITHUB_JIT_TEAM_REQUESTS          = tostring(var.flag_github_jit_team_requests)
       KILL_SWITCHES_TABLE                    = aws_dynamodb_table.kill_switches.name
@@ -2843,6 +2846,7 @@ resource "aws_lambda_function" "github_team_grant_worker" {
       GITHUB_TEAM_GRANT_BROKER_FUNCTION_NAME = "${var.project_name}-github-team-broker-grant"
       GITHUB_TEAM_REVOKE_QUEUE_ARN           = aws_sqs_queue.github_team_revoke[0].arn
       GITHUB_TEAM_EXPIRY_SCHEDULER_ROLE_ARN  = aws_iam_role.github_team_expiry_scheduler.arn
+      SCHEDULE_GROUP                         = var.project_name
       SLACK_GATEWAY_FUNCTION_NAME            = aws_lambda_function.slack_boundary.function_name
     }
   }
@@ -3021,6 +3025,7 @@ resource "aws_lambda_function" "github_team_revoke_worker" {
     variables = {
       GITHUB_TEAM_ORGANIZATION_ID             = var.github_team_organization_id
       GITHUB_BLOCKED_TEAM_IDS                 = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAME_RULES          = local.github_blocked_team_name_rules
       KILL_SWITCHES_TABLE                     = aws_dynamodb_table.kill_switches.name
       GITHUB_TEAM_ENTITLEMENTS_TABLE          = aws_dynamodb_table.github_team_entitlements.name
       GITHUB_TEAM_REVOKE_BROKER_FUNCTION_NAME = "${var.project_name}-github-team-broker-revoke"
@@ -3154,9 +3159,10 @@ resource "aws_lambda_function" "github_sync" {
 
   environment {
     variables = {
-      GITHUB_TEAM_ORGANIZATION_ID = var.github_team_organization_id
-      GITHUB_BLOCKED_TEAM_IDS     = join(",", sort(tolist(var.github_blocked_team_ids)))
-      GITHUB_BLOCKED_TEAM_NAMES   = jsonencode(var.github_blocked_team_names)
+      GITHUB_TEAM_ORGANIZATION_ID    = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS        = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAME_RULES = local.github_blocked_team_name_rules
+      GITHUB_BLOCKED_TEAM_NAMES      = jsonencode(var.github_blocked_team_names)
       # The catalog table this function publishes both snapshots into. Unset,
       # get_table_name silently falls back to src/config.py's TABLE_DEFAULTS
       # rather than raising -- which in a non-default deployment addresses a
@@ -3362,8 +3368,9 @@ resource "aws_lambda_function" "github_authority" {
 
   environment {
     variables = merge({
-      GITHUB_TEAM_ORGANIZATION_ID = var.github_team_organization_id
-      GITHUB_BLOCKED_TEAM_IDS     = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_TEAM_ORGANIZATION_ID    = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS        = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAME_RULES = local.github_blocked_team_name_rules
       # PLAN 4 TASK 10 / TASK 19a: the rollout flags this function's own
       # `count` gates, projected as FLAG_* (spec 4.4).
       #
@@ -4041,8 +4048,9 @@ resource "aws_lambda_function" "github_reconcile" {
 
   environment {
     variables = {
-      GITHUB_TEAM_ORGANIZATION_ID = var.github_team_organization_id
-      GITHUB_BLOCKED_TEAM_IDS     = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_TEAM_ORGANIZATION_ID    = var.github_team_organization_id
+      GITHUB_BLOCKED_TEAM_IDS        = join(",", sort(tolist(var.github_blocked_team_ids)))
+      GITHUB_BLOCKED_TEAM_NAME_RULES = local.github_blocked_team_name_rules
       # EVERY VARIABLE the handler reads is enumerated in its docstring.
       # GITHUB_ENTITLEMENTS_TABLE is read through get_table_name, which falls
       # back to src/config.py's defaults rather than raising when unset -- so
@@ -4259,7 +4267,7 @@ resource "aws_cloudwatch_log_metric_filter" "github_grant_blocked_by_stale_opera
   count = var.flag_github_jit_workers_enabled && var.flag_github_jit_grant_enabled ? 1 : 0
 
   name           = "${var.project_name}-github-grant-blocked-by-stale-operation"
-  log_group_name = "/aws/lambda/${var.project_name}-github-grant-worker"
+  log_group_name = aws_cloudwatch_log_group.github_grant_worker[0].name
   pattern        = "\"github_jit.grant.blocked_by_stale_operation\""
 
   metric_transformation {
@@ -4518,7 +4526,7 @@ resource "aws_cloudwatch_log_metric_filter" "github_sync_partial_failure" {
 
   name = "${var.project_name}-github-sync-partial-failure"
   # Match the sync function’s log group for this deployment.
-  log_group_name = "/aws/lambda/${var.project_name}-github-sync"
+  log_group_name = aws_cloudwatch_log_group.github_sync[0].name
   # Either lane's fixed failure token. CloudWatch Logs filter-pattern OR
   # syntax: matches a line containing EITHER quoted term. Deliberately the
   # ONCE-PER-RUN summary tokens (`*.sync_failed`), not a per-page enumeration
@@ -4564,7 +4572,7 @@ resource "aws_cloudwatch_log_metric_filter" "github_sync_teams_failed" {
   count = var.flag_github_jit_workers_enabled ? 1 : 0
 
   name           = "${var.project_name}-github-sync-teams-failed"
-  log_group_name = "/aws/lambda/${var.project_name}-github-sync"
+  log_group_name = aws_cloudwatch_log_group.github_sync[0].name
   pattern        = "?\"github_jit.sync.teams_failed\" ?\"github_jit.sync.pinned_team_changed\" ?\"github_jit.sync.teams_skipped reason=budget\""
 
   metric_transformation {
@@ -4605,7 +4613,7 @@ resource "aws_cloudwatch_log_metric_filter" "github_sync_refused" {
   count = var.flag_github_jit_workers_enabled ? 1 : 0
 
   name           = "${var.project_name}-github-sync-refused"
-  log_group_name = "/aws/lambda/${var.project_name}-github-sync"
+  log_group_name = aws_cloudwatch_log_group.github_sync[0].name
   pattern        = "\"github_jit.sync.refused\""
 
   metric_transformation {
@@ -4639,13 +4647,13 @@ resource "aws_cloudwatch_metric_alarm" "github_sync_refused" {
 # THE CATALOG WALK IS RUNNING OUT OF HEADROOM. enumerate_repositories logs the
 # WARNING when a page reaches 70% of the 1 MiB response cap or the walk reaches
 # 70% of the sync lane's 60 s budget. Either is a cliff: past it the walk is
-# incomplete and the catalog stops publishing. Same constructed github-sync
+# incomplete and the catalog stops publishing. Same github-sync
 # log group as github_sync_partial_failure above.
 resource "aws_cloudwatch_log_metric_filter" "github_catalog_walk_headroom" {
   count = var.flag_github_jit_workers_enabled ? 1 : 0
 
   name           = "${var.project_name}-github-catalog-walk-headroom"
-  log_group_name = "/aws/lambda/${var.project_name}-github-sync"
+  log_group_name = aws_cloudwatch_log_group.github_sync[0].name
   pattern        = "\"github_jit.catalog.walk_headroom_low\""
 
   metric_transformation {
@@ -4683,12 +4691,12 @@ resource "aws_cloudwatch_metric_alarm" "github_catalog_walk_headroom" {
 # github_jit.identity.prune_failed and github_jit.teams.prune_failed (one
 # prune_generations format, kind substituted) and
 # github_jit.catalog.prune_incomplete (delete_generation_rows).
-# Same constructed github-sync log group as github_sync_partial_failure above.
+# Same github-sync log group as github_sync_partial_failure above.
 resource "aws_cloudwatch_log_metric_filter" "github_snapshot_prune_failed" {
   count = var.flag_github_jit_workers_enabled ? 1 : 0
 
   name           = "${var.project_name}-github-snapshot-prune-failed"
-  log_group_name = "/aws/lambda/${var.project_name}-github-sync"
+  log_group_name = aws_cloudwatch_log_group.github_sync[0].name
   pattern        = "?\"github_jit.catalog.prune_failed\" ?\"github_jit.identity.prune_failed\" ?\"github_jit.catalog.prune_incomplete\" ?\"github_jit.teams.prune_failed\""
 
   metric_transformation {

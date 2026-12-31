@@ -293,7 +293,12 @@ _AZURE_SETTINGS = {
 }
 _TEAM_SETTINGS = {
     name: ("github_jit/team_policy.py", "<module>", "Team access requires an explicit target and block list")
-    for name in ("GITHUB_TEAM_ORGANIZATION_ID", "GITHUB_BLOCKED_TEAM_IDS", "GITHUB_BLOCKED_TEAM_NAMES")
+    for name in (
+        "GITHUB_TEAM_ORGANIZATION_ID",
+        "GITHUB_BLOCKED_TEAM_IDS",
+        "GITHUB_BLOCKED_TEAM_NAMES",
+        "GITHUB_BLOCKED_TEAM_NAME_RULES",
+    )
 }
 
 OPTIONAL_AT_IMPORT: dict[str, dict[str, tuple[str, str, str]]] = {

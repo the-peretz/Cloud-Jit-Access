@@ -53,7 +53,7 @@ from src.core.github_requests import is_github_provider
 from src.github_jit.models import ROLE_ORDER, OperationLifecycleState
 from src.github_jit.org_config import OrganizationConfig, parse_organizations
 from src.github_jit.policy import PolicyBlocked
-from src.github_jit.policy_messages import policy_blocked_message
+from src.github_jit.policy_messages import KEEP_WORK_WARNING, policy_blocked_message
 from src.github_jit.requester_ids import mcp_actor_id, web_actor_id
 from src.handlers import boundary_runtime
 from src.security.slack_rendering import RenderContext
@@ -397,7 +397,7 @@ def build_details_blocks(*, identity, duration_options: list) -> list:
                     "text": (
                         "Expiry removes the managed role assignment, not every possible source of "
                         "effective access. Admin access may create persistent changes or alternate "
-                        "access paths that revoking the role does not undo."
+                        f"access paths that revoking the role does not undo. {KEEP_WORK_WARNING}"
                     ),
                 }
             ],
@@ -735,7 +735,7 @@ def submit_lazy(body: dict, client=None, _deps=None) -> None:
         )
     except PolicyBlocked as blocked:
         logger.info("github_jit.submit.policy_blocked reason=%s", blocked.reason)
-        _dm(client, fields["slack_user_id"], policy_blocked_message(blocked.reason))
+        _dm(client, fields["slack_user_id"], policy_blocked_message(blocked.reason, maximum_hours=blocked.maximum_hours))
 
 
 def _create_record(fields: dict, *, identity, requester_email: str, deps, now: datetime):

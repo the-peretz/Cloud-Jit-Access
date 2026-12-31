@@ -98,6 +98,7 @@ def test_pinned_team_policy_reaches_each_team_handler_but_labels_stay_on_sync():
             "GITHUB_TEAM_ORGANIZATION_ID": "var.github_team_organization_id",
             "GITHUB_BLOCKED_TEAM_IDS": 'join(",", sort(tolist(var.github_blocked_team_ids)))',
             "GITHUB_BLOCKED_TEAM_NAMES": "jsonencode(var.github_blocked_team_names)",
+            "GITHUB_BLOCKED_TEAM_NAME_RULES": "local.github_blocked_team_name_rules",
         }.items():
             present = function == "github_sync" if name == "GITHUB_BLOCKED_TEAM_NAMES" else function in expected
             assignments = re.findall(rf"^\s*{name}\s*=\s*(.+)$", env, re.M)
