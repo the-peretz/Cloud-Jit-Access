@@ -91,7 +91,7 @@ class TestSourceField:
     def test_source_is_the_fifth_field_after_permission(self, build):
         fields = _fields(build(_request(source="web"), "prod", "123456789012"))
 
-        assert len(fields) == 5
+        assert len(fields) == 6
         assert fields[3].startswith("*Permission:*")
         assert fields[4] == "*Source:*\nUI"
 

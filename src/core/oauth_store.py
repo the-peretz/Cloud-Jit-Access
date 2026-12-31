@@ -23,7 +23,7 @@ import logging
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from src.services import dynamo
+from src.services import dynamo, tombstones
 
 logger = logging.getLogger(__name__)
 
@@ -73,12 +73,25 @@ def revoke_oauth_token_record(token_id: str, revoked_at: str) -> bool:
     return dynamo.revoke_oauth_token_item(token_id, revoked_at)
 
 
+def sign_in_closed(*, session_id: str | None = None, email: str | None = None, started_at: str | None = None) -> bool:
+    """Whether offboarding has closed this session, or this unfinished sign-in.
+
+    Pass ``session_id`` for a session, or ``email`` with ``started_at`` (the
+    flow's ``created_at``) for a sign-in that has no session yet. Read errors
+    propagate: the caller issues nothing it could not check.
+    """
+    if session_id is not None:
+        return tombstones.is_token_family_tombstoned(session_id)
+    closed_at = tombstones.sign_ins_closed_at(email)
+    return closed_at is not None and not (started_at and started_at > closed_at)
+
+
 def list_oauth_token_records() -> list[dict]:
     """Every token row. Off the hot path -- see dynamo.scan_oauth_token_items."""
     return dynamo.scan_oauth_token_items()
 
 
-def revoke_oauth_tokens_for_email(email) -> int:
+def revoke_oauth_tokens_for_email(email, *, covers=None) -> int:
     """Revoke every live token for one person. Returns how many were revoked.
 
     A blank/None email revokes NOTHING -- it must never become a wildcard that
@@ -86,6 +99,9 @@ def revoke_oauth_tokens_for_email(email) -> int:
     ``src/api/oauth/store.py`` because ``src/services/scim_deprovision.py``
     (which runs on the REVOKE Lambda) calls it, and nothing in ``src/services/``
     may import ``src/api/``.
+
+    ``covers`` limits an earlier address to one person's tokens: it is asked for
+    each row's ``created_at``, and only ``True`` revokes.
     """
     normalized = email.strip().lower() if isinstance(email, str) else ""
     if not normalized:
@@ -98,6 +114,8 @@ def revoke_oauth_tokens_for_email(email) -> int:
         row_email = record.get("email")
         row_email = row_email.strip().lower() if isinstance(row_email, str) else ""
         if row_email != normalized:
+            continue
+        if covers is not None and covers(record.get("created_at")) is not True:
             continue
         if revoke_oauth_token_record(record["token_id"], revoked_at):
             revoked += 1

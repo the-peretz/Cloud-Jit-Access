@@ -82,7 +82,7 @@ resource "aws_lambda_function" "main" {
       # cycle between the two resources -- a deterministic ARN string sidesteps
       # it entirely. Always the :live alias, same as the static keep_warm_main/
       # redrive_submissions/redrive_grants schedules in scheduler.tf, so it
-      # always resolves to whatever `make deploy` last repointed live to.
+      # always resolves to whatever the last deploy repointed live to.
       MAIN_LAMBDA_ALIAS_ARN      = "arn:aws:lambda:${var.aws_region}:${var.aws_account_id}:function:${var.main_lambda_function_name}:live"
       GRANT_WORKER_FUNCTION_NAME = var.flag_provider_grant_via_worker ? "${aws_lambda_alias.grant_worker_live.function_name}:live" : ""
       # Same spec/task: the revoke worker's function name for
@@ -191,7 +191,7 @@ resource "aws_lambda_function" "main" {
 
   publish = true
 
-  # TERRAFORM OWNS THE IMAGE (spec 4.2). `make deploy` is deleted in phase 4;
+  # TERRAFORM OWNS THE IMAGE (spec 4.2). No other path deploys the image;
   # nothing updates this function's code out of band any more.
   #
   # The env-var comments above stay exactly as they are. Their warning ("a
@@ -353,6 +353,7 @@ resource "aws_lambda_function" "revoke" {
       # only the env var was missing.
       TENCENT_USERS_TABLE           = aws_dynamodb_table.tencent_users.name
       ALICLOUD_USERS_TABLE          = aws_dynamodb_table.alicloud_users.name
+      AGENT_ISSUANCES_TABLE         = aws_dynamodb_table.agent_issuances.name
       TOKEN_FAMILY_TOMBSTONES_TABLE = aws_dynamodb_table.token_family_tombstones.name
       # The scheduled-expiry path (app_revoke.py:288) re-queues grant
       # reconciliation for a request that was still grant_pending when its

@@ -1,3 +1,4 @@
+import hashlib
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -5,9 +6,12 @@ import pytest
 from fastapi.testclient import TestClient
 from src.security.oauth_boundary import create_oauth_app as create_app
 
+from src.api.oauth import consent
+
 BASE = "https://api.test/Prod"
 CLIENT_REDIRECT = "https://claude.ai/api/mcp/auth_callback"
 STATE = "jc-state-value"
+BROWSER_SECRET = "browser-secret-value"
 
 BROKER = {
     "issuer": "https://oauth.id.jumpcloud.com/",
@@ -27,6 +31,7 @@ FLOW = {
     "jumpcloud_state": STATE,
     "jumpcloud_nonce": "the-nonce",
     "code_used": False,
+    "browser_hash": hashlib.sha256(BROWSER_SECRET.encode()).hexdigest(),
 }
 
 
@@ -34,8 +39,11 @@ FLOW = {
 def client(monkeypatch):
     monkeypatch.setattr("src.api.routers.oauth.get_broker_config", lambda: dict(BROKER))
     monkeypatch.setattr("src.api.routers.oauth.get_api_base_url", lambda: BASE)
-    with TestClient(create_app()) as test_client:
-        yield test_client
+    # The browser that confirmed the sign-in, against a registered client.
+    cookie = f"{consent.browser_cookie_name(STATE)}={BROWSER_SECRET}"
+    with patch("src.api.routers.oauth.get_client", return_value={"client_id": FLOW["client_id"]}):
+        with TestClient(create_app(), headers={"cookie": cookie}) as test_client:
+            yield test_client
 
 
 @pytest.fixture(autouse=True)

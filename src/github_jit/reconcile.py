@@ -73,8 +73,8 @@ from src.github_jit.entitlement_store import (
     StoredOperation,
     is_stuck_in_flight,
 )
-from src.github_jit.models import OperationLifecycleState, ProviderOutcome
-from src.github_jit.policy import PolicyBlocked
+from src.github_jit.incidents import _deduplicated, _incident_key  # noqa: F401 -- the key is imported from here too
+from src.github_jit.models import TERMINAL_STATES, OperationLifecycleState, ProviderOutcome
 from src.github_jit.target_kinds import REPOSITORY, TEAM, target_kind_of
 
 logger = logging.getLogger(__name__)
@@ -235,119 +235,6 @@ def _default_alert(**fields) -> None:
         raise RuntimeError("GitHub sweep operator notification failed") from None
 
 
-def _incident_key(entitlement_key: str, grant_id: str | None, reason: str) -> str:
-    """The identity of an ONGOING incident.
-
-    All three parts, and each earns its place. Dropping ``reason`` would let
-    an overdue expiry silence a later hand-off failure on the same grant --
-    two different operator actions. Dropping ``grant_id`` would let one
-    overdue grant silence a second on the same entitlement, which is the
-    over-broad key the tests pin against. ``entitlement_key`` is already the
-    partition, and is included so the value is self-describing in a log line.
-    """
-    return f"{entitlement_key}|{grant_id or '-'}|{reason}"
-
-
-def _undeliver(entitlement_store: EntitlementStore, entitlement_key: str, incident_key: str) -> None:
-    """Return a claimed incident to UNDELIVERED after a failed delivery.
-
-    Best-effort by design: if this write also fails there is nothing further
-    to try, and the incident stays marked delivered. That degrades to the
-    OLD behaviour (one lost page for an incident whose notification channel
-    was down at exactly the wrong moment) rather than to a crash inside the
-    sweep, which would abandon every remaining due item in the pass.
-    """
-    try:
-        entitlement_store.reopen_incident_for_delivery(entitlement_key, incident_key=incident_key)
-    except Exception:  # see the docstring: nothing further to try
-        logger.exception(
-            "github_jit.reconcile.incident_rollback_failed entitlement_key=%s incident_key=%s",
-            entitlement_key,
-            incident_key,
-        )
-
-
-def _deduplicated(alert, *, entitlement_store: EntitlementStore, now: datetime):
-    """Wrap ``alert`` so an ONGOING incident pages once, not every five
-    minutes (spec section 7: "deduplicate ongoing incidents").
-
-    FAILS OPEN, DELIBERATELY. If the incident row cannot be written, the
-    alert is delivered rather than dropped: a duplicate page is an
-    annoyance, a silently swallowed one is the failure mode this whole
-    module exists to prevent.
-
-    RETURNS ``bool`` (final wave, group C, I2/ruling T22b-R2): ``True`` when
-    the page is DURABLY accounted for -- either this call's own delivery
-    succeeded, or the incident was already open and still being worked
-    (``first`` is ``False``, so nothing needed sending). ``False`` only when
-    THIS call attempted delivery and it raised -- the claim was rolled back
-    to UNDELIVERED (``_undeliver``) so a later attempt on the SAME incident
-    key will see ``first=True`` again and retry.
-
-    A caller that also commits a TERMINAL state transition for the same
-    operation (``_handle_abandoned_grant``'s ABANDONED_BEFORE_CALL branch)
-    MUST alert first and check this return value before committing: once
-    that transition lands, the operation leaves every due index and no
-    later sweep pass ever calls this alert again for it, so a swallowed
-    delivery failure at that point would be lost forever, not merely
-    retried next sweep -- exactly the gap this return value exists to let a
-    caller refuse to create.
-    """
-
-    def _alert(**fields) -> bool:
-        entitlement_key = fields.get("entitlement_key")
-        reason = fields.get("reason")
-        incident_key = _incident_key(entitlement_key, fields.get("grant_id"), reason)
-        try:
-            first = entitlement_store.claim_incident_notification(
-                entitlement_key,
-                incident_key=incident_key,
-                reason=reason,
-                now=now,
-            )
-        except (EntitlementStoreError, ClientError) as error:
-            logger.error(
-                "github_jit.reconcile.incident_write_failed entitlement_key=%s reason=%s error=%s",
-                entitlement_key,
-                reason,
-                type(error).__name__,
-            )
-            first = True
-        if first:
-            # DELIVERY IS RECORDED BY THE CLAIM ABOVE, and a raising delivery
-            # is deliberately NOT swallowed into "delivered": the claim marks
-            # ``notified_at``, so a crash here would strand the page. The
-            # rollback below returns the incident to UNDELIVERED so the next
-            # sweep retries it, which is what makes a Slack outage recoverable
-            # rather than a permanently lost alert.
-            try:
-                alert(**fields)
-            except Exception:
-                logger.exception(
-                    "github_jit.reconcile.incident_delivery_failed entitlement_key=%s reason=%s",
-                    entitlement_key,
-                    reason,
-                )
-                _undeliver(entitlement_store, entitlement_key, incident_key)
-                return False
-            return True
-        # STILL OPEN, AND STILL BEING WORKED. Logged at INFO under its own
-        # event name so an operator can see the incident persisting without
-        # it re-paging -- silence in the log would be indistinguishable from
-        # the sweep having stopped looking. Already durably accounted for
-        # (either a prior call delivered it, or a prior call's own
-        # in-progress claim is what "not first" means here), so this is
-        # ``True``, not a failure.
-        logger.info(
-            "github_jit.reconcile.incident_still_open entitlement_key=%s reason=%s",
-            entitlement_key,
-            reason,
-        )
-        return True
-
-    return _alert
-
-
 def reconcile_due_work(
     *,
     entitlement_store: EntitlementStore,
@@ -418,7 +305,11 @@ def reconcile_due_work(
         ),
     )
 
+    # Every entitlement this pass looked at that may hold a stalled removal.
+    candidates = set(seen)
     for item in entitlement_store.find_due(DueKind.EXPIRY, now=now - EXPIRY_SWEEP_GRACE):
+        if not item.reservation_pending:
+            candidates.add(item.entitlement_key)
         totals = _merge(
             totals,
             _reconcile_expiry(
@@ -449,6 +340,7 @@ def reconcile_due_work(
     try:
         entitlement_store.publish_cleanup_status(
             overdue_count=_backlog(totals),
+            stalled_count=_count_stalled(entitlement_store, keys=candidates, now=now),
             now=now,
         )
     except (EntitlementStoreError, ClientError) as error:
@@ -471,50 +363,63 @@ def _backlog(totals: SweepResult) -> int:
     return totals.errors + totals.enqueued
 
 
-#: How long admission tolerates silence from the sweep before it stops
-#: trusting the published backlog. TWO INTERVALS: one missed run (a cold
-#: start, a throttle, a deploy) must not stop the feature, while a sweep that
-#: has genuinely died must.
-CLEANUP_STATUS_MAX_AGE_SECONDS = 600
+def _count_stalled(entitlement_store: EntitlementStore, *, keys: set[str], now: datetime) -> int:
+    """How many of ``keys`` hold a stalled removal. An entitlement counts once."""
+    stalled = 0
+    for entitlement_key in keys:
+        try:
+            stalled += _is_stalled(entitlement_store, entitlement_key=entitlement_key, now=now)
+        except Exception as error:  # noqa: BLE001 - one unreadable row must not stop the publish
+            logger.error(
+                "github_jit.reconcile.stall_check_failed entitlement_key=%s error=%s",
+                entitlement_key,
+                type(error).__name__,
+            )
+    return stalled
 
 
-def assert_cleanup_healthy(entitlement_store: EntitlementStore, *, now: datetime) -> None:
-    """Refuse new grants while cleanup is overdue, stalled or unknown.
+def _is_stalled(entitlement_store: EntitlementStore, *, entitlement_key: str, now: datetime) -> bool:
+    """Whether a removal counts towards pausing every new grant.
 
-    THE ARGUMENT FOR THIS GATE, from design section 7: a system that cannot
-    reliably TAKE ACCESS BACK has no business handing more out. Every grant
-    admitted into a backlog the system is already failing to clear deepens the
-    exposure the backlog represents.
+    An unrevoked grant counts once its removal has been due for
+    ``CLEANUP_STALL_AGE``. Up to ``CLEANUP_HELD_STALL_LIMIT`` it counts whatever
+    is happening to it, held for manual review or being retried included: each
+    failed attempt sets that hold, so failures across many grants show here.
+    Older than that, it stops counting while held or being retried, so that
+    leftovers operators have already been told about cannot pause grants for
+    good.
 
-    THREE REFUSALS, deliberately distinct, because they need different
-    operator responses:
+    A call of unknown effect with no such grant counts when it has been
+    unchanged for ``CLEANUP_STALL_AGE`` and is neither held nor being worked on.
 
-    * ``cleanup_overdue`` -- the sweep is running and reports work it could
-      not clear.
-    * ``cleanup_status_stale`` -- the sweep has stopped publishing. A stale
-      row reports a clean backlog forever, so trusting ``overdue_count``
-      alone would make a DEAD sweep look permanently healthy.
-    * ``cleanup_status_unknown`` -- no sweep has ever published. Absent is not
-      healthy; uncertainty denies (design section 7).
+    Not counted: a claim that never reached GitHub, such as one whose operator
+    page could not be delivered.
     """
-    status = entitlement_store.read_cleanup_status()
-    if status is None:
-        raise PolicyBlocked(
-            "cleanup_status_unknown",
-            "no reconciliation sweep has reported yet, so the cleanup backlog is unknown",
-        )
-    age = (now - status.last_sweep_at).total_seconds()
-    if age > CLEANUP_STATUS_MAX_AGE_SECONDS:
-        raise PolicyBlocked(
-            "cleanup_status_stale",
-            f"the reconciliation sweep last reported {int(age)}s ago; cleanup may have stopped",
-        )
-    if status.overdue_count > 0:
-        raise PolicyBlocked(
-            "cleanup_overdue",
-            f"{status.overdue_count} cleanup item(s) are overdue; new grants are suspended until they clear",
-        )
+    operation = entitlement_store.read_operation_for_action(entitlement_key)
+    if operation is None:
+        return False
+    cutoff = now - CLEANUP_STALL_AGE
+    overdue = [
+        grant
+        for grant in entitlement_store.read_active_grants_for_action(entitlement_key)
+        if not grant.revoked and grant.expires_at < cutoff
+    ]
+    if any(grant.expires_at >= now - CLEANUP_HELD_STALL_LIMIT for grant in overdue):
+        return True
+    if operation.manual_review or _lease_live(operation, now):
+        return False
+    return bool(overdue) or (
+        operation.state not in TERMINAL_STATES
+        and operation.outcome is ProviderOutcome.UNKNOWN
+        and operation.updated_at < cutoff
+    )
 
+
+#: How late a removal must be before it counts as stalled.
+CLEANUP_STALL_AGE = timedelta(minutes=30)
+
+#: How long after its removal fell due a grant held for review still counts.
+CLEANUP_HELD_STALL_LIMIT = timedelta(hours=24)
 
 def _reconcile_lease(
     entitlement_store: EntitlementStore,
@@ -1138,7 +1043,7 @@ def _handle_abandoned_grant(
 
     # NO CALL WAS EVER ISSUED. FAILED with NOT_ATTEMPTED is legal for this
     # state and is the honest record. Any expiry RESERVATION the dead worker
-    # left behind stays in place; Task 20 owns deleting its orphaned schedule.
+    # left behind is released by the expiry stream once it falls due.
     #
     # FINAL WAVE, GROUP C (I2 / ruling T22b-R2): ALERT BEFORE ADVANCING, not
     # after. ``advance_generation`` below commits a TERMINAL state
@@ -1272,8 +1177,11 @@ def _reconcile_expiry(
     if reservation_pending:
         # A RESERVATION whose grant never landed. There is no managed access
         # to remove, and enqueueing a revocation for a grant row that does
-        # not exist would return ``grant_not_found`` forever. Task 20 owns
-        # deleting the orphaned schedule; this pass makes it visible.
+        # not exist would return ``grant_not_found`` forever. Once nothing
+        # can still land it, it leaves the due index; until then this pass
+        # keeps it visible.
+        if _release_dead_reservation(entitlement_store, entitlement_key=entitlement_key, grant_id=grant_id, now=now):
+            return SweepResult()
         alert(entitlement_key=entitlement_key, grant_id=grant_id, reason=OVERDUE_EXPIRY)
         return SweepResult(errors=1)
 
@@ -1344,6 +1252,43 @@ def _reconcile_expiry(
         reason=OVERDUE_EXPIRY,
         alert=alert,
     )
+
+
+def _release_dead_reservation(
+    entitlement_store: EntitlementStore, *, entitlement_key: str, grant_id: str, now: datetime
+) -> bool:
+    """True when a reservation had nothing left to wait for and was released.
+
+    An entitlement runs one operation at a time, and a grant call whose effect
+    is unknown stays unresolved until it is handed to removal, which writes the
+    grant row. So an operation that is finished, or ACTIVE for another grant,
+    with no unrevoked row for this grant means no access from it remains to
+    remove.
+    """
+    operation = entitlement_store.read_operation_for_action(entitlement_key)
+    if operation is None or operation.state not in TERMINAL_STATES | {OperationLifecycleState.ACTIVE}:
+        return False
+    if operation.outcome is ProviderOutcome.UNKNOWN:
+        return False
+    grants = entitlement_store.read_active_grants_for_action(entitlement_key)
+    if any(grant.grant_id == grant_id and not grant.revoked for grant in grants):
+        return False
+    try:
+        entitlement_store.release_reservation_due(
+            entitlement_key, grant_id=grant_id, expected_generation=operation.generation, now=now
+        )
+    except (EntitlementStoreError, ClientError) as error:
+        logger.warning(
+            "github_jit.reconcile.reservation_release_failed entitlement_key=%s grant_id=%s error=%s",
+            entitlement_key,
+            grant_id,
+            type(error).__name__,
+        )
+        return False
+    logger.info(
+        "github_jit.reconcile.reservation_released entitlement_key=%s grant_id=%s", entitlement_key, grant_id
+    )
+    return True
 
 
 def _enqueue_cleanup(

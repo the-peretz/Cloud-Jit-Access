@@ -440,7 +440,9 @@ def register_agent_tools(server: MCPServer) -> None:
         # Transient (retryable) -- both CoreError subclasses -- surfaced the
         # same way create_agent_request's own PolicyViolations are below.
         try:
-            slack_user_id = resolve_slack_user_id(principal.email, client=get_slack_client())
+            slack_user_id = resolve_slack_user_id(
+                principal.email, client=get_slack_client(), require_profile_address=True
+            )
         except CoreError as error:
             raise ToolError(f"Could not resolve the owning employee's Slack account: {error}") from error
 

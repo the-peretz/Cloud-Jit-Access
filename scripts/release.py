@@ -60,7 +60,9 @@ MAIN = MAIN_NAME
 API = f"{PROJECT}-api"
 BOUNDARY = f"{PROJECT}-slack-boundary"
 
-SLACK_PATH_ORDER = [API, BOUNDARY, MAIN]
+#: Shifted one at a time, callee first. The grant worker leads: the API and main functions record state on a
+#: request that only a current worker reads.
+SLACK_PATH_ORDER = [f"{PROJECT}-grant-worker", API, BOUNDARY, MAIN]
 
 #: Lane functions (spec 5.1a), one per catalog entry that carries a `lane`. A lane is a pure executor with exactly
 #: two direct callers (grant_worker, revoke) and NO deploy-hook invoke grant, so a hook probe cannot reach it: it
@@ -356,9 +358,9 @@ def readiness_sha(lambda_client, *, function: str, qualifier: str, require_ok: b
         raise ReleaseError(
             f"{function}:{qualifier} reports it is not ready (ok={result.get('ok')!r}); refusing to roll back onto it. "
             "A lane has no readiness hook, so this check is its only gate. Fix what the target's readiness "
-            "reports and re-run rollback.yml, or roll back to an earlier version whose readiness is ok. As a last "
+            "reports and re-run the rollback, or roll back to an earlier version whose readiness is ok. As a last "
             "resort a human with the admin profile moves the lane's live alias by hand "
-            "(see docs/runbooks/release-escape-hatches.md). break-glass.yml cannot target a version."
+            "(see docs/release.md). Break-glass cannot target a version."
         )
     return validate_sha(result.get("git_sha") or "", source=f"{function}:{qualifier} readiness git_sha")
 

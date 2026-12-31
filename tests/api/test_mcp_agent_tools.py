@@ -266,6 +266,7 @@ class TestRequestAgentAccess:
         assert result.structured_content["expires_at"] == "2026-08-26T18:00:00+00:00"
 
         mock_resolve.assert_called_once()
+        assert mock_resolve.call_args.kwargs["require_profile_address"] is True
         assert (
             mock_resolve.call_args.args[0] == "agent-owner@acme.example"
             or mock_resolve.call_args.kwargs.get("email") == "agent-owner@acme.example"
@@ -1008,6 +1009,33 @@ class TestGetRequestStatusAgentExtension:
         text = "".join(block.text for block in result.content if hasattr(block, "text"))
         assert "not found" in text.lower()
         mock_timeout.assert_not_called()
+
+    @pytest.mark.anyio
+    async def test_already_timed_out_row_is_passed_on_so_its_slot_is_released(self, server, as_principal):
+        as_principal(HUMAN)
+
+        class TimedOutRow:
+            request_id = "agent-abc"
+            status = "owner_confirmation_timeout"
+            cloud_provider = "aws"
+            account_id = "123456789012"
+            permission = "s3-read"
+            user_email = "human@acme.example"
+            created_at = "2020-01-01T00:00:00+00:00"
+            justification = "why"
+            requested_duration_hours = None
+            approved_duration_hours = None
+            grant_kind = "agent_session"
+
+        with (
+            patch("src.api.mcp_tools.get_grant", return_value=TimedOutRow()),
+            patch("src.api.mcp_tools.timeout_owner_confirmation", return_value=False) as mock_timeout,
+        ):
+            async with Client(server) as client:
+                result = await client.call_tool("get_request_status", {"request_id": "agent-abc"})
+
+        assert result.structured_content["status"] == "owner_confirmation_timeout"
+        mock_timeout.assert_called_once_with("agent-abc")
 
     @pytest.mark.anyio
     async def test_non_agent_row_status_untouched_by_the_expiry_check(self, server, as_principal):

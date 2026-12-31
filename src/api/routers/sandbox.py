@@ -97,6 +97,8 @@ class MySandbox(BaseModel):
     teams: Optional[list[str]] = None
     terms: SandboxTerms
     accepting: bool
+    #: The role to preselect when requesting access on an active lease; null when not known.
+    default_role: Optional[str] = None
 
 
 class PoolSummary(BaseModel):

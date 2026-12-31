@@ -15,6 +15,10 @@ from src.core.errors import Transient
 from src.core.policies import RuleDecision
 from src.models.request import AccessRequest
 
+from tests.support.provider_stubs import without_existing_assignment
+
+pytestmark = pytest.mark.usefixtures("stored_assignment_marks")
+
 ACCOUNT = "222222222222"
 ALLOW = RuleDecision(action="allow", rule_id="r_ok")
 TABLE = "test-sandbox-leases-binding"
@@ -80,6 +84,7 @@ class _World:
             "available_roles": [{"name": "ReadOnly", "time_limited": True, "duration_hours": 12}],
         }
         self.provider = MagicMock()
+        without_existing_assignment(self.provider)
         self.provider.assign_role.return_value = {"success": True}
         self.provider.revoke_role.return_value = {"success": True}
         self.client = MagicMock()
@@ -424,6 +429,9 @@ def test_provider_ids_persisted_before_assign(lease_table):
     order = []
 
     class _Provider:
+        def has_direct_assignment(self, **_kwargs):
+            return False
+
         def prepare_role_assignment(self, *_a):
             return {"success": True, "provider_principal_id": "pr-1", "provider_permission_id": "ps-1"}
 

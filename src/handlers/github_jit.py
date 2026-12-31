@@ -247,25 +247,15 @@ def preflight(entitlement, *, requested_role: str, now: datetime) -> PreflightRe
 
 
 def _effective_role(entitlement, *, now: datetime) -> str | None:
-    """The highest of the verified direct baseline and any unexpired grant.
+    """The highest role among unexpired, unrevoked grants.
 
-    Mirrors ``models.desired_direct_role`` rather than reimplementing the
-    ladder, and swallows its ``baseline_unresolved`` raise: ``preflight``
-    already returned for the UNKNOWN arm before reaching here, so a raise at
-    this point would mean the two disagreed -- which must not become a 500 in
-    a modal handler. Returning ``None`` here cannot grant anything; it only
-    declines to claim the request is already satisfied.
+    The stored direct baseline is left out on purpose: it records what GitHub
+    held at the first request, and this check cannot read GitHub. The grant
+    worker reads it live before it answers that access is already sufficient.
     """
-    from src.github_jit.models import desired_direct_role
-
-    baseline = getattr(entitlement, "baseline", None)
-    if baseline is None:
-        return None
     grants = getattr(entitlement, "grants", ()) or ()
-    try:
-        return desired_direct_role(baseline, grants, now)
-    except ValueError:
-        return None
+    roles = [grant.role for grant in grants if not grant.revoked and grant.expires_at > now]
+    return max(roles, key=ROLE_ORDER.index) if roles else None
 
 
 # ---------------------------------------------------------------------------

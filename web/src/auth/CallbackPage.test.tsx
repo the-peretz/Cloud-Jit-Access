@@ -18,7 +18,7 @@ vi.mock("react-router", async () => {
 function renderCallback(value: Partial<AuthContextValue>, strict = false) {
   const full: AuthContextValue = {
     status: "initializing", accessToken: null, error: null,
-    signIn: vi.fn(), signOut: vi.fn(), completeSignIn: vi.fn().mockResolvedValue({ ok: true, returnTo: "/" }),
+    signIn: vi.fn(), signOut: vi.fn(), endIfSessionGone: () => false, completeSignIn: vi.fn().mockResolvedValue({ ok: true, returnTo: "/" }),
     ...value,
   };
   const tree = (

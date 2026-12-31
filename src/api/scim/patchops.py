@@ -285,11 +285,12 @@ def _normalize_attribute_path(path: str) -> str:
 # --- the members half (Task 7) ----------------------------------------------
 
 MEMBERS_ATTRIBUTE = "members"
+GROUP_SCHEMA_PREFIX = "urn:ietf:params:scim:schemas:core:2.0:group:"
 
 #: ``members[value eq "<id>"]`` / ``members[value eq '<id>']``, whitespace
 #: tolerant, with an optional ``.value`` sub-attribute tail.
 _MEMBER_FILTER_PATH = re.compile(
-    r'^\s*members\s*\[\s*value\s+eq\s+(?P<q>["\'])(?P<id>.*?)(?P=q)\s*\]'
+    r'^\s*members\s*\[\s*value\s+eq\s+(?P<q>["\'])(?P<id>[^"\']*)(?P=q)\s*\]'
     r"(?:\s*\.\s*value\s*)?$",
     re.IGNORECASE,
 )
@@ -329,6 +330,14 @@ class MemberOps:
         return not self.added and not self.removed and self.replaced is None
 
 
+def _without_group_schema(name: str) -> str:
+    """Drop the Group schema URN from an attribute path; schema URNs are case-insensitive."""
+    candidate = name.strip()
+    if candidate.casefold().startswith(GROUP_SCHEMA_PREFIX):
+        return candidate[len(GROUP_SCHEMA_PREFIX) :]
+    return candidate
+
+
 def _member_id(entry) -> str:
     """One member id from a ``members`` value entry. Never returns a non-string.
 
@@ -355,7 +364,7 @@ def _member_ids_from_value(value) -> list[str]:
     """
     if isinstance(value, dict):
         for key in value:
-            if isinstance(key, str) and key.casefold() == MEMBERS_ATTRIBUTE:
+            if isinstance(key, str) and _without_group_schema(key).casefold() == MEMBERS_ATTRIBUTE:
                 return _member_ids_from_value(value[key])
         # A single {"value": id} object rather than a one-element list.
         return [_member_id(value)]
@@ -371,7 +380,7 @@ def _targets_members(path, value) -> bool:
         return head.casefold() == MEMBERS_ATTRIBUTE
     # Pathless: the value object names the attribute.
     return isinstance(value, dict) and any(
-        isinstance(key, str) and key.casefold() == MEMBERS_ATTRIBUTE for key in value
+        isinstance(key, str) and _without_group_schema(key).casefold() == MEMBERS_ATTRIBUTE for key in value
     )
 
 
@@ -418,6 +427,8 @@ def parse_member_operations(operations) -> MemberOps:
         # the pathless-remove -> noTarget rule, so the two halves of this module
         # cannot disagree about the same malformed body.
         op, path = validate_operation(operation)
+        if path is not None:
+            path = _without_group_schema(path)
 
         has_value = "value" in operation
         value = operation.get("value")
@@ -472,3 +483,128 @@ def parse_member_operations(operations) -> MemberOps:
             removed = [i for i in removed if i not in set(ids)]
 
     return MemberOps(added=_dedupe(added), removed=_dedupe(removed), replaced=replaced)
+
+
+# --- the modelled profile attributes -----------------------------------------
+
+_USER_SCHEMA_PREFIX = "urn:ietf:params:scim:schemas:core:2.0:user:"
+
+#: ``emails``, ``emails.value``, ``emails[type eq "work"]`` and ``emails[primary eq true].value``.
+_EMAIL_PATH = re.compile(
+    r"^emails(?:\[\s*(?P<attr>type|primary)\s+eq\s+(?P<q>[\"']?)(?P<match>\w+)(?P=q)\s*\])?(?P<sub>\.value)?$"
+)
+
+_USER_PATHS = {
+    "username": "user_name",
+    "displayname": "display_name",
+    "externalid": "external_id",
+    "name.givenname": "given_name",
+    "name.familyname": "family_name",
+}
+
+
+def _attribute_changes(body, schema_prefix: str):
+    """``(op, path, value)`` for every attribute one PatchOp body names.
+
+    A pathless value object is split into one change per key, so both forms go
+    through the same code. Paths are case-folded, without the schema URN.
+    """
+    for operation in iter_operations(body):
+        op, path = validate_operation(operation)
+        value = operation.get("value")
+        if path is not None:
+            pairs = [(path, value)]
+        elif isinstance(value, dict):
+            pairs = [(key, raw) for key, raw in value.items() if isinstance(key, str)]
+        else:
+            continue
+        for name, raw in pairs:
+            folded = name.strip().casefold()
+            if folded.startswith(schema_prefix):
+                folded = folded[len(schema_prefix) :]
+            yield op, folded, raw
+
+
+def _text(value, attribute: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ScimError(400, f"{attribute} must be a non-empty string", "invalidValue")
+    return value.strip()
+
+
+def _optional(op: str, value, attribute: str) -> str | None:
+    if op == "remove" or value is None:
+        return None
+    if not isinstance(value, str):
+        raise ScimError(400, f"{attribute} must be a string", "invalidValue")
+    return value.strip() or None
+
+
+def _email_from(value) -> str:
+    """One address from a string, a ``{"value": ...}`` object or a list of them (the primary one wins)."""
+    if isinstance(value, list):
+        entries = [entry for entry in value if isinstance(entry, dict)]
+        primary = [e for e in entries if str(e.get("primary")).casefold() == "true"]
+        value = next((e.get("value") for e in [*primary, *entries] if e.get("value")), None)
+    elif isinstance(value, dict):
+        value = value.get("value")
+    return _text(value, "emails")
+
+
+def _identity_entries(value) -> list[dict]:
+    """The entries of an added ``emails`` value which may be the identity address: primary or work ones."""
+    entries = value if isinstance(value, list) else [value]
+    return [
+        entry
+        for entry in entries
+        if isinstance(entry, dict)
+        and (str(entry.get("primary")).casefold() == "true" or str(entry.get("type")).casefold() == "work")
+    ]
+
+
+def parse_user_attribute_operations(body) -> dict:
+    """The modelled User attributes a PatchOp body changes, keyed by store name.
+
+    ``active`` is :func:`parse_active_operations`' job. Unmodelled attributes are
+    ignored, as are non-work email entries (an ``add`` to ``emails`` counts only
+    with an entry marked primary or work). Removing ``userName`` or the address
+    is ignored too: a user row cannot be without them. Later operations win.
+    """
+    changes: dict = {}
+    for op, path, value in _attribute_changes(body, _USER_SCHEMA_PREFIX):
+        email = _EMAIL_PATH.match(path)
+        if email is not None:
+            selector = (email.group("attr"), email.group("match"))
+            if op != "remove" and selector in {(None, None), ("type", "work"), ("primary", "true")}:
+                if op == "add" and selector == (None, None):
+                    value = _identity_entries(value)
+                    if not value:
+                        continue
+                changes["email"] = _email_from(value)
+        elif path == "name":
+            if op == "remove":
+                changes.update(given_name=None, family_name=None)
+            elif isinstance(value, dict):
+                for key, raw in value.items():
+                    attribute = _USER_PATHS.get(f"name.{str(key).casefold()}")
+                    if attribute:
+                        changes[attribute] = _optional(op, raw, attribute)
+            else:
+                raise ScimError(400, "name must be an object", "invalidValue")
+        elif path in _USER_PATHS:
+            attribute = _USER_PATHS[path]
+            if attribute != "user_name":
+                changes[attribute] = _optional(op, value, attribute)
+            elif op != "remove":
+                changes[attribute] = _text(value, "userName")
+    return changes
+
+
+def parse_group_attribute_operations(body) -> dict:
+    """The Group attributes (not ``members``) a PatchOp body changes, keyed by store name."""
+    changes: dict = {}
+    for op, path, value in _attribute_changes(body, GROUP_SCHEMA_PREFIX):
+        if path == "displayname" and op != "remove":
+            changes["display_name"] = _text(value, "displayName")
+        elif path == "externalid":
+            changes["external_id"] = _optional(op, value, "externalId")
+    return changes

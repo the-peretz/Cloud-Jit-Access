@@ -20,6 +20,8 @@ The screenshot uses an administrator fixture. Ordinary users request for themsel
 
 Confirm the requester's identity, the exact account, the role, the time needed and the reason. If read-only inspection is sufficient, ask for a narrower request instead of approving an administrative role. Use a separate approver. Record an actionable reason when denying a request.
 
+Access lasts for the shortest of the role maximum, the time the requester chose and any time set at approval. Some Azure roles are also limited by their access rule. The Slack approval message shows the duration, or “Role maximum (N hours)” when the requester chose none.
+
 If another reviewer acts first, reload the request and check the current decision. A stale action can return HTTP 409. Avoid repeating it blindly.
 
 ## Confirm access and expiry

@@ -6,6 +6,7 @@ from uuid import UUID
 import pytest
 
 from src import app_lane_azure as handler
+from src.core import azure as core_azure
 from src.core.azure import (
     ASSIGNMENT_TAG,
     DRIFT_SUBSCRIPTIONS_PER_CALL,
@@ -68,6 +69,40 @@ def fake_client(monkeypatch):
     client.delete_role_assignment.return_value = True
     monkeypatch.setattr(actions, "_client_for", lambda tenant, deadline: client)
     return client
+
+
+@pytest.mark.parametrize("azure_flag_state", [("azure-dev", "on")], indirect=True)
+@pytest.mark.usefixtures("azure_flag_state")
+class TestSeveralSourceDomains:
+    """Equal names on two trusted domains are two people; the tenant account must list the requester's address."""
+
+    @pytest.fixture(autouse=True)
+    def _two_domains(self, monkeypatch):
+        monkeypatch.setattr(core_azure, "SOURCE_EMAIL_DOMAINS", ("acme.example", "beta.example", "example.net"))
+
+    @pytest.mark.parametrize(
+        "email, addresses",
+        [
+            ("name@acme.example", ["Name@ACME.example"]),
+            ("name@acme.example", [None, "other@acme.example", "name@acme.example"]),
+            ("name@example.net", [None]),  # the UPN itself
+        ],
+    )
+    def test_the_owner_of_the_address_is_granted(self, email, addresses, fake_client):
+        fake_client.get_user.return_value = {**USER, "addresses": addresses}
+        assert add_member(payload(email=email), deadline=FAR) == {"added": True}
+
+    @pytest.mark.parametrize("addresses", [["name@acme.example"], [None], []])
+    def test_a_namesake_from_another_domain_is_refused(self, addresses, fake_client):
+        fake_client.get_user.return_value = {**USER, "addresses": addresses}
+        out = add_member(payload(email="name@beta.example"), deadline=FAR)
+        assert out == {"added": False, "refused": "user_email_mismatch"}
+        fake_client.put_role_assignment.assert_not_called()
+
+    def test_removal_does_not_depend_on_the_address(self, fake_client):
+        fake_client.get_role_assignment.return_value = TAGGED
+        assert remove_member({**remove_payload(), "email": "name@beta.example"}, deadline=FAR) == {"removed": True}
+        fake_client.get_user.assert_not_called()
 
 
 @pytest.mark.parametrize("azure_flag_state", [("azure-dev", "on")], indirect=True)

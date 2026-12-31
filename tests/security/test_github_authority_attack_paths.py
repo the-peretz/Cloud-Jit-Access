@@ -49,6 +49,7 @@ from urllib.parse import urlencode
 import boto3
 import pytest
 from moto import mock_aws
+from src.github_jit.entitlement_store import EntitlementStore
 from src.security.slack_gateway import SlackGateway
 
 SIGNING_SECRET = "boundary-only-signing-secret"
@@ -557,6 +558,10 @@ def live(monkeypatch):
     with mock_aws():
         instance = _System(monkeypatch)
         instance.activate_github(monkeypatch)
+        # A sweep has reported a clean backlog, which dispatch requires.
+        EntitlementStore(table_name=ENTITLEMENTS_TABLE, region_name="us-east-1").publish_cleanup_status(
+            overdue_count=0, now=datetime.now(UTC)
+        )
         try:
             yield instance
         finally:

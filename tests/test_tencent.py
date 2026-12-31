@@ -103,10 +103,13 @@ class TestAssignRole:
 
         provider = _make_provider()
         mock_client = MagicMock()
+        mock_client.CreateRoleAssignment.return_value = MagicMock(Tasks=[MagicMock(TaskId="t-1")])
+        mock_client.GetTaskStatus.return_value = MagicMock(TaskStatus=MagicMock(Status="Success"))
 
         with patch.object(provider, "_get_org_client", return_value=mock_client):
             with patch("src.services.providers.tencent.get_config", return_value={"TENCENT_ZONE_ID": "z-001"}):
-                result = provider.assign_role("user@company.com", "123456789", "AdminPermissions")
+                with patch("src.services.providers.tencent.POLL_INTERVAL_SECONDS", 0):
+                    result = provider.assign_role("user@company.com", "123456789", "AdminPermissions")
 
         assert result["success"] is True
 

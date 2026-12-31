@@ -108,6 +108,13 @@ def _stub_audit_put():
 
 
 @pytest.fixture(autouse=True)
+def _stub_notification_account_read():
+    """Keep the duration line of Slack summaries off real DynamoDB; tests of that line patch it themselves."""
+    with patch("src.services.notifications._read_account", return_value=None):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _stub_role_policy_read():
     """Default every test's ordered-ruleset document to OPEN, on the DynamoDB
     read seam -- so every eligibility decision in the suite defaults to "no
@@ -774,3 +781,14 @@ def azure_flag_state(request, monkeypatch):
     monkeypatch.setattr(flags, "_killed", killed_flags.__contains__)
     yield request.param
     kill_switches.reset_cache()
+
+
+@pytest.fixture
+def stored_assignment_marks():
+    """For approval tests that stub the request row's writes: stubs the two writes of the existing-assignment
+    check as well. The check itself still runs, against the stand-in provider's ``has_direct_assignment``."""
+    with (
+        patch("src.services.direct_assignment.mark_direct_assignment_checked", return_value=True),
+        patch("src.services.direct_assignment.release_direct_assignment_check"),
+    ):
+        yield

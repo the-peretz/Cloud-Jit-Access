@@ -11,6 +11,7 @@ import boto3
 import pytest
 from botocore.exceptions import ClientError
 
+from src.core.errors import FinalWriteUnavailable
 from src.core.oci import ADD_WINDOW_SECONDS, STAMP_MARGIN_SECONDS, marker_key
 
 REQUESTS_TABLE = "test-access-requests"
@@ -536,9 +537,14 @@ def test_transaction_cancel_maps_to_false_not_ambiguous(world, monkeypatch):
     client.transact_write_items.side_effect = _cancel("None", "ConditionalCheckFailed")
     assert _granted_create(world) is False
 
-    for codes in (("TransactionConflict", "None"), ("ConditionalCheckFailed", "TransactionConflict"), ("None", "None")):
+    monkeypatch.setattr(world.time, "sleep", lambda _seconds: None)
+    for codes, error in (
+        (("TransactionConflict", "None"), FinalWriteUnavailable),
+        (("ConditionalCheckFailed", "TransactionConflict"), ClientError),
+        (("None", "None"), ClientError),
+    ):
         client.transact_write_items.side_effect = _cancel(*codes)
-        with pytest.raises(ClientError):
+        with pytest.raises(error):
             _granted_create(world)
 
 
@@ -791,3 +797,39 @@ def test_failed_reclaim_clears_the_previous_attempts_alert_and_confirmation_but_
     assert "lane_alerted_at" not in item and "lane_add_confirmed_at" not in item
     assert item["lane_add_until"] == "2026-11-19T09:02:00+00:00"
     assert item["lane_end_requested_at"] == "2026-11-19T09:03:00+00:00"
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        _cancel("TransactionConflict", "None"),
+        _cancel("None", "ThrottlingError"),
+        ClientError({"Error": {"Code": "ThrottlingException", "Message": "x"}}, "TransactWriteItems"),
+    ],
+)
+def test_a_contended_final_write_is_tried_again(world, monkeypatch, refusal):
+    client = MagicMock()
+    client.transact_write_items.side_effect = [refusal, refusal, {}]
+    monkeypatch.setattr(world, "_get_client", lambda: client)
+    monkeypatch.setattr(world.time, "sleep", lambda _seconds: None)
+
+    assert _granted_create(world) is True
+    assert client.transact_write_items.call_count == 3
+
+
+def test_a_final_write_gives_up_after_a_bounded_number_of_tries_but_never_retries_a_refusal(world, monkeypatch):
+    client = MagicMock()
+    monkeypatch.setattr(world, "_get_client", lambda: client)
+    sleeps = []
+    monkeypatch.setattr(world.time, "sleep", sleeps.append)
+
+    client.transact_write_items.side_effect = _cancel("TransactionConflict", "None")
+    with pytest.raises(FinalWriteUnavailable):
+        _granted_create(world)
+    assert client.transact_write_items.call_count == 5
+    assert len(sleeps) == 4 and sum(sleeps) <= 0.75
+
+    client.transact_write_items.reset_mock()
+    client.transact_write_items.side_effect = _cancel("ConditionalCheckFailed", "None")
+    assert _granted_create(world) is False
+    assert client.transact_write_items.call_count == 1

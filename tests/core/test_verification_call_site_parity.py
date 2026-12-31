@@ -11,6 +11,10 @@ import pytest
 
 from src.models.request import AccessRequest
 
+from tests.support.provider_stubs import without_existing_assignment
+
+pytestmark = pytest.mark.usefixtures("stored_assignment_marks")
+
 BODY = {
     "user": {"id": "U_ADMIN"},
     "actions": [{"value": "req-1"}],
@@ -60,6 +64,7 @@ class TestSynchronousPathExpiryGuard:
 
         request = _request(expiry_due=expiry_due)
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.assign_role.return_value = {
             "status": "success",
             "success": True,
@@ -111,6 +116,7 @@ class TestResumePathParity:
 
         request = _request(status="granted", expiry_due=expiry_due)
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.verify_role_assignment.return_value = {"verified": verified}
         with (
             patch("src.core.approvals.get_access_request", return_value=request),
@@ -159,6 +165,7 @@ class TestResumePathParity:
 
         request = _request(status="granted", cloud_provider="aws-gov")
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.verify_role_assignment.return_value = {"verified": True}
         values = {"aws_gov_verify_assignments": gov_enabled, "aws_verify_assignments": not gov_enabled}
         with (
@@ -187,6 +194,7 @@ def test_aws_gov_synchronous_approval_uses_its_own_verification_key(gov_enabled,
     monkeypatch.setenv("FLAG_PROVIDER_AWS_GOV", "true")
     request = _request(cloud_provider="aws-gov")
     provider = MagicMock()
+    without_existing_assignment(provider)
     worker_results = {
         GRANT_ACTION: {"status": "success", "success": True, "operation_id": "task-1"},
         VERIFY_ACTION: {"verified": True},

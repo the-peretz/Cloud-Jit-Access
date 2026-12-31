@@ -14,13 +14,18 @@ slack_workspace_id = "REPLACE_WITH_TEAM_ID"
 # ops_chatbot_slack_channel_id = ""
 
 # Optional GitHub Actions IAM roles are independent of GitHub JIT.
-# The optional plan role can read state. Restrict access to a protected branch.
+# The optional plan role can read state and AWS resource configuration. State
+# holds generated values such as the origin-verify secret. The role is denied the
+# sign-in, Slack and provider secrets in SSM. Restrict access to a protected branch.
 # The state bucket and DynamoDB lock table must match the backend configuration.
 # github_actions = {
 #   repository   = "owner/repository"
 #   branch       = "main"
 #   state_bucket = "replace-with-your-state-bucket"
 #   lock_table   = "replace-with-your-lock-table"
+#   # Set if the account already has the GitHub OIDC provider, for example for
+#   # release roles. Leave unset if this stack created it, or it would be removed.
+#   # oidc_provider_arn = "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com"
 # }
 
 # GitHub JIT workers, request intake and grants default to disabled.
@@ -41,6 +46,9 @@ flag_grants_refuse_permanent_roles = true
 # is protected from destruction because federation pins its unique ID.
 # provision_gcp_lane = true
 # flag_provider_gcp  = false
+# Enabling Google Cloud also requires, in provider_settings, the folders that
+# sync must never list, including the folder of the executor's own project:
+# gcp_excluded_folder_ids = "[\"123456789012\"]"
 # provision_oci_lane = true
 # flag_provider_oci  = false
 # oci_tenancy_labels = { DEFAULT = "Production", TEST = "Sandbox" }
@@ -63,6 +71,12 @@ initial_access = {
   approval_channel = "C0EXAMPLE01"
 }
 # provider_settings = { aws_region = "\"us-east-1\"" }
+
+# flag_sandbox_leases also requires, in provider_settings, the permission sets
+# the sandbox cleanup must never remove. See docs/runbooks/aws-sandbox-isb.md.
+# sandbox_keep_permission_set_arns = "[\"arn:aws:sso:::permissionSet/ssoins-EXAMPLE/ps-EXAMPLE\"]"
+# sandbox_pool_roles               = "[\"DevAdminAccess\",\"ReadOnlyAccess\"]"
+# sandbox_idle_check_mode          = "\"report\""
 
 # Export TF_VAR_release_commit as the 40-character Git SHA used in the image.
 # For JumpCloud set mode = "jumpcloud" inside identity.

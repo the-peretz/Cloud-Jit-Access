@@ -8,6 +8,9 @@ a stale duplicate both produce that (core.requests.pending_request_for_account
 blocks on ``pending`` only, deliberately). Without this check the EARLIER row's expiry
 deletes access a LATER ``approved`` row still covers.
 
+Rows belong to one person when their addresses match, ignoring case. Azure removes by the tenant user name (the
+part before the @), so Azure rows that share it count as one person whatever their source domain.
+
 Callers are the two EXPIRY sites only (src/app_revoke.py's scheduled path and
 grant_reconciliation._expire_reconciled_grant). Explicit removals --
 core.grants.revoke (admin/API/MCP/Slack) and SCIM de-provision -- still
@@ -26,10 +29,12 @@ propagates and that caller deletes.
 """
 
 import logging
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Literal, NamedTuple
 
 from src.core import sandbox_gate
+from src.core.azure import AZURE_PROVIDERS, user_key
 from src.core.provider_catalog import shares_membership
 from src.core.sandbox import work_hook
 from src.core.sandbox.ownership import owns_assignment
@@ -79,14 +84,19 @@ def _parse_instant(value) -> datetime | None:
     return parsed
 
 
-def _snapshot(principal_id, permission_id) -> tuple[str, str] | None:
+def _snapshot(principal_id, permission_id, cloud_provider) -> tuple[str, str] | None:
     if isinstance(principal_id, str) and principal_id and isinstance(permission_id, str) and permission_id:
+        # An Azure principal id is the source address.
+        if cloud_provider in AZURE_PROVIDERS:
+            principal_id = _person(principal_id, cloud_provider)
         return principal_id, permission_id
     return None
 
 
-def _email(value) -> str:
-    return value.strip().casefold() if isinstance(value, str) else ""
+def _person(value, cloud_provider) -> str:
+    """The part of an address that the provider's removal acts on."""
+    email = value.strip().casefold() if isinstance(value, str) else ""
+    return user_key(email) if cloud_provider in AZURE_PROVIDERS else email
 
 
 def _has_own_schedule(candidate: AccessRequest) -> bool:
@@ -100,7 +110,7 @@ def _has_own_schedule(candidate: AccessRequest) -> bool:
     )
 
 
-def _covers(candidate, *, request_id, email, account_id, permission, cloud_provider, snapshot, threshold) -> bool:
+def _covers(candidate, *, request_id, person, account_id, permission, cloud_provider, snapshot, threshold) -> bool:
     if candidate is None or candidate.request_id == request_id:
         return False
     if candidate.status != COVERING_STATUS or candidate.grant_kind == "agent_session":
@@ -109,10 +119,10 @@ def _covers(candidate, *, request_id, email, account_id, permission, cloud_provi
         candidate.cloud_provider != cloud_provider
         or (candidate.account_id or "").strip() != account_id
         or candidate.permission != permission
-        or _email(candidate.user_email) != email
+        or _person(candidate.user_email, cloud_provider) != person
     ):
         return False
-    if _snapshot(candidate.provider_principal_id, candidate.provider_permission_id) != snapshot:
+    if _snapshot(candidate.provider_principal_id, candidate.provider_permission_id, cloud_provider) != snapshot:
         return False
     if not _has_own_schedule(candidate):
         return False
@@ -165,18 +175,18 @@ def _coverage_walk(
     if not shares_membership(cloud_provider):
         # Nothing that is not a shared membership can cover it: uncovered, and not a truncated walk.
         return None, False
-    email = _email(user_email)
+    person = _person(user_email, cloud_provider)
     account = account_id.strip() if isinstance(account_id, str) else ""
-    if not email or not account or not permission or not cloud_provider:
+    if not person or not account or not permission or not cloud_provider:
         return None, False
     own_expiry = _parse_instant(expires_at)
     criteria = {
         "request_id": request_id,
-        "email": email,
+        "person": person,
         "account_id": account,
         "permission": permission,
         "cloud_provider": cloud_provider,
-        "snapshot": _snapshot(provider_principal_id, provider_permission_id),
+        "snapshot": _snapshot(provider_principal_id, provider_permission_id, cloud_provider),
         "threshold": max(now, own_expiry) if own_expiry is not None else now,
     }
     created_after = (now - COVERAGE_LOOKBACK).isoformat()
@@ -271,9 +281,9 @@ def classify_coverage(
 
     It never raises an Exception: any failure in the walk maps to the unknown value.
     """
-    email = _email(user_email)
+    person = _person(user_email, cloud_provider)
     account = account_id.strip() if isinstance(account_id, str) else ""
-    if not email or not account or not permission or not cloud_provider:
+    if not person or not account or not permission or not cloud_provider:
         return Coverage("unknown", None)
     effective_now = now or _utc_now()
     try:
@@ -301,7 +311,9 @@ def classify_coverage(
     return Coverage("covered", covering) if covering is not None else Coverage("uncovered", None)
 
 
-def transient_identical_sibling(request: AccessRequest) -> AccessRequest | None:
+def transient_identical_sibling(
+    request: AccessRequest, *, accept: Callable[[AccessRequest], bool] | None = None
+) -> AccessRequest | None:
     """Return an identical request still moving through grant creation, if found.
 
     A processing sibling counts whenever its lease is live, regardless of its
@@ -312,9 +324,9 @@ def transient_identical_sibling(request: AccessRequest) -> AccessRequest | None:
 
     if not shares_membership(request.cloud_provider):
         return None
-    email = request.user_email.strip().casefold() if isinstance(request.user_email, str) else ""
+    person = _person(request.user_email, request.cloud_provider)
     account = request.account_id.strip() if isinstance(request.account_id, str) else ""
-    if not email or not account:
+    if not person or not account:
         return None
 
     for status in TRANSIENT_SIBLING_STATUSES:
@@ -330,15 +342,13 @@ def transient_identical_sibling(request: AccessRequest) -> AccessRequest | None:
                     continue
                 if status == "processing" and not processing_lease_is_live(candidate):
                     continue
-                candidate_email = (
-                    candidate.user_email.strip().casefold() if isinstance(candidate.user_email, str) else ""
-                )
                 candidate_account = candidate.account_id.strip() if isinstance(candidate.account_id, str) else ""
                 if (
-                    candidate_email == email
+                    _person(candidate.user_email, request.cloud_provider) == person
                     and candidate.cloud_provider == request.cloud_provider
                     and candidate_account == account
                     and candidate.permission == request.permission
+                    and (accept is None or accept(candidate))
                 ):
                     return candidate
             if start_key is None:

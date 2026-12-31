@@ -479,7 +479,6 @@ def test_a_scim_token_principal_is_never_first_party(monkeypatch):
         "authenticate_scim_token",
         lambda credential: {"token_id": "s" * 16, "first_party": True},
     )
-    monkeypatch.setattr(auth.rate_limit, "consume_scim_token", lambda *a, **k: True)
 
     principal = auth.authenticate_request("Bearer scim_" + "s" * 16 + "_x")
 

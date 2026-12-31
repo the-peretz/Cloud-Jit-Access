@@ -1,11 +1,13 @@
+from types import SimpleNamespace
+
 import pytest
 from tencentcloud.common.exception.tencent_cloud_sdk_exception import TencentCloudSDKException
 
 from src.services.providers.tencent import TencentProvider
 
 
+AUTHORIZATION_NOT_FOUND = "ResourceNotFound.RoleConfigurationAuthorizationNotFound"
 ABSENT = [
-    ("ResourceNotFound.RoleConfigurationAuthorizationNotFound", "assignment_gone"),
     ("ResourceNotFound.UserNotExist", "principal_gone"),
 ]
 NEVER_ABSENT = [
@@ -45,6 +47,39 @@ def test_failure_carries_the_exact_sdk_code(monkeypatch, flag):
     )
     assert result["success"] is False
     assert result["error_code"] == "FailedOperation.ZoneIdNotExist"
+
+
+def _listing(provider, *, rows=(), error=None):
+    def list_assignments(_request):
+        if error:
+            raise error
+        return SimpleNamespace(RoleAssignments=list(rows), IsTruncated=False, NextToken=None)
+
+    provider._get_org_client().ListRoleAssignments = list_assignments
+
+
+PRESENT = SimpleNamespace(PrincipalId="u", PrincipalType="User", TargetUin=123, RoleConfigurationId="p")
+
+
+@pytest.mark.parametrize("flag", ["true", None], ids=["on", "off"])
+@pytest.mark.parametrize(
+    "listing, closed",
+    [({}, True), ({"rows": [PRESENT]}, False), ({"error": RuntimeError("throttled")}, False)],
+    ids=["absent", "present", "unreadable"],
+)
+def test_authorization_not_found_closes_only_when_the_listing_shows_it_gone(monkeypatch, flag, listing, closed):
+    if flag:
+        monkeypatch.setenv("FLAG_REVOKE_TENCENT_ABSENT_CODES", flag)
+    provider = _provider(monkeypatch, AUTHORIZATION_NOT_FOUND)
+    _listing(provider, **listing)
+    result = provider.revoke_role(
+        "person@example.com", "123", "ReadOnly", provider_principal_id="u", provider_permission_id="p"
+    )
+    if closed:
+        assert result == {"success": True, "error": None}
+    else:
+        assert result["success"] is False
+        assert result["error_code"] == AUTHORIZATION_NOT_FOUND
 
 
 def test_role_assignment_not_exists_is_success_when_flag_is_on(monkeypatch):

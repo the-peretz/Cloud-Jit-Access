@@ -6,6 +6,10 @@ import pytest
 from src.core.policies import RuleDecision
 from src.models.request import AccessRequest
 
+from tests.support.provider_stubs import without_existing_assignment
+
+pytestmark = pytest.mark.usefixtures("stored_assignment_marks")
+
 
 def _deny(rule_id="r_blk"):
     return RuleDecision(action="deny", rule_id=rule_id)
@@ -94,6 +98,7 @@ class TestApproveIsBodyless:
         request = _make_request()
         account = _make_account()
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.assign_role.return_value = {"success": True}
         client = MagicMock()
 
@@ -238,6 +243,7 @@ class TestAutoApprove:
         request = _make_request()
         account = _make_account()
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.assign_role.return_value = {"success": True}
 
         def transition_request(_request_id, *, expected_statuses, status, **kwargs):
@@ -656,6 +662,7 @@ class TestApprovalTimeRulesRecheck:
         request = _make_request()
         account = _make_account()
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.assign_role.return_value = {"success": True}
 
         def transition_request(_request_id, *, expected_statuses, status, **_kwargs):
@@ -700,6 +707,7 @@ class TestApprovalTimeRulesRecheck:
         request = _make_request()
         account = _make_account()
         provider = MagicMock()
+        without_existing_assignment(provider)
         provider.assign_role.return_value = {"success": True}
 
         def transition_request(_request_id, *, expected_statuses, status, **_kwargs):

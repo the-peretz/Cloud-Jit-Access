@@ -13,6 +13,15 @@ variable "target_account_id" {
   type = string
 }
 
+variable "trusted_owner_uin" {
+  type        = string
+  description = "UIN of the main account that owns the vending sub-account."
+  validation {
+    condition     = can(regex("^[1-9][0-9]{4,19}$", var.trusted_owner_uin))
+    error_message = "Supply a numeric UIN."
+  }
+}
+
 variable "trusted_uin" {
   type        = string
   description = "Specific vending principal UIN. Verify this is a dedicated subaccount."
@@ -31,7 +40,7 @@ resource "tencentcloud_cam_role" "vendor" {
     version = "2.0"
     statement = [{
       effect    = "allow"
-      principal = { qcs = ["qcs::cam::uin/${var.trusted_uin}:uin/${var.trusted_uin}"] }
+      principal = { qcs = ["qcs::cam::uin/${var.trusted_owner_uin}:uin/${var.trusted_uin}"] }
       action    = "name/sts:AssumeRole"
     }]
   })

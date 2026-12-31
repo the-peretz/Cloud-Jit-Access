@@ -135,7 +135,7 @@ def test_workflow_stored_as_dynamodb_numbers_shortens_new_azure_grants():
         },
     ]
     with (
-        patch.object(delivery, "list_workflows", return_value=rows),
+        patch("src.services.dynamo.scan_workflow_items", return_value=rows),
         patch.object(delivery, "user_group_ids", return_value=set()),
     ):
         selected = delivery._workflow_decision(req, "u@acme.example")

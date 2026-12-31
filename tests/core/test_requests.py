@@ -1088,6 +1088,8 @@ class TestSlackApiEndToEndContract:
         excluded = set(TestSourceParityContract.ALLOWED_PROVISIONAL_DIFFERENCES) | self.DELIVERY_NONDETERMINISM
         slack_item = slack_record.to_item()
         api_item = api_record.to_item()
+        # Only a request named by address records it.
+        assert api_item.pop("requester_address") == self.REQUESTER_EMAIL.lower()
         assert set(slack_item) == set(api_item)
         differing = {key for key in slack_item if slack_item[key] != api_item.get(key)}
         undeclared = differing - excluded

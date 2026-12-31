@@ -76,6 +76,10 @@
     "isb_hub_account_id": "\"000000000000\"",
     "isb_api_url": "\"https://sandbox.example.com/api\"",
     "isb_lease_template_id": "\"22222222-2222-2222-2222-222222222222\"",
-    "sandbox_pool_root_ou_id": "\"ou-abcd-12345678\""
+    "sandbox_pool_root_ou_id": "\"ou-abcd-12345678\"",
+    "sandbox_keep_permission_set_arns": "[\"arn:aws:sso:::permissionSet/ssoins-1111111111111111/ps-1111111111111111\"]",
+    "sandbox_pool_roles": "[\"DevAdminAccess\",\"ReadOnlyAccess\"]",
+    "sandbox_idle_check_mode": "\"report\"",
+    "gcp_excluded_folder_ids": "[\"1003\"]"
   }
 }

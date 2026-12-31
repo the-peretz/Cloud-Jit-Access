@@ -26,8 +26,11 @@ EMAIL = "p@example.com"
 def provider_client():
     _reset_org_client()
     client = MagicMock()
+    client.CreateRoleAssignment.return_value = MagicMock(Tasks=[MagicMock(TaskId="t-1")])
+    client.GetTaskStatus.return_value = MagicMock(TaskStatus=MagicMock(Status="Success"))
     provider = TencentProvider()
     with (
+        patch("src.services.providers.tencent.POLL_INTERVAL_SECONDS", 0),
         patch("src.services.providers.tencent.get_config", return_value={"TENCENT_ZONE_ID": "zone-1"}),
         patch.object(provider, "_get_org_client", return_value=client),
     ):

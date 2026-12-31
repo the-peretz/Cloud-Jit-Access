@@ -23,12 +23,19 @@ client's benefit.
 
 from __future__ import annotations
 
+import re
 from urllib.parse import urlsplit
 
 MAX_REDIRECT_URIS = 5
 
 #: Compared against the parsed hostname, never as a substring of the URI.
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+#: Host and port only. Userinfo, backslashes, percent escapes and non-ASCII
+#: (register the punycode form) can make a browser go somewhere other than the
+#: host a person reads.
+_PLAIN_AUTHORITY_RE = re.compile(r"[A-Za-z0-9._~\[\]:-]+")
 
 
 def _split(uri):
@@ -48,6 +55,14 @@ def _is_loopback(parts) -> bool:
     return isinstance(hostname, str) and hostname.lower() in LOOPBACK_HOSTS
 
 
+def redirect_host(uri) -> str | None:
+    """The ``host[:port]`` a browser is sent to, or ``None`` if it is not plain."""
+    parts = _split(uri)
+    if parts is None or not _PLAIN_AUTHORITY_RE.fullmatch(parts.netloc):
+        return None
+    return parts.netloc.lower()
+
+
 def is_valid_redirect_uri(uri) -> bool:
     """True iff ``uri`` may be registered as a redirect target."""
     parts = _split(uri)
@@ -57,6 +72,8 @@ def is_valid_redirect_uri(uri) -> bool:
     # fragment is also the classic vector for smuggling a second target past a
     # prefix check, so this is rejected outright rather than stripped.
     if parts.fragment:
+        return False
+    if redirect_host(uri) is None:
         return False
     scheme = parts.scheme.lower()
     if scheme == "https":

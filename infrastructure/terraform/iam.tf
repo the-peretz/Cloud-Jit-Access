@@ -938,6 +938,49 @@ resource "aws_iam_role_policy" "api_scheduler_update" {
   })
 }
 
+# The owner-confirmation slot (src/services/dynamo.py release_agent_dm_slot): the api function claims it on create
+# and releases it when a create fails, a status read times the confirmation out, or a stale holder is repaired.
+# DeleteItem on those slot rows ONLY, never on a request row: LeadingKeys confines it to the slot key prefix, and
+# the Null test refuses a request carrying no key, which ForAllValues would otherwise pass. A STANDALONE policy
+# resource, never a widened statement (scripts/plan_policy.py counts widening as removal).
+resource "aws_iam_role_policy" "api_agent_slot_release" {
+  name = "${var.project_name}-api-agent-slot-release-policy"
+  role = aws_iam_role.api_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:DeleteItem"]
+        Resource = aws_dynamodb_table.access_requests.arn
+        Condition = {
+          "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["agent-slot#*"] }
+          "Null"                    = { "dynamodb:LeadingKeys" = "false" }
+        }
+      },
+    ]
+  })
+}
+
+# Revoking an agent session reports when the credentials already issued for it expire
+# (src/services/dynamo.py latest_agent_credential_expiry). Query only, on the issuance ledger.
+resource "aws_iam_role_policy" "api_agent_issuances_read" {
+  name = "${var.project_name}-api-agent-issuances-read-policy"
+  role = aws_iam_role.api_role.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["dynamodb:Query"]
+        Resource = aws_dynamodb_table.agent_issuances.arn
+      },
+    ]
+  })
+}
+
 resource "aws_iam_role_policy" "api_worker_invoke" {
   name = "${var.project_name}-api-worker-invoke-policy"
   role = aws_iam_role.api_role.id

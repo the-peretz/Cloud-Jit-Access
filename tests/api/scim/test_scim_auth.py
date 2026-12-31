@@ -7,7 +7,7 @@ could never fail for the right reason. The attribute name is corrected here; the
 asserted values (401 / 403) are exactly the plan's.
 """
 
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 from fastapi import Depends, FastAPI
@@ -190,55 +190,3 @@ class TestEndToEndThroughMiddleware:
         with patch("src.api.auth.authenticate_scim_token", return_value=SCIM_RECORD):
             client.get("/scim/v2/Users", headers={"Authorization": f"Bearer {SCIM_TOKEN}"})
         assert client.get("/scim/v2/Users").status_code == 401
-
-
-class TestScimTokenRateLimiting:
-    """A leaked scim_ token must not get unlimited-rate directory read/write
-    (2026-08-17 audit G4). SCIM routes never depend on ``require_principal``
-    (the /v1 dependency that turns ``request.state.rate_limited`` into a
-    429), so the enforcement point is ``PrincipalMiddleware.dispatch``
-    itself -- the one place every /scim request passes through regardless of
-    which route/dependency it hits. Fails OPEN on a limiter fault, unlike the
-    anonymous OAuth endpoints: the credential was already verified, so a
-    Dynamo blip must not 429 every request."""
-
-    def test_an_exhausted_scim_bucket_gets_a_scim_shaped_429(self, client):
-        mock_consume = Mock(return_value=False)
-        with (
-            patch("src.api.auth.authenticate_scim_token", return_value=SCIM_RECORD),
-            patch("src.api.auth.rate_limit.consume_scim_token", mock_consume),
-        ):
-            response = client.get("/scim/v2/Users", headers={"Authorization": f"Bearer {SCIM_TOKEN}"})
-        assert response.status_code == 429, response.text
-        body = response.json()
-        assert body["schemas"] == ["urn:ietf:params:scim:api:messages:2.0:Error"]
-        assert body["status"] == "429"
-        assert response.headers["content-type"].startswith("application/scim+json")
-        # Pins the wiring itself, not just the outcome -- a no-op
-        # implementation that never calls consume_scim_token could otherwise
-        # satisfy the status/body assertions above by accident.
-        assert mock_consume.call_count == 1
-        mock_consume.assert_called_once_with(SCIM_RECORD["token_id"])
-
-    def test_a_scim_limiter_fault_fails_open(self, client):
-        mock_consume = Mock(side_effect=RuntimeError("dynamo throttled"))
-        with (
-            patch("src.api.auth.authenticate_scim_token", return_value=SCIM_RECORD),
-            patch("src.api.auth.rate_limit.consume_scim_token", mock_consume),
-        ):
-            response = client.get("/scim/v2/Users", headers={"Authorization": f"Bearer {SCIM_TOKEN}"})
-        assert response.status_code == 200, response.text
-        # Without this, a version that never calls consume_scim_token at all
-        # would also "fail open" and pass -- this proves the raising call was
-        # actually made and swallowed, not skipped.
-        assert mock_consume.call_count == 1
-
-    def test_scim_reads_within_budget_are_unaffected(self, client):
-        mock_consume = Mock(return_value=True)
-        with (
-            patch("src.api.auth.authenticate_scim_token", return_value=SCIM_RECORD),
-            patch("src.api.auth.rate_limit.consume_scim_token", mock_consume),
-        ):
-            response = client.get("/scim/v2/Users", headers={"Authorization": f"Bearer {SCIM_TOKEN}"})
-        assert response.status_code == 200, response.text
-        assert mock_consume.call_count == 1

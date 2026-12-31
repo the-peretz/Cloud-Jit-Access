@@ -32,12 +32,14 @@ Usage:
     # Dry run (default) -- prints what WOULD be created/attached, makes no
     # CAM calls at all:
     .venv/bin/python -m scripts.provision_tencent_agent_role \\
-        --account-id 900000001004 --trusted-uin 100000000001
+        --account-id 900000001004 \\
+        --trusted-owner-uin 100000000001 --trusted-uin 100000000011
 
     # Actually provision (requires TENCENTCLOUD_SECRET_ID/_SECRET_KEY or
     # their SSM_* equivalents to be configured):
     .venv/bin/python -m scripts.provision_tencent_agent_role \\
-        --account-id 900000001004 --trusted-uin 100000000001 --apply
+        --account-id 900000001004 \\
+        --trusted-owner-uin 100000000001 --trusted-uin 100000000011 --apply
 """
 
 from __future__ import annotations
@@ -69,9 +71,9 @@ _DENIED_ACTION_PREFIXES = ("cam:*", "organization:*")
 _ROLE_MAX_SESSION_DURATION = 3600
 
 
-def _build_trust_policy(trusted_uin: str) -> dict:
-    """CAM 2.0 trust (assume-role) policy: only ``trusted_uin`` may assume
-    this role. Mirrors the AWS template's ``CabAgentVendorTrust`` statement
+def _build_trust_policy(trusted_owner_uin: str, trusted_uin: str) -> dict:
+    """CAM 2.0 trust (assume-role) policy: only sub-account ``trusted_uin`` of
+    main account ``trusted_owner_uin`` may assume this role. Mirrors the AWS template's ``CabAgentVendorTrust`` statement
     -- a single principal, no external-id condition (Tencent CAM AssumeRole
     supports one, but this deployment's trust posture doesn't condition on
     it; see ``tencent_agent_vend.py``'s module docstring).
@@ -95,7 +97,7 @@ def _build_trust_policy(trusted_uin: str) -> dict:
         "statement": [
             {
                 "effect": "allow",
-                "principal": {"qcs": [f"qcs::cam::uin/{trusted_uin}:uin/{trusted_uin}"]},
+                "principal": {"qcs": [f"qcs::cam::uin/{trusted_owner_uin}:uin/{trusted_uin}"]},
                 "action": "name/sts:AssumeRole",
             }
         ],
@@ -162,9 +164,9 @@ def _policy_exists(client, policy_name: str) -> str | None:
     return None
 
 
-def provision(*, account_id: str, trusted_uin: str, apply: bool) -> None:
+def provision(*, account_id: str, trusted_owner_uin: str, trusted_uin: str, apply: bool) -> None:
     actions = derive_ceiling_actions(provider="tencent")
-    trust_policy = _build_trust_policy(trusted_uin)
+    trust_policy = _build_trust_policy(trusted_owner_uin, trusted_uin)
     ceiling_policy = _build_ceiling_policy(actions)
 
     print("Trusted principal: one Tencent account")
@@ -182,7 +184,7 @@ def provision(*, account_id: str, trusted_uin: str, apply: bool) -> None:
     client = _get_cam_client()
 
     if _role_exists(client, _ROLE_NAME):
-        print(f"Role {_ROLE_NAME} already exists -- skipping create.")
+        print(f"Role {_ROLE_NAME} already exists -- skipping create. Its trust policy is left unchanged; check it.")
     else:
         create_role_request = models.CreateRoleRequest()
         create_role_request.RoleName = _ROLE_NAME
@@ -215,6 +217,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--account-id", required=True, help="Target Tencent Cloud account uin.")
     parser.add_argument(
+        "--trusted-owner-uin",
+        required=True,
+        help="The uin of the main account that owns the --trusted-uin sub-account.",
+    )
+    parser.add_argument(
         "--trusted-uin",
         required=True,
         help=(
@@ -227,7 +234,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--apply", action="store_true", help="Actually make CAM calls. Default is dry-run.")
     args = parser.parse_args(argv)
 
-    provision(account_id=args.account_id, trusted_uin=args.trusted_uin, apply=args.apply)
+    provision(
+        account_id=args.account_id,
+        trusted_owner_uin=args.trusted_owner_uin,
+        trusted_uin=args.trusted_uin,
+        apply=args.apply,
+    )
     return 0
 
 

@@ -21,7 +21,7 @@ output "api_lambda_arn" {
 }
 
 output "spa_bucket_name" {
-  description = "S3 bucket the SPA build is synced to (used by make web-deploy)"
+  description = "S3 bucket the SPA build is synced to (Terraform publishes the console build to it)"
   value       = aws_s3_bucket.spa.id
 }
 
@@ -58,7 +58,7 @@ output "site_dns_target" {
 }
 
 output "api_dns_target" {
-  description = "DNS record 4: CNAME target for the API hostname (exists only after apply #2)"
+  description = "Regional API Gateway target of the API custom domain. It bypasses CloudFront and its firewall: point api_domain at api_edge_distribution_domain_name."
   value       = try(aws_apigatewayv2_domain_name.api.domain_name_configuration[0].target_domain_name, "")
 }
 

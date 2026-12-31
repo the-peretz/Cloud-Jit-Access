@@ -268,7 +268,7 @@ def test_create_revocation_schedule_rejects_mismatched_recovered_configuration(
     [
         ("Arn", "arn:aws:lambda:us-east-1:123:function:other"),
         ("RoleArn", "arn:aws:iam::123:role/other"),
-        ("Input", json.dumps({**EXPECTED_PAYLOAD, "duration_hours": 24})),
+        ("Input", json.dumps({**EXPECTED_PAYLOAD, "duration_hours": 24, "role_name": "Other"})),
         ("Input", "not-json"),
     ],
 )
@@ -677,3 +677,48 @@ def test_update_revocation_schedule_floors_the_fire_time_like_create(mock_boto3)
         _, expires_at = update_revocation_schedule(**_schedule_args(execute_at=REFERENCE_NOW - timedelta(hours=1)))
 
     assert datetime.fromisoformat(expires_at) == REFERENCE_NOW + timedelta(seconds=MIN_SCHEDULE_DELAY_SECONDS)
+
+
+@pytest.mark.parametrize(
+    ("first_end_in", "expected_end_in"),
+    [
+        (12, 4),  # the recorded end is later than the new one: brought forward
+        (2, 2),  # the recorded end is already earlier: kept
+    ],
+)
+def test_retry_with_a_shorter_duration_retimes_the_existing_schedule_without_extending_it(
+    monkeypatch, first_end_in, expected_end_in
+):
+    import boto3
+    from moto import mock_aws
+
+    from src.services import scheduler
+
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    arguments = dict(
+        request_id="req-1",
+        account_id="123",
+        user_email="user@example.com",
+        role_name="AdminPermissions",
+        cloud_provider="tencent",
+        revoke_lambda_arn=EXPECTED_REVOKE_LAMBDA_ARN,
+        scheduler_role_arn=EXPECTED_SCHEDULER_ROLE_ARN,
+    )
+    with mock_aws():
+        client = boto3.client("scheduler", region_name="us-east-1")
+        client.create_schedule_group(Name=scheduler.schedule_group())
+        scheduler.create_revocation_schedule(
+            **arguments, duration_hours=12, execute_at=now + timedelta(hours=first_end_in)
+        )
+
+        _arn, expires_at = scheduler.create_revocation_schedule(
+            **arguments, duration_hours=4, execute_at=now + timedelta(hours=4)
+        )
+
+        stored = client.get_schedule(Name="revoke-req-1", GroupName=scheduler.schedule_group())
+
+    expected = now + timedelta(hours=expected_end_in)
+    assert expires_at == expected.isoformat()
+    assert stored["ScheduleExpression"] == f"at({expected.strftime('%Y-%m-%dT%H:%M:%S')})"
+    assert json.loads(stored["Target"]["Input"])["duration_hours"] == 4

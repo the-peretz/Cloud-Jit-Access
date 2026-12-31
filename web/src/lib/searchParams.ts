@@ -257,9 +257,8 @@ export function grantFiltersFromSearchParams(
 }
 
 /**
- * The audit action vocabulary the console offers — the request/grant/sync
- * entries of `src/core/audit.py::ACTIONS` plus all fourteen `sandbox.*` lease
- * entries.
+ * The audit action vocabulary the console offers — every entry of
+ * `src/core/audit.py::ACTIONS`.
  *
  * The router rejects an unknown `action` with `422 invalid_filter`, so the
  * dropdown must offer exactly these and nothing else. Declared in ORDER of the
@@ -268,12 +267,31 @@ export function grantFiltersFromSearchParams(
  */
 const AUDIT_ACTIONS: readonly string[] = [
   "request.created",
+  "request.create_failed",
+  "request.duplicate_refused",
+  "request.eligibility_denied",
+  "request.replaced",
   "request.approved",
+  "request.approve_failed",
+  "request.approve_blocked",
   "request.auto_approved",
   "request.denied",
+  "request.deny_failed",
   "grant.created",
   "grant.revoked",
+  "grant.revoke_failed",
   "grant.expired",
+  "grant.expire_failed",
+  "agent.request.created",
+  "agent.request.create_failed",
+  "agent.request.deduped",
+  "agent.request.rate_limited",
+  "agent.request.rate_limit_degraded",
+  "agent.request.timeout",
+  "agent.owner.approved",
+  "agent.owner.denied",
+  "agent.admin.approved",
+  "agent.admin.denied",
   "sync.requested",
   "sync.completed",
   "sync.failed",
@@ -292,6 +310,17 @@ const AUDIT_ACTIONS: readonly string[] = [
   "sandbox.stale_processing_failed",
   "sandbox.lease_operator_resolved",
   "config.identity_changed",
+  "config.auto_approve_changed",
+  "console_roles.updated",
+  "api_key.created",
+  "api_key.revoked",
+  "ruleset.updated",
+  "policy.created",
+  "policy.updated",
+  "policy.deleted",
+  "workflow.created",
+  "workflow.updated",
+  "workflow.deleted",
   "scim.user_provisioned",
   "scim.user_updated",
   "scim.user_deactivated",

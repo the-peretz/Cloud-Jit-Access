@@ -95,4 +95,4 @@ def test_alarm_description_sends_ops_to_credentials_before_the_kill_switch():
     desc = re.search(r'alarm_description\s*=\s*"(.*)"', _alarm()).group(1)
 
     assert "sync-listing-failed" in desc and "credentials" in desc
-    assert "make kill FLAG=sync.provider_role_catalogs" in desc
+    assert "python -m scripts.operations kill sync.provider_role_catalogs" in desc

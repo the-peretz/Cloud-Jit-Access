@@ -1,17 +1,25 @@
 import logging
 from unittest.mock import MagicMock, patch
+
+import pytest
 from tencentcloud.common.exception.tencent_cloud_sdk_exception import TencentCloudSDKException
 
 
 def make_mock_client(user_id="uid-123", role_config_id="rc-abc"):
     client = MagicMock()
     client.CreateUserSyncProvisioning.return_value = MagicMock()
-    client.CreateRoleAssignment.return_value = MagicMock()
-    client.DeleteRoleAssignment.return_value = MagicMock()
+    client.CreateRoleAssignment.return_value = MagicMock(Tasks=[MagicMock(TaskId="t-create")])
+    client.DeleteRoleAssignment.return_value = MagicMock(Task=MagicMock(TaskId="t-delete"))
+    client.GetTaskStatus.return_value = MagicMock(TaskStatus=MagicMock(Status="Success"))
     return client
 
 
 MOCK_ROLE_CONFIG_IDS = {"AdminPermissions": "rc-abc", "Billing": "rc-def", "ReadOnly": "rc-ghi"}
+
+
+@pytest.fixture(autouse=True)
+def _no_task_wait(monkeypatch):
+    monkeypatch.setattr("src.services.providers.tencent.POLL_INTERVAL_SECONDS", 0)
 
 
 # NOTE: patch targets are now src.services.providers.tencent since the old

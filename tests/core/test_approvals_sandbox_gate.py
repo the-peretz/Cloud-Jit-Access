@@ -20,6 +20,10 @@ from src.core.errors import InvalidState, NotFound, PolicyViolation, Transient
 from src.core.policies import RuleDecision
 from src.models.request import AccessRequest
 
+from tests.support.provider_stubs import without_existing_assignment
+
+pytestmark = pytest.mark.usefixtures("stored_assignment_marks")
+
 POOL = "222222222222"
 NORMAL = "111111111111"
 SENTENCE = (
@@ -245,6 +249,7 @@ def _drive_approve_to_finalize(gate_side_effect, revoke_side_effect=None, alert_
     request = _request(account_id=NORMAL)
     account = _account(NORMAL, pool=False)
     provider = MagicMock()
+    without_existing_assignment(provider)
     provider.assign_role.return_value = {"success": True}
     presenter = _Presenter()
 
@@ -425,7 +430,10 @@ def _drive_create_refusal(*, via_worker: bool, reclaim: bool = False, gate_trans
         patch("src.core.approvals.get_access_request", return_value=request),
         patch("src.core.approvals.evaluate_request", return_value=ALLOW),
         patch("src.core.approvals.get_account", return_value=account),
-        patch("src.core.approvals.get_provider", return_value=MagicMock()),
+        patch(
+            "src.core.approvals.get_provider",
+            return_value=without_existing_assignment(MagicMock()),
+        ),
         patch("src.core.approvals.maybe_schedule_revocation", side_effect=schedule),
         patch("src.core.approvals.persist_processing_grant_safety", return_value=True),
         patch("src.core.approvals._reclaimed_processing_safety_state", return_value=True),

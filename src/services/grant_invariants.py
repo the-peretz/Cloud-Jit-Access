@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 from typing import Callable, Literal, Mapping, NamedTuple
 
-from src.models.request import AccessRequest
+from src.models.request import AccessRequest, chosen_duration_hours
 from src.core.grant_coverage import Coverage
 from src.services.grant_reconciliation import failure_keeps_schedule
 from src.core.provider_catalog import UnknownProvider, get as get_provider_entry
@@ -358,12 +358,8 @@ def expiry_event_for(row: AccessRequest) -> dict:
 
     Never carries ``attempt``: that key routes a retry-ladder event, and a sweep re-drive is not one.
     """
-    if isinstance(row.approved_duration_hours, int):
-        duration = row.approved_duration_hours
-    elif isinstance(row.requested_duration_hours, int):
-        duration = row.requested_duration_hours
-    else:
-        duration = "N/A"
+    chosen = chosen_duration_hours(row)
+    duration = "N/A" if chosen is None else chosen
     event = {
         "request_id": row.request_id,
         "account_id": row.account_id,

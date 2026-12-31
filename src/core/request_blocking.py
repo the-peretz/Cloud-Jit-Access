@@ -19,7 +19,7 @@ from src.models.request import AccessRequest
 #: grant_pending = an async provider accepted the create and reconciliation owns
 #: it. NOT here, deliberately: approved (terminal success -- the expiry-window
 #: re-request flow depends on it), granted/finalizing (the provider already
-#: succeeded; decision D2 in docs/superpowers/plans/2026-09-30-duplicate-inflight-requests.md),
+#: succeeded),
 #: failed (an admin retries or denies it).
 DUPLICATE_BLOCKING_STATUSES = ("pending", "processing", "grant_pending")
 

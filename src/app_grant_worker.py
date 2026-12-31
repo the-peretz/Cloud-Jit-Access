@@ -54,6 +54,7 @@ from src.core.lane_contract import DEADLINE_MARGIN_SECONDS, MEMBERSHIP_CAP_SECON
 from src.core.lanes import is_lane_provider, lane_operation_id
 from src.core.sandbox_gate import SANDBOX_NOT_LEASED, require_sandbox_access_allowed
 from src.services import lane_baseline, lane_hold_drill, lane_request_store
+from src.services.direct_assignment import guarded_assign
 from src.services.dynamo import get_access_request
 from src.services.providers import get_provider
 from src.services.tombstones import is_grant_tombstoned
@@ -484,12 +485,7 @@ def _handle_create(request_id: str, attempt_id: str, deadline_ms: int | None = N
 
     try:
         provider = get_provider(request.cloud_provider)
-        result = provider.assign_role(
-            request.user_email,
-            request.account_id,
-            request.permission,
-            **_snapshot_kwargs(request),
-        )
+        result = guarded_assign(provider, request, _snapshot_kwargs(request))
     except Exception as error:
         logger.error(
             "grant_worker.create.provider_error request_id=%s exception_class=%s",

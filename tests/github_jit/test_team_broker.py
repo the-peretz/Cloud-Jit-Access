@@ -1435,3 +1435,13 @@ def test_removal_works_without_block_list(world, monkeypatch):
     key = world.removing()
     monkeypatch.setattr(team_policy, "PINNED_TEAM_IDS", {})
     assert world.revoke().remove(key, GRANT_ID) == answer("removed")
+
+
+def test_a_deleted_account_is_left_for_an_operator(world):
+    """An account GitHub does not show may only be hidden or suspended."""
+    key = world.removing()
+    world.github.override["user"] = http_error(404)
+    world.github.direct, world.github.others = {7}, set()
+
+    assert world.revoke().remove(key, GRANT_ID) == answer("unknown", "github_unavailable")
+    assert world.github.writes() == []

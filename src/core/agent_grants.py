@@ -50,7 +50,7 @@ from src.core import audit
 from src.core.agent_facts import build_request_facts, sha256_hex
 from src.core.agent_scope_catalog import CATALOG_VERSION, SCOPES, compile_session_policy, definition_sha256
 from src.core.config import get_admin_user_ids as get_admin_users
-from src.core.errors import InvalidState, NotAuthorized, NotFound, PolicyViolation
+from src.core.errors import InvalidState, NotAuthorized, NotFound, PolicyViolation, Transient
 from src.core.provider_gate import OP_AGENT_APPROVE, OP_AGENT_REQUEST, require_provider_enabled
 from src.core.provider_catalog import get as get_provider
 from src.core.policies import evaluate_request
@@ -366,6 +366,11 @@ def _self_heal_stale_slot(user_email: str) -> bool:
         return False
 
     holder = dynamo_service.get_access_request(held_by, consistent=True)
+    if holder is not None and holder.status != "pending_owner_confirmation":
+        # The confirmation is already over but its release never happened.
+        # The delete is conditional on the slot still naming this request.
+        dynamo_service.release_agent_dm_slot(user_email, held_by)
+        return True
     if holder is None:
         # The holder's own request row is missing. This is ambiguous on its
         # own: claim_agent_dm_slot's PutItem and create_agent_request's later
@@ -778,6 +783,8 @@ def owner_decision(request_id: str, actor_slack_id: str, approve: bool) -> Acces
     # report success on an untransitioned row.
     _OWNER_OUTCOME_STATUSES = ("approved", "denied", "pending_admin_approval")
     if request.status != "pending_owner_confirmation":
+        if request.status == "owner_confirmation_timeout":
+            dynamo_service.release_agent_dm_slot(request.user_email, request_id)
         if request.status not in _OWNER_OUTCOME_STATUSES:
             raise InvalidState(
                 f"request {request_id!r} is {request.status!r}, not an owner-decidable state",
@@ -913,26 +920,54 @@ def admin_decision(request_id: str, actor_slack_id: str, approve: bool) -> Acces
 
     now = _utc_now().isoformat()
     next_status = "approved" if approve else "denied"
+    denial_reason = None
     if approve:
         require_provider_enabled(request.cloud_provider, OP_AGENT_APPROVE)
+        # The rules can change while the request waits for an administrator. A
+        # deny closes the request, as it does at owner confirmation. Rules that
+        # cannot be read decide nothing: the request stays pending.
+        try:
+            _evaluate_scopes(
+                request.user_email,
+                request.cloud_provider,
+                request.account_id,
+                request.requested_scopes or [],
+            )
+        except PolicyViolation as violation:
+            next_status = "denied"
+            denial_reason = f"rule changed since request: {violation}"
+        except Exception as error:
+            logger.error(
+                "Could not read the access rules at administrator approval (request_id=%s, exception_class=%s)",
+                request_id,
+                type(error).__name__,
+            )
+            raise Transient(
+                "The access rules could not be read, so nothing was decided. Try again.",
+                reason_code="rules_unreadable",
+            ) from error
     ok = dynamo_service.transition_agent_admin_decision(
         request_id,
         expected_status="pending_admin_approval",
         next_status=next_status,
         admin_approver_id=actor_slack_id,
         admin_decided_at=now,
+        denial_reason=denial_reason,
     )
     if not ok:
         return admin_decision(request_id, actor_slack_id, approve)
 
     request = dynamo_service.get_access_request(request_id, consistent=True)
+    details = {"agent_initiated": True}
+    if denial_reason is not None:
+        details["reason"] = "rule_changed_since_request"
     audit.emit(
-        f"agent.admin.{'approved' if approve else 'denied'}",
+        f"agent.admin.{next_status}",
         actor_slack_id,
         "user",
         provider=request.cloud_provider,
         request_id=request_id,
-        details={"agent_initiated": True},
+        details=details,
     )
     return request
 
@@ -943,8 +978,9 @@ def timeout_owner_confirmation(request_id: str) -> bool:
     False when the owner's click already won the race -- the caller (Task 8's
     scheduler) treats that as a no-op, not an error. Releases the DM slot on
     either outcome the row actually terminals through here: a genuine timeout
-    releases directly; a lost race releases nothing new because
-    owner_decision already released it on its own transition.
+    releases directly, and a row found already timed out releases again, in
+    case the earlier release failed. A lost race to the owner's click releases
+    nothing because owner_decision releases on its own transition.
     """
     request = dynamo_service.get_access_request(request_id, consistent=True)
     if request is None or request.grant_kind != "agent_session":
@@ -957,9 +993,13 @@ def timeout_owner_confirmation(request_id: str) -> bool:
         resolved=True,
     )
     if not ok:
+        current = dynamo_service.get_access_request(request_id, consistent=True)
+        if current is not None and current.status == "owner_confirmation_timeout":
+            dynamo_service.release_agent_dm_slot(current.user_email, request_id)
         return False
 
-    dynamo_service.release_agent_dm_slot(request.user_email, request_id)
+    # Before the release: if that fails, a later call finds the row already
+    # timed out and emits nothing.
     audit.emit(
         "agent.request.timeout",
         audit.SYSTEM_ACTOR,
@@ -968,4 +1008,5 @@ def timeout_owner_confirmation(request_id: str) -> bool:
         request_id=request_id,
         details={"agent_initiated": True},
     )
+    dynamo_service.release_agent_dm_slot(request.user_email, request_id)
     return True

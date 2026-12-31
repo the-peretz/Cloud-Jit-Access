@@ -52,7 +52,7 @@ from src.core.flags import is_enabled
 from src.core.sandbox import team as team_dir  # not `team`: request_lease takes a `team` argument
 from src.core.sandbox import work_hook
 from src.services import sandbox_lease_store as store
-from src.services.dynamo import get_accounts_by_provider, get_config_value
+from src.services.dynamo import get_account, get_accounts_by_provider, get_config_value
 
 logger = logging.getLogger(__name__)
 
@@ -696,6 +696,22 @@ def _grants_for(lease: dict) -> list[dict]:
     raise Transient("Too many grants to list.", reason_code="sandbox_grants_unbounded")
 
 
+def _default_role(lease: dict) -> str | None:
+    """The first role the leased account offers (`sandbox_pool_roles` order), or None if not known."""
+    if not lease.get("account_id"):
+        return None
+    try:
+        roles = (get_account(lease["account_id"]) or {}).get("available_roles") or []
+        return roles[0]["name"] if roles else None
+    except Exception as error:  # noqa: BLE001 -- only preselects a form field
+        logger.warning(
+            "Could not read the sandbox account's roles (lease_id=%s exception_class=%s)",
+            lease.get("lease_id"),
+            type(error).__name__,
+        )
+        return None
+
+
 def mine(holder_email: str) -> dict:
     """``my_view`` with the lease presented for its holder, and, while it is active, who has access.
 
@@ -705,9 +721,11 @@ def mine(holder_email: str) -> dict:
     view = my_view(holder_email)
     raw = view["lease"]
     lease = None
+    default_role = None
     if raw is not None:
         grants: list[dict] | None = []
         if raw.get("status") == "active":
+            default_role = _default_role(raw)
             try:
                 grants = _grants_for(raw)
             except Exception as error:  # noqa: BLE001 -- a display field: degrade to unknown, loudly
@@ -718,7 +736,7 @@ def mine(holder_email: str) -> dict:
                 )
                 grants = None
         lease = present_lease(raw, viewer_email=holder_email, accepting=view["accepting"], grants=grants)
-    return {**view, "lease": lease}
+    return {**view, "lease": lease, "default_role": default_role}
 
 
 def _valid_cursor(start_key: dict | None) -> dict | None:

@@ -22,7 +22,8 @@
         "chat:write",
         "users:read",
         "users:read.email",
-        "im:history"
+        "im:history",
+        "groups:history"
       ]
     }
   },

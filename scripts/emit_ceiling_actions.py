@@ -138,8 +138,7 @@ Parameters:
     Description: >
       STS ExternalId the vending worker passes on AssumeRole (spec 3.7). Must
       match the value stored at
-      /cloud-access-bot/agent-vendor-external-id (SSM SecureString) --
-      see docs/runbooks/agent-scp.md.
+      /cloud-access-bot/agent-vendor-external-id (SSM SecureString).
 
 Resources:
   CabAgentCeilingPolicy:

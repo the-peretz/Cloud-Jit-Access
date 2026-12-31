@@ -491,6 +491,8 @@ class CleanupStatus:
 
     overdue_count: int
     last_sweep_at: datetime
+    #: Entitlements whose removal is stalled; admission reads this one.
+    stalled_count: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -674,6 +676,82 @@ class EntitlementStore:
         if item is None:
             return None
         return self._deserialize_baseline(item, entitlement_key)
+
+    def refresh_baseline(
+        self,
+        entitlement_key: str,
+        *,
+        stored_baseline: DirectBaseline,
+        observed_baseline: DirectBaseline,
+        expected_generation: int,
+        now: datetime,
+    ) -> None:
+        """Replace a stored baseline that GitHub no longer supports.
+
+        The caller is the grant worker, holding the operation: it has read a
+        weaker direct role live and found every grant revoked. One transaction,
+        refused if the operation has moved past ``expected_generation`` or is
+        frozen (``StaleGeneration``), or if the stored baseline is no longer the
+        one the caller read (``BaselineConflict``).
+
+        Every write that creates or reopens a grant row moves the generation,
+        so the caller's grant check needs no condition of its own here.
+        """
+        if not (stored_baseline.known and observed_baseline.known):
+            raise ValueError("baseline_unresolved")
+        pk = self._pk(entitlement_key)
+        try:
+            self._client.transact_write_items(
+                TransactItems=[
+                    {
+                        "ConditionCheck": {
+                            "TableName": self._table_name,
+                            "Key": self._to_wire({"pk": pk, "sk": _OPERATION_SK}),
+                            "ConditionExpression": (
+                                "generation = :expected AND (attribute_not_exists(frozen) OR frozen = :false)"
+                            ),
+                            "ExpressionAttributeValues": self._to_wire(
+                                {":expected": expected_generation, ":false": False}
+                            ),
+                        }
+                    },
+                    {
+                        "Put": {
+                            "TableName": self._table_name,
+                            "Item": self._to_wire(
+                                {
+                                    "pk": pk,
+                                    "sk": _BASELINE_SK,
+                                    "entitlement_key": entitlement_key,
+                                    **self._baseline_attributes(observed_baseline),
+                                    "saved_at": _isoformat(now),
+                                }
+                            ),
+                            "ConditionExpression": (
+                                "baseline_state = :old_state AND baseline_observed_at = :old_observed_at"
+                            ),
+                            "ExpressionAttributeValues": self._to_wire(
+                                {
+                                    ":old_state": stored_baseline.state.value,
+                                    ":old_observed_at": _isoformat(stored_baseline.observed_at),
+                                }
+                            ),
+                        }
+                    },
+                ]
+            )
+        except ClientError as error:
+            if not _is_transaction_cancelled(error):
+                raise
+            self._reraise_unexpected_cancellation(error)
+            if self._condition_failed_at(error, index=1):
+                raise BaselineConflict(
+                    f"the baseline for {entitlement_key} changed after it was read; nothing was written"
+                ) from error
+            raise StaleGeneration(
+                f"could not refresh the baseline for {entitlement_key} at generation {expected_generation}"
+            ) from error
+        logger.warning("github_jit.entitlement.baseline_refreshed entitlement_key=%s", entitlement_key)
 
     def import_baseline(
         self, entitlement_key: str, baseline: DirectBaseline, *, audit_event: dict, now: datetime
@@ -2137,6 +2215,47 @@ class EntitlementStore:
             )
         return reserved
 
+    def release_reservation_due(
+        self, entitlement_key: str, *, grant_id: str, expected_generation: int, now: datetime
+    ) -> None:
+        """Take a reservation whose grant will never land out of the due index.
+
+        The row stays as the record of what was reserved. Refused if the
+        operation has moved past ``expected_generation`` since the caller read
+        it, or if the grant has landed after all (``StaleGeneration``). A later
+        ``reserve_expiry`` for the same grant id puts the due attributes back.
+        """
+        pk = self._pk(entitlement_key)
+        try:
+            self._client.transact_write_items(
+                TransactItems=[
+                    {
+                        "ConditionCheck": {
+                            "TableName": self._table_name,
+                            "Key": self._to_wire({"pk": pk, "sk": _OPERATION_SK}),
+                            "ConditionExpression": "generation = :expected",
+                            "ExpressionAttributeValues": self._to_wire({":expected": expected_generation}),
+                        }
+                    },
+                    {
+                        "Update": {
+                            "TableName": self._table_name,
+                            "Key": self._to_wire({"pk": pk, "sk": self._reservation_sk(grant_id)}),
+                            "UpdateExpression": "SET updated_at = :now REMOVE due_shard, due_at, due_kind",
+                            "ConditionExpression": "attribute_exists(pk) AND attribute_not_exists(grant_landed_at)",
+                            "ExpressionAttributeValues": self._to_wire({":now": _isoformat(now)}),
+                        }
+                    },
+                ]
+            )
+        except ClientError as error:
+            if not _is_transaction_cancelled(error):
+                raise
+            self._reraise_unexpected_cancellation(error)
+            raise StaleGeneration(
+                f"could not release the reservation {entitlement_key}/{grant_id}: it changed after it was read"
+            ) from error
+
     def mark_expiry_delivery_ready(
         self,
         entitlement_key: str,
@@ -2942,7 +3061,7 @@ class EntitlementStore:
 
     # -- cleanup status (grant-admission backpressure) ----------------------
 
-    def publish_cleanup_status(self, *, overdue_count: int, now: datetime) -> None:
+    def publish_cleanup_status(self, *, overdue_count: int, now: datetime, stalled_count: int = 0) -> None:
         """Record what the latest sweep found, for admission to read.
 
         TASK 20. The sweep and the authority run in different processes, so
@@ -2960,6 +3079,7 @@ class EntitlementStore:
                 "pk": _CLEANUP_STATUS_PK,
                 "sk": _CLEANUP_STATUS_SK,
                 "overdue_count": overdue_count,
+                "stalled_count": stalled_count,
                 "last_sweep_at": _isoformat(now),
             }
         )
@@ -2980,6 +3100,8 @@ class EntitlementStore:
             return None
         return CleanupStatus(
             overdue_count=int(item["overdue_count"]),
+            # Absent on a row an earlier version wrote. The next sweep writes it.
+            stalled_count=int(item.get("stalled_count", 0)),
             last_sweep_at=_parse_datetime(item["last_sweep_at"]),
         )
 

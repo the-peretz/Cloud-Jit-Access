@@ -76,16 +76,22 @@ from tests.github_jit.test_grant import (
     REPO_NAME as _REPO,
 )
 from tests.github_jit.test_grant import (
+    INTENT_ID,
+    REPO_NAME,
     FakeLambda,
     RouteOpener,
+    _baseline_absent,
     _collaborators_page,
+    _direct_edge,
     _happy_routes,
+    _json,
     _put_route,
     _repo_payload,
     _repo_route,
     _Response,
     _run,
     _saml_page,
+    grant_id_for,
     harness,  # noqa: F401 -- a pytest fixture, used by injection
 )
 
@@ -4581,3 +4587,87 @@ def test_the_handler_builds_a_store_that_reads_team_requests(pending_env, monkey
     store = app_github_reconcile._build_pending_clients()["authority_store"]  # noqa: SLF001
 
     assert store.read_intent_for_action("t1").intent.entitlement_key() == key
+
+
+# ---------------------------------------------------------------------------
+# A RESERVATION WHOSE GRANT WILL NEVER LAND LEAVES THE DUE INDEX
+# ---------------------------------------------------------------------------
+
+_PAST_GRANT_DEADLINE = NOW + timedelta(hours=4, minutes=5)
+
+
+def _refused_at_the_write(harness, kind):  # noqa: F811
+    harness.publish_snapshots()
+    if kind == "rejected":
+        opener = RouteOpener(
+            {_repo_route(): _repo_payload(), _put_route(): _json(422, {"message": "Validation Failed"})},
+            graphql=[_saml_page(), _baseline_absent(), _baseline_absent()],
+        )
+    else:
+        opener = RouteOpener(
+            {_repo_route(): _repo_payload()},
+            graphql=[_saml_page(), _baseline_absent(), _collaborators_page([_direct_edge("admin")])],
+        )
+    _run(harness, opener)
+    assert _put_route() in opener.calls if kind == "rejected" else _put_route() not in opener.calls
+    return harness.intent().entitlement_key()
+
+
+@pytest.mark.parametrize("kind", ["rejected", "drifted"])
+def test_a_refused_grants_reservation_stops_counting_once_it_falls_due(harness, kind):  # noqa: F811
+    key = _refused_at_the_write(harness, kind)
+    reservation = f"SCHEDULE#{grant_id_for(INTENT_ID)}"
+    assert "due_at" in harness.item(key, reservation)
+
+    (first, _) = _sweep(harness.entitlements, now=_PAST_GRANT_DEADLINE)
+    (second, alerts) = _sweep(harness.entitlements, now=_PAST_GRANT_DEADLINE + timedelta(minutes=5))
+
+    assert (first.errors, first.enqueued) == (0, 0)
+    assert (second.errors, second.enqueued, alerts) == (0, 0, [])
+    row = harness.item(key, reservation)
+    assert not {"due_shard", "due_at", "due_kind"} & row.keys()
+    assert row["grant_id"] == grant_id_for(INTENT_ID), "the record of the reservation stays"
+
+
+def test_a_refused_requests_reservation_is_released_while_a_retry_is_active(harness):  # noqa: F811
+    """Four hours refused, then eight hours granted on the same entitlement."""
+    key = _refused_at_the_write(harness, "rejected")
+    retry = harness.authorize(harness.intent(intent_id="intent-2", duration_hours=8))
+    opener = RouteOpener(
+        {
+            _repo_route(): [_repo_payload(), _repo_payload()],
+            _put_route(): _json(204, {}),
+            f"GET /repos/{_ORG}/{REPO_NAME}/collaborators/{_LOGIN}/permission": _json(
+                200, {"permission": "write", "role_name": "write"}
+            ),
+        },
+        # The baseline is already stored, so there is no capture read.
+        graphql=[_saml_page(), _baseline_absent(), _collaborators_page([_direct_edge("write")])],
+    )
+    assert _run(harness, opener, token=retry).outcome == "active"
+    assert harness.entitlements.read_operation_for_action(key).state is OperationLifecycleState.ACTIVE
+
+    (result, alerts) = _sweep(harness.entitlements, now=_PAST_GRANT_DEADLINE)
+
+    assert (result.errors, result.enqueued, alerts) == (0, 0, [])
+    assert "due_at" not in harness.item(key, f"SCHEDULE#{grant_id_for(INTENT_ID)}")
+    assert "due_at" in harness.item(key, f"GRANT#{grant_id_for('intent-2')}")
+
+
+def test_a_reservation_beside_an_unresolved_call_stays_due(harness):  # noqa: F811
+    harness.publish_snapshots()
+    opener = RouteOpener(
+        {
+            _repo_route(): _repo_payload(),
+            _put_route(): _json(201, {"id": 7}),
+            f"DELETE /repos/{_ORG}/{REPO_NAME}/invitations/7": (204, b""),
+        },
+        graphql=[_saml_page(), _baseline_absent(), _baseline_absent()],
+    )
+    assert _run(harness, opener).reason == "invitation_created"
+    key = harness.intent().entitlement_key()
+
+    (result, _) = _sweep(harness.entitlements, now=_PAST_GRANT_DEADLINE)
+
+    assert result.errors >= 1
+    assert "due_at" in harness.item(key, f"SCHEDULE#{grant_id_for(INTENT_ID)}")

@@ -207,9 +207,9 @@ def test_build_approval_blocks_bounds_expanding_dynamic_fields_without_partial_e
     blocks = build_approval_blocks(req, account_name=long_controls)
     fields = blocks[1]["fields"]
 
-    assert len(fields) == 5
+    assert len(fields) == 6
     assert all(len(field["text"]) <= 2000 for field in fields)
-    assert all("…" in field["text"] for field in fields)
+    assert all("…" in field["text"] for field in fields[:5])
     for field in fields:
         _assert_entities_are_complete(field["text"])
 
