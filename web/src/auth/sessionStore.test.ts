@@ -388,6 +388,20 @@ describe("attempt markers and generations", () => {
     expect(after.gen).not.toBe(record.gen);
   });
 
+  it("leaves the idle deadline where it was when it commits a rotation", () => {
+    installStorage();
+    saveSession("mrt_1");
+    const record = readSession()!;
+    const attemptId = beginAttempt(record)!;
+
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.now() + 30 * 60 * 1000);
+    expect(commitAttempt({ gen: record.gen, id: attemptId }, "mrt_2")).toBe(true);
+    vi.useRealTimers();
+
+    expect(readSession()!.expiresAt).toBe(record.expiresAt);
+  });
+
   it("refuses a commit once a newer sign-in has replaced the generation", () => {
     const { store } = installStorage();
     saveSession("mrt_1");

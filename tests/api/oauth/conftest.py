@@ -9,12 +9,14 @@ def oauth_tables(monkeypatch):
     monkeypatch.setenv("OAUTH_CLIENTS_TABLE", "CloudAccess-OauthClients")
     monkeypatch.setenv("OAUTH_FLOWS_TABLE", "CloudAccess-OauthFlows")
     monkeypatch.setenv("OAUTH_TOKENS_TABLE", "CloudAccess-OauthTokens")
+    monkeypatch.setenv("TOKEN_FAMILY_TOMBSTONES_TABLE", "CloudAccess-TokenFamilyTombstones")
     with mock_aws():
         resource = boto3.resource("dynamodb", region_name="us-east-1")
         for name, key in (
             ("CloudAccess-OauthClients", "client_id"),
             ("CloudAccess-OauthFlows", "flow_id"),
             ("CloudAccess-OauthTokens", "token_id"),
+            ("CloudAccess-TokenFamilyTombstones", "family_id"),
         ):
             resource.create_table(
                 TableName=name,

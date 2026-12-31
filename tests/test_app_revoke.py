@@ -6,7 +6,7 @@ import pytest
 from src.models.request import AccessRequest
 
 
-def _make_request(request_id="req-123", permission="AdminPermissions", cloud_provider="tencent"):
+def _make_request(request_id="req-123", permission="AdminPermissions", cloud_provider="tencent", status="approved"):
     return AccessRequest(
         request_id=request_id,
         user_email="user@example.com",
@@ -15,7 +15,7 @@ def _make_request(request_id="req-123", permission="AdminPermissions", cloud_pro
         cloud_provider=cloud_provider,
         permission=permission,
         justification="testing",
-        status="approved",
+        status=status,
         created_at=datetime.now(timezone.utc).isoformat(),
     )
 
@@ -820,7 +820,7 @@ def test_revoke_handler_dispatches_agent_confirmation_timeout(mock_get_request, 
     which never binds either name at module scope."""
     import src.app_revoke as revoke_module
 
-    request = _make_request(request_id="agent-1")
+    request = _make_request(request_id="agent-1", status="owner_confirmation_timeout")
     mock_get_request.return_value = request
     mock_timeout.return_value = True
 
@@ -843,7 +843,7 @@ def test_agent_confirmation_timeout_skips_rerender_when_the_owner_click_already_
     overwrite their genuine approved/denied outcome with a wrong render."""
     import src.app_revoke as revoke_module
 
-    mock_get_request.return_value = _make_request(request_id="agent-1")
+    mock_get_request.return_value = _make_request(request_id="agent-1", status="approved")
     mock_timeout.return_value = False
 
     event = {"action": "agent_confirmation_timeout", "request_id": "agent-1"}
@@ -852,6 +852,25 @@ def test_agent_confirmation_timeout_skips_rerender_when_the_owner_click_already_
     mock_timeout.assert_called_once_with("agent-1")
     mock_render.assert_not_called()
     assert result["statusCode"] == 200
+
+
+@patch("src.handlers.agent_confirmation.render_owner_confirmation_timeout")
+@patch("src.core.agent_grants.timeout_owner_confirmation")
+@patch("src.app_revoke.get_access_request")
+def test_agent_confirmation_timeout_rerenders_when_a_status_read_closed_the_window_first(
+    mock_get_request, mock_timeout, mock_render
+):
+    """The row is already timed out, so this call changes nothing, but the message still has its buttons."""
+    import src.app_revoke as revoke_module
+
+    request = _make_request(request_id="agent-1", status="owner_confirmation_timeout")
+    mock_get_request.return_value = request
+    mock_timeout.return_value = False
+
+    revoke_module.lambda_handler({"action": "agent_confirmation_timeout", "request_id": "agent-1"}, {})
+
+    mock_render.assert_called_once_with(request)
+    mock_get_request.assert_called_once_with("agent-1", consistent=True)
 
 
 @patch("src.app_revoke.sync_slack_users")

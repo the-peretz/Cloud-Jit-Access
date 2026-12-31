@@ -58,6 +58,13 @@ def registered_client():
         yield mock
 
 
+@pytest.fixture(autouse=True)
+def not_closed():
+    """Nothing is closed by offboarding; tests/api/oauth/test_oauth_offboarding.py covers that."""
+    with patch("src.api.routers.oauth.sign_in_closed", return_value=False):
+        yield
+
+
 @pytest.fixture
 def consumed():
     with patch("src.api.routers.oauth.consume_flow_code", return_value=dict(FLOW)) as m:

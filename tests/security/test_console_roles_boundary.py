@@ -571,6 +571,21 @@ def test_a_preflight_is_forwarded_anonymously_whatever_credential_it_carries(aut
     assert "authorization" not in {k.lower() for k in forwarded[0]["headers"]}
 
 
+@pytest.mark.parametrize("authorization", [None, "Bearer mat_abc_def", "Bearer cab_abc", "Bearer scim_abc"])
+@pytest.mark.parametrize("path", ["/v1/identity", "/v1/identity/", "/v1/identity/directory", "/v1/identity/test"])
+def test_an_identity_preflight_is_forwarded_anonymously(path, authorization):
+    forwarded = []
+    with (
+        patch.object(boundary, "_forward_web", side_effect=lambda e: forwarded.append(e) or {"statusCode": 204}),
+        patch("src.security.web_ingress.authenticate_human", side_effect=AssertionError("authenticated a preflight")),
+        patch("src.security.identity_console.handle", side_effect=AssertionError("served a preflight")),
+    ):
+        response = boundary.handle_web_request(_preflight(path=path, authorization=authorization))
+    assert response == {"statusCode": 204} and len(forwarded) == 1
+    assert web_ingress.WEB_ASSERTION_HEADER not in {k.lower() for k in forwarded[0]["headers"]}
+    assert "authorization" not in {k.lower() for k in forwarded[0]["headers"]}
+
+
 @pytest.mark.parametrize("path", ["/v1/console-roles/x", "/v1/console-roles-evil"])
 def test_preflight_exact_path_rule_other_paths_take_the_normal_route(path):
     # Not captured by the console-roles branch: they reach the ordinary classifier/forward.

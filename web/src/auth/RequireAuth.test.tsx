@@ -7,7 +7,7 @@ import { ThemeProvider } from "../theme/ThemeProvider";
 function withAuth(value: Partial<AuthContextValue>, children: React.ReactNode) {
   const full: AuthContextValue = {
     status: "unauthenticated", accessToken: null, error: null,
-    signIn: vi.fn(), signOut: vi.fn(), completeSignIn: vi.fn().mockResolvedValue({ ok: true, returnTo: "/" }), ...value,
+    signIn: vi.fn(), signOut: vi.fn(), endIfSessionGone: () => false, completeSignIn: vi.fn().mockResolvedValue({ ok: true, returnTo: "/" }), ...value,
   };
   // The children must go THROUGH the guard — rendering them directly into the
   // provider would make "renders children when authenticated" pass vacuously

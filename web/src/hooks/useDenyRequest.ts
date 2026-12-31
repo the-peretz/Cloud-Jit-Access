@@ -11,7 +11,7 @@ export interface DenyRequestVars {
 
 /**
  * `POST /v1/requests/{id}/deny`. No optimistic update. On success, invalidate
- * `["requests"]`, `["grants"]`, and `["audit"]` — same set as approve, since
+ * `["request", id]`, `["requests"]`, `["grants"]`, and `["audit"]` — same set as approve, since
  * a deny is the other resolution of the same pending request.
  */
 export function useDenyRequest() {
@@ -20,8 +20,9 @@ export function useDenyRequest() {
 
   return useMutation<MutationResult, Error, DenyRequestVars>({
     mutationFn: (vars) => api.denyRequest(vars.requestId, vars.reason),
-    onSuccess: () =>
+    onSuccess: (_data, vars) =>
       Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["request", vars.requestId] }),
         queryClient.invalidateQueries({ queryKey: ["requests"] }),
         queryClient.invalidateQueries({ queryKey: ["grants"] }),
         queryClient.invalidateQueries({ queryKey: ["audit"] }),

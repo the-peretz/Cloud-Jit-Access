@@ -61,6 +61,86 @@ def origin_verify_mode() -> str:
     return mode if mode in _MODES else "off"
 
 
+def _configured_secret() -> str:
+    secret = os.environ.get(ORIGIN_VERIFY_SECRET_ENV, "")
+    return secret.strip() if isinstance(secret, str) else ""
+
+
+def _matches(presented: str, secret: str) -> bool:
+    # ASGI/Starlette decodes header bytes as latin-1 (RFC 7230's own
+    # historical wire encoding), so an attacker byte in 0x80-0xFF survives
+    # here as a non-ASCII str. hmac.compare_digest raises TypeError on
+    # non-ASCII str operands -- comparing as utf-8/surrogateescape-encoded
+    # bytes instead accepts any header value without ever raising, so a
+    # crafted header degrades to "wrong secret", not an unhandled 500.
+    #
+    # secret ALSO needs "surrogateescape", not plain "utf-8" (fix-wave
+    # finding, IMPORTANT): os.environ decodes POSIX env bytes with
+    # surrogateescape (PEP 383), so a secret containing a byte that isn't
+    # valid UTF-8 comes back as a str with a lone surrogate codepoint.
+    # Plain .encode("utf-8") raises UnicodeEncodeError on that surrogate
+    # -- an unhandled 500 in enforce mode, the exact failure mode this
+    # module's docstring says a misconfigured secret must never cause.
+    # Mirroring the presented side's error handler makes both encodes
+    # total functions of their inputs.
+    return bool(presented) and hmac.compare_digest(
+        presented.encode("utf-8", "surrogateescape"),
+        secret.encode("utf-8", "surrogateescape"),
+    )
+
+
+def arrived_through_edge(presented: str) -> bool:
+    """True only when a secret is configured and ``presented`` equals it.
+
+    Independent of the mode: it answers where a request came from, not whether
+    to refuse it.
+    """
+    secret = _configured_secret()
+    return bool(secret) and _matches(presented, secret)
+
+
+def origin_allowed(presented: str, path: str) -> bool:
+    """Apply the configured mode to one request. False only in enforce mode."""
+    mode = origin_verify_mode()
+    if mode == "off":
+        return True
+
+    secret = _configured_secret()
+    if not secret:
+        logger.error(
+            "origin_verify.misconfigured mode=%s path=%s -- failing OPEN",
+            mode,
+            path,
+        )
+        return True
+
+    if _matches(presented, secret):
+        return True
+
+    if mode == "log":
+        logger.warning(
+            "origin_verify.absent_or_wrong mode=log path=%s header_present=%s",
+            path,
+            bool(presented),
+        )
+        return True
+
+    logger.warning(
+        "origin_verify.rejected mode=enforce path=%s header_present=%s",
+        path,
+        bool(presented),
+    )
+    return False
+
+
+def rejection_body(request_id: str) -> dict:
+    return error_body(
+        "origin_verification_failed",
+        "This request did not arrive through the expected edge.",
+        request_id,
+    )
+
+
 class OriginVerifyMiddleware(BaseHTTPMiddleware):
     """Registered LAST in create_app() so it is OUTERMOST (src/api/app.py's own
     comment on add_middleware/build_middleware_stack ordering): a forged request
@@ -68,63 +148,7 @@ class OriginVerifyMiddleware(BaseHTTPMiddleware):
     """
 
     async def dispatch(self, request, call_next):
-        mode = origin_verify_mode()
-        if mode == "off":
+        if origin_allowed(request.headers.get(ORIGIN_VERIFY_HEADER, ""), request.url.path):
             return await call_next(request)
-
-        secret = os.environ.get(ORIGIN_VERIFY_SECRET_ENV, "")
-        secret = secret.strip() if isinstance(secret, str) else ""
-        if not secret:
-            logger.error(
-                "origin_verify.misconfigured mode=%s path=%s -- failing OPEN",
-                mode,
-                request.url.path,
-            )
-            return await call_next(request)
-
-        presented = request.headers.get(ORIGIN_VERIFY_HEADER, "")
-        # ASGI/Starlette decodes header bytes as latin-1 (RFC 7230's own
-        # historical wire encoding), so an attacker byte in 0x80-0xFF survives
-        # here as a non-ASCII str. hmac.compare_digest raises TypeError on
-        # non-ASCII str operands -- comparing as utf-8/surrogateescape-encoded
-        # bytes instead accepts any header value without ever raising, so a
-        # crafted header degrades to "wrong secret", not an unhandled 500.
-        #
-        # secret ALSO needs "surrogateescape", not plain "utf-8" (fix-wave
-        # finding, IMPORTANT): os.environ decodes POSIX env bytes with
-        # surrogateescape (PEP 383), so a secret containing a byte that isn't
-        # valid UTF-8 comes back as a str with a lone surrogate codepoint.
-        # Plain .encode("utf-8") raises UnicodeEncodeError on that surrogate
-        # -- an unhandled 500 in enforce mode, the exact failure mode this
-        # module's docstring says a misconfigured secret must never cause.
-        # Mirroring the presented side's error handler makes both encodes
-        # total functions of their inputs.
-        ok = bool(presented) and hmac.compare_digest(
-            presented.encode("utf-8", "surrogateescape"),
-            secret.encode("utf-8", "surrogateescape"),
-        )
-        if ok:
-            return await call_next(request)
-
-        if mode == "log":
-            logger.warning(
-                "origin_verify.absent_or_wrong mode=log path=%s header_present=%s",
-                request.url.path,
-                bool(presented),
-            )
-            return await call_next(request)
-
-        logger.warning(
-            "origin_verify.rejected mode=enforce path=%s header_present=%s",
-            request.url.path,
-            bool(presented),
-        )
         request_id = getattr(request.state, "request_id", "unknown")
-        return JSONResponse(
-            status_code=403,
-            content=error_body(
-                "origin_verification_failed",
-                "This request did not arrive through the expected edge.",
-                request_id,
-            ),
-        )
+        return JSONResponse(status_code=403, content=rejection_body(request_id))

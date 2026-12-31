@@ -90,6 +90,8 @@ def engine():
 @pytest.fixture
 def sweep(monkeypatch):
     with (
+        # The worker asks who else had the current address; there is no directory table here.
+        patch("src.core.scim_store.list_user_records", return_value=[]),
         patch.object(scim_deprovision, "revoke_oauth_tokens_for_email", return_value=0),
         patch.object(scim_deprovision, "_tombstone_token_families_for_email", return_value=0),
         patch.object(scim_deprovision, "enqueue_github_jit_cleanup", return_value=0),

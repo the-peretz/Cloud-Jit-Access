@@ -231,6 +231,10 @@ def test_api_policy_writes_are_enumerated_and_nothing_more():
     # is deleted, and a denylist would miss a table added to dynamodb.tf later.
     delete_targets = set()
     for statement in _statements_granting(api_policy, "dynamodb:DeleteItem"):
+        # The request table is reachable for DeleteItem only under the slot-key
+        # condition (test_the_api_role_may_delete_only_confirmation_slot_rows).
+        if '"dynamodb:LeadingKeys" = ["agent-slot#*"]' in statement:
+            continue
         delete_targets.update(re.findall(r"aws_dynamodb_table\.(\w+)\.arn", statement))
     # BLOCKER 1 (WRITE SIDE): role_policies removed. The ruleset's authoring
     # moved to the trusted boundary, and the boundary's own grant is PutItem
@@ -1343,6 +1347,22 @@ def test_the_legacy_admin_write_grants_are_stage_gated_and_disappear_at_stage_2(
         "is migrating -- anything more is a widening smuggled in behind a rollout "
         f"flag, got: {sorted(targets)}"
     )
+
+
+def test_the_api_role_may_delete_only_confirmation_slot_rows():
+    """The api function releases owner-confirmation slots (dynamo.release_agent_dm_slot), which live
+    in the request table. The grant must not reach any request row.
+    """
+    iam_tf = (TERRAFORM_DIR / "iam.tf").read_text()
+    block = iam_tf.split('resource "aws_iam_role_policy" "api_agent_slot_release"', 1)[1].split("\nresource ", 1)[0]
+    flat = "".join(block.split())
+
+    assert "role=aws_iam_role.api_role.id" in flat
+    assert flat.count('Effect="Allow"') == 1
+    assert 'Action=["dynamodb:DeleteItem"]' in flat
+    assert "Resource=aws_dynamodb_table.access_requests.arn" in flat
+    assert '"ForAllValues:StringLike"={"dynamodb:LeadingKeys"=["agent-slot#*"]}' in flat
+    assert '"Null"={"dynamodb:LeadingKeys"="false"}' in flat
 
 
 def test_the_default_stage_is_pre_cutover():

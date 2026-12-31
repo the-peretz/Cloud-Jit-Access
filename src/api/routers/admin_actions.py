@@ -88,6 +88,12 @@ class AdminActionResponse(BaseModel):
     status: str
 
 
+class RevokeResponse(AdminActionResponse):
+    # Agent sessions only: credentials already issued keep working until they expire.
+    issued_credentials_expire_at: str | None = None
+    issued_credentials_unreadable: bool = False
+
+
 def _audit_failure(
     action: str, principal, request_id: str, exc: CoreError, source: str, details: dict | None = None
 ) -> None:
@@ -121,6 +127,9 @@ def post_approve(
 ):
     principal = approver.principal
     source = source_for(principal)
+    # A console-role holder, or anyone acting through a registered client (the MCP
+    # approve tool refuses the same), may not approve their own request.
+    own_request_refused = approver.via_role or source == "mcp"
     # approver_id=principal.email is UNCHANGED here -- it is the STORED
     # approver identity on the request record and the Slack-visible approver
     # rendered by core/presenters, not an audit-only field. The audit-actor
@@ -141,7 +150,7 @@ def post_approve(
             actor_type=principal.actor_type,
             actor=audit_actor,
             presenter=stored_copies_presenter(client),
-            forbid_self_approval_by=principal.email if approver.via_role else None,
+            forbid_self_approval_by=principal.email if own_request_refused else None,
         )
     except CoreError as exc:
         _audit_failure("request.approve_failed", principal, request_id, exc, source)
@@ -189,7 +198,8 @@ def post_deny(
 
 @router.post(
     "/v1/grants/{request_id}/revoke",
-    response_model=AdminActionResponse,
+    response_model=RevokeResponse,
+    response_model_exclude_defaults=True,
     summary="Revoke an active grant",
 )
 def post_revoke(
@@ -245,4 +255,9 @@ def post_revoke(
         return AdminActionResponse(request_id=request.request_id, status="revoke_queued")
 
     # grant.revoked is emitted inside core.grants.revoke, NOT here.
-    return AdminActionResponse(request_id=request.request_id, status=request.status)
+    return RevokeResponse(
+        request_id=request.request_id,
+        status=request.status,
+        issued_credentials_expire_at=request.issued_credentials_expire_at,
+        issued_credentials_unreadable=request.issued_credentials_unreadable,
+    )

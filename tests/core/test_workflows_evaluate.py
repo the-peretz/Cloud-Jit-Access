@@ -594,3 +594,10 @@ def test_invalid_guardrails_force_manual_review(monkeypatch, config):
 
     monkeypatch.setenv("RISK_APPROVALS", config)
     assert risk.requires_manual_review("ReadOnly", "123456789012", 1)
+
+
+@pytest.mark.parametrize("duration_hours", [1.5, "1", True, 0, -1, 721])
+def test_an_unusable_duration_override_makes_the_rule_inert(duration_hours):
+    workflows = [_wf({"providers_in": ["aws"]}, action={"auto_approve": True, "duration_hours": duration_hours})]
+
+    assert evaluate(workflows, _ctx()) is None

@@ -503,6 +503,63 @@ describe("WorkflowDialog", () => {
       expect(screen.queryByText(/this rule will match most requests/i)).not.toBeInTheDocument();
     });
 
+    it("withdraws the confirm on any edit and saves only what is then shown", async () => {
+      const { onSubmit } = setup();
+      const user = userEvent.setup();
+      await user.type(screen.getByLabelText(/name/i), "Edited after asking");
+      await user.click(screen.getByRole("button", { name: /add condition/i }));
+      await user.selectOptions(screen.getByLabelText(/condition type/i), "requested_duration_lte");
+      await user.type(screen.getByLabelText(/maximum requested duration/i), "4");
+
+      const ask = async () => {
+        await user.click(screen.getByRole("button", { name: /save workflow/i }));
+        await screen.findByText(/this rule will match most requests/i);
+      };
+      const expectWithdrawn = () => {
+        expect(screen.queryByRole("button", { name: /continue/i })).not.toBeInTheDocument();
+        expect(screen.queryByText(/this rule will match most requests/i)).not.toBeInTheDocument();
+      };
+
+      await ask();
+      await user.type(screen.getByLabelText(/maximum requested duration/i), "8");
+      expectWithdrawn();
+
+      await ask();
+      await user.click(screen.getByRole("radio", { name: /change duration/i }));
+      expectWithdrawn();
+      await user.type(screen.getByLabelText("Duration (hours)"), "2");
+
+      await ask();
+      await user.type(screen.getByLabelText("Duration (hours)"), "4");
+      expectWithdrawn();
+      expect(onSubmit).not.toHaveBeenCalled();
+
+      await ask();
+      await user.click(screen.getByRole("button", { name: /continue/i }));
+      await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+      expect(onSubmit.mock.calls[0]![0]).toMatchObject({
+        conditions: { requested_duration_lte: 48 },
+        action: { auto_approve: true, duration_hours: 24 },
+      });
+    });
+
+    it("checks the form again on Continue", async () => {
+      const { onSubmit } = setup();
+      const user = userEvent.setup();
+      await user.type(screen.getByLabelText(/name/i), "Renamed after asking");
+      await user.click(screen.getByRole("button", { name: /add condition/i }));
+      await user.selectOptions(screen.getByLabelText(/condition type/i), "providers_not_in");
+      await user.selectOptions(screen.getByLabelText(/not providers/i), "aws");
+      await user.click(screen.getByRole("button", { name: /save workflow/i }));
+      await screen.findByText(/this rule will match most requests/i);
+
+      await user.clear(screen.getByLabelText(/name/i));
+      await user.click(screen.getByRole("button", { name: /continue/i }));
+
+      expect(await screen.findByText(/name this rule/i)).toBeInTheDocument();
+      expect(onSubmit).not.toHaveBeenCalled();
+    });
+
     it("cancelling the confirm does not submit", async () => {
       const { onSubmit } = setup();
       const user = userEvent.setup();
@@ -631,5 +688,91 @@ describe("WorkflowDialog account condition search", () => {
     const secondSelect = screen.getByLabelText(/^not accounts$/i);
     expect(optionLabels(firstSelect)).toEqual(["security-prod (200000000002)"]);
     expect(optionLabels(secondSelect)).toHaveLength(3); // untouched
+  });
+});
+
+describe("WorkflowDialog saves exactly what it shows", () => {
+  async function addCondition(user: ReturnType<typeof userEvent.setup>, type: string) {
+    await user.click(screen.getByRole("button", { name: /add condition/i }));
+    await user.selectOptions(screen.getAllByLabelText(/condition type/i).at(-1)!, type);
+  }
+
+  async function save(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByRole("button", { name: /save workflow/i }));
+  }
+
+  it("refuses a second row of the same condition type", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = setup();
+    await user.type(screen.getByLabelText(/^name$/i), "two rows");
+    await addProviderCondition(user, "aws");
+    await addProviderCondition(user, "tencent");
+    await save(user);
+
+    expect(screen.getByRole("alert")).toHaveTextContent(/condition 2 \(provider is one of\).*already used/i);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["account_ids_not_in", "", /condition 2 \(account is not one of\): choose at least one value/i],
+    ["requested_duration_lte", "", /condition 2 \(requested duration is at most\): enter a number/i],
+    ["requested_duration_lte", "1.5", /condition 2 .*whole number/i],
+    ["requested_duration_gte", "0", /condition 2 .*at least 1/i],
+    ["requested_duration_gte", "-2", /condition 2 .*at least 1/i],
+  ])("refuses a %s row with value '%s'", async (type, value, message) => {
+    const user = userEvent.setup();
+    const { onSubmit } = setup();
+    await user.type(screen.getByLabelText(/^name$/i), "bad row");
+    await addProviderCondition(user);
+    await addCondition(user, type);
+    if (value) await user.type(screen.getByLabelText(/requested duration \(hours\)/i), value);
+    await save(user);
+
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  const STORED: Workflow = {
+    ...EDIT_WORKFLOW,
+    conditions: {
+      requester_group_ids: ["33333333-3333-4333-8333-333333333333"],
+      providers_in: ["aws"],
+      providers_not_in: ["retired-provider"],
+      account_ids_in: ["200000000001"],
+      account_ids_not_in: ["999999999999"],
+      permissions_in: ["NoLongerOffered"],
+      requested_duration_gte: 1,
+      requested_duration_lte: 8,
+    },
+  };
+
+  it("sends a loaded workflow back unchanged, including unlisted values", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = setup({ workflow: STORED });
+    await save(user);
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0]).toEqual({
+      name: STORED.name,
+      description: STORED.description,
+      enabled: STORED.enabled,
+      priority: STORED.priority,
+      conditions: STORED.conditions,
+      action: STORED.action,
+    });
+  });
+
+  it("keeps an unlisted account when the list is edited", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = setup({
+      workflow: { ...EDIT_WORKFLOW, conditions: { account_ids_not_in: ["999999999999"], permissions_in: ["ReadOnly"] } },
+    });
+    const list = screen.getByLabelText("Not accounts");
+    expect(within(list).getByRole("option", { name: /999999999999 \(not currently listed\)/ })).toBeInTheDocument();
+    await user.selectOptions(list, "200000000001");
+    await save(user);
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0].conditions.account_ids_not_in.sort()).toEqual(["200000000001", "999999999999"]);
   });
 });

@@ -2,7 +2,7 @@ import uuid
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Optional
+from typing import ClassVar, Optional
 
 
 def _optional_int(value) -> Optional[int]:
@@ -27,7 +27,15 @@ def _optional_int(value) -> Optional[int]:
         if not value.is_finite() or value != value.to_integral_value():
             return None
         return int(value)
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        return int(value)
     return None
+
+
+def chosen_duration_hours(request: "AccessRequest") -> Optional[int]:
+    """The shortest time asked for or approved on the request, or None when neither was chosen."""
+    values = (_optional_int(request.requested_duration_hours), _optional_int(request.approved_duration_hours))
+    return min((hours for hours in values if hours is not None and hours >= 1), default=None)
 
 
 @dataclass
@@ -55,6 +63,9 @@ class AccessRequest:
     # for every non-sandbox request.
     sandbox_lease_id: Optional[str] = None
     grant_started_at: Optional[str] = None
+    # When the current approval attempt began. A reclaim keeps ``grant_started_at`` (the expiry anchor) but
+    # restamps this; the offboarding check compares against it.
+    approval_started_at: Optional[str] = None
     # A queued retire/revoke met this row while its grant was still being made (core.sandbox.retire,
     # ruling R5-12). The intent is recorded here so convergence can finish it once the row settles; cleared
     # by every terminal revocation write. ``retire_enqueue_alerted_at`` makes the "could not queue the
@@ -239,6 +250,11 @@ class AccessRequest:
             self_submitted=self_submitted,
         )
 
+    # Set in memory by core.grants.revoke_now on an agent session it revoked, for the caller's answer. ClassVar, so
+    # neither is a field: never stored or hydrated.
+    issued_credentials_expire_at: ClassVar[Optional[str]] = None
+    issued_credentials_unreadable: ClassVar[bool] = False
+
     def to_item(self) -> dict:
         return {k: v for k, v in asdict(self).items() if v is not None}
 
@@ -265,6 +281,7 @@ class AccessRequest:
             provider_permission_id=item.get("provider_permission_id"),
             sandbox_lease_id=item.get("sandbox_lease_id"),
             grant_started_at=item.get("grant_started_at"),
+            approval_started_at=item.get("approval_started_at"),
             retire_requested_at=item.get("retire_requested_at"),
             retire_requested_by=item.get("retire_requested_by"),
             retire_actor_type=item.get("retire_actor_type"),

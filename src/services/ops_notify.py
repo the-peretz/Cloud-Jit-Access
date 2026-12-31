@@ -217,6 +217,10 @@ OPERATOR_MESSAGES = {
         "Automated de-provisioning could not revoke every cloud grant for a "
         "user removed in the identity provider. Operator action is required."
     ),
+    "final_write_unavailable": (
+        "A cloud access assignment could not be recorded because the database kept refusing the write. "
+        "The access may be live. Operator action is required."
+    ),
     # Issue #46. src/app_revoke.py's scheduled expiry posts this when the
     # provider delete is declined or raises: the row stays `approved` past its
     # expiry; retries are bounded when revoke.expiry_retry is on. The channel line names no request, user
@@ -479,3 +483,15 @@ def notify_operators_delivery(
     message = _canned_message(reason, lane_names)
     admin_message = detail.strip() if isinstance(detail, str) and detail.strip() else None
     return _deliver_ops(client, message, admin_text=admin_message)
+
+
+def alert_unrecorded_grant(client, request_id: str) -> None:
+    """A final grant write gave up: the access may be live while the row does not say so. Never raises."""
+    try:
+        notify_operators(
+            client,
+            reason="final_write_unavailable",
+            detail=f"Request {request_id} could not be recorded as granted. The access may be live: check it.",
+        )
+    except Exception as error:
+        logger.error("Could not alert operators (exception_class=%s)", type(error).__name__)

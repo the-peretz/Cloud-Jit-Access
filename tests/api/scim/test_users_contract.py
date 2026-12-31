@@ -7,7 +7,7 @@ notably the deactivation PatchOp -- BOTH observed shapes are tested, because
 betting on one would be a guess dressed as a contract.
 """
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from src.security.directory_ingress import create_scim_app as create_app
 
 SCIM_RECORD = {"token_id": "aaaabbbbccccdddd", "revoked": False}
+PATCH_OP_URN = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
 AUTH = {"Authorization": "Bearer scim_aaaabbbbccccdddd_secret"}
 USER_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:User"
 ERROR_SCHEMA = "urn:ietf:params:scim:api:messages:2.0:Error"
@@ -410,7 +411,7 @@ class TestPutAndDelete:
         from src.api.scim import store
 
         scim_id = client.post("/scim/v2/Users", json=JUMPCLOUD_CREATE_USER, headers=AUTH).json()["id"]
-        store.set_user_group_ids(scim_id, ["g-1", "g-2"])
+        store.set_user_group_ids(scim_id, ["g-1", "g-2"], expected=[])
         client.put(f"/scim/v2/Users/{scim_id}", json=dict(JUMPCLOUD_CREATE_USER, displayName="Dana L."), headers=AUTH)
         assert store.get_user(scim_id)["group_ids"] == ["g-1", "g-2"]
 
@@ -520,8 +521,9 @@ class TestApiKeyOffboardingHook:
         with self._enqueue(order):
             assert client.put(f"/scim/v2/Users/{scim_id}", json=body, headers=AUTH).status_code == 200
         assert sorted(c[0][0] for c in calls) == ["dana.new@acme.example", "dana@acme.example"]
-        assert all(c[1] == {"reason": "deactivated"} for c in calls)
-        assert order.count("enqueue") == 1
+        assert all(c[1]["reason"] == "deactivated" for c in calls)
+        # One run ends the old address's sessions, one offboards.
+        assert order.count("enqueue") == 2
 
     def test_put_deactivation_with_unchanged_email_calls_the_hook_once(self, client):
         scim_id = self._create(client)
@@ -709,3 +711,130 @@ class TestWireLogging:
 
         records = [r for r in caplog.records if r.name == "src.api.scim.wirelog"]
         assert records == []
+
+
+class TestApiKeysUnderEarlierAddresses:
+    def test_deactivation_after_a_rename_covers_the_old_address(self, client):
+        scim_id = client.post("/scim/v2/Users", json=JUMPCLOUD_CREATE_USER, headers=AUTH).json()["id"]
+        hook = Mock()
+        client.app.state.offboard_api_keys = hook
+        renamed = {
+            **JUMPCLOUD_CREATE_USER,
+            "userName": "dana.new@acme.example",
+            "emails": [{"value": "dana.new@acme.example", "primary": True}],
+        }
+        with patch("src.api.scim.routers.users.enqueue_scim_deprovision"):
+            client.put(f"/scim/v2/Users/{scim_id}", json=renamed, headers=AUTH)
+            assert hook.call_count == 0
+            client.put(f"/scim/v2/Users/{scim_id}", json={**renamed, "active": False}, headers=AUTH)
+
+        assert sorted(call.args[0] for call in hook.call_args_list) == ["dana.new@acme.example", "dana@acme.example"]
+
+
+class TestPatchAppliesProfileAttributes:
+    def _create(self, client):
+        return client.post("/scim/v2/Users", json=JUMPCLOUD_CREATE_USER, headers=AUTH).json()["id"]
+
+    def _patch(self, client, scim_id, *operations):
+        body = {"schemas": [PATCH_OP_URN], "Operations": list(operations)}
+        with patch("src.api.scim.routers.users.enqueue_scim_deprovision") as enqueue:
+            response = client.patch(f"/scim/v2/Users/{scim_id}", json=body, headers=AUTH)
+        return response, enqueue
+
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            {"op": "Replace", "path": 'emails[type eq "work"].value', "value": "Dana.New@acme.example"},
+            {"op": "replace", "path": "userName", "value": "dana.new@acme.example"},
+            {"op": "replace", "value": {"emails": [{"value": "dana.new@acme.example", "primary": "True"}]}},
+            {"op": "add", "value": {'emails[type eq "work"].value': "dana.new@acme.example"}},
+            {
+                "op": "replace",
+                "path": "urn:ietf:params:scim:schemas:core:2.0:User:userName",
+                "value": "dana.new@acme.example",
+            },
+        ],
+    )
+    def test_a_new_address_is_stored(self, client, operation):
+        response, enqueue = self._patch(client, self._create(client), operation)
+
+        assert response.status_code == 200, response.text
+        assert response.json()["emails"][0]["value"] == "dana.new@acme.example"
+        assert enqueue.call_args.kwargs["reason"] == "address_changed"
+        assert [entry["address"] for entry in enqueue.call_args.kwargs["previous_emails"]] == ["dana@acme.example"]
+
+    def test_names_are_stored(self, client):
+        response, enqueue = self._patch(
+            client,
+            self._create(client),
+            {"op": "replace", "path": "displayName", "value": "Dana N"},
+            {"op": "replace", "value": {"name.givenName": "Dee", "name": {"familyName": "New"}}},
+        )
+
+        assert response.json()["displayName"] == "Dana N"
+        assert response.json()["name"] == {"givenName": "Dee", "familyName": "New"}
+        enqueue.assert_not_called()
+
+    def test_another_email_type_is_ignored(self, client):
+        response, _ = self._patch(
+            client,
+            self._create(client),
+            {"op": "replace", "path": 'emails[type eq "home"].value', "value": "d@home.example"},
+        )
+
+        assert response.json()["emails"][0]["value"] == "dana@acme.example"
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            [{"value": "d@home.example", "type": "home"}],
+            [{"value": "d@home.example"}],
+            {"value": "d@home.example", "type": "other"},
+            "d@home.example",
+        ],
+    )
+    def test_an_added_address_which_is_neither_primary_nor_work_is_ignored(self, client, value):
+        response, enqueue = self._patch(client, self._create(client), {"op": "add", "path": "emails", "value": value})
+
+        assert response.status_code == 200, response.text
+        assert response.json()["emails"][0]["value"] == "dana@acme.example"
+        enqueue.assert_not_called()
+
+    @pytest.mark.parametrize("marker", [{"type": "Work"}, {"primary": True}])
+    def test_the_added_primary_or_work_address_is_taken(self, client, marker):
+        value = [{"value": "d@home.example", "type": "home"}, {"value": "dana.new@acme.example", **marker}]
+
+        response, _ = self._patch(client, self._create(client), {"op": "add", "path": "emails", "value": value})
+
+        assert response.json()["emails"][0]["value"] == "dana.new@acme.example"
+
+    def test_a_taken_address_is_409_and_nothing_changes(self, client):
+        scim_id = self._create(client)
+        client.post(
+            "/scim/v2/Users",
+            json={"userName": "taken@acme.example", "emails": [{"value": "taken@acme.example"}]},
+            headers=AUTH,
+        )
+
+        response, enqueue = self._patch(
+            client,
+            scim_id,
+            {"op": "replace", "path": "userName", "value": "taken@acme.example"},
+            {"op": "replace", "path": "active", "value": "False"},
+        )
+
+        assert response.status_code == 409
+        stored = client.get(f"/scim/v2/Users/{scim_id}", headers=AUTH).json()
+        assert stored["active"] is True and stored["userName"] == "dana@acme.example"
+        enqueue.assert_not_called()
+
+    def test_address_and_active_change_together(self, client):
+        response, enqueue = self._patch(
+            client,
+            self._create(client),
+            {"op": "replace", "value": {"userName": "dana.new@acme.example", "active": "False"}},
+        )
+
+        assert response.json()["active"] is False
+        assert response.json()["userName"] == "dana.new@acme.example"
+        assert enqueue.call_args.kwargs["reason"] == "deactivated"
