@@ -122,6 +122,29 @@ def validate_recovered_schedule(
     return arn, expires_at
 
 
+def _end_of_schedule_with_other_duration(
+    response: dict, revoke_lambda_arn: str, scheduler_role_arn: str, expected_payload: dict
+) -> datetime | None:
+    """The fire time of a schedule that differs from the expected one only in its duration, else None.
+
+    An earlier release could schedule a longer duration for the same request.
+    """
+    try:
+        recovered_hours = json.loads(response["Target"]["Input"])["duration_hours"]
+        if type(recovered_hours) is not int or recovered_hours == expected_payload["duration_hours"]:
+            return None
+        _arn, expires_at = validate_recovered_schedule(
+            response,
+            revoke_lambda_arn,
+            scheduler_role_arn,
+            {**expected_payload, "duration_hours": recovered_hours},
+            datetime.max.replace(tzinfo=timezone.utc),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    return datetime.fromisoformat(expires_at)
+
+
 def _revocation_schedule_definition(
     request_id: str,
     account_id: str,
@@ -240,13 +263,37 @@ def create_revocation_schedule(
             Name=f"revoke-{request_id}",
             GroupName=schedule_group(),
         )
-        arn, expires_at = validate_recovered_schedule(
-            response,
-            revoke_lambda_arn,
-            scheduler_role_arn,
-            payload_data,
-            fire_at,
-        )
+        try:
+            arn, expires_at = validate_recovered_schedule(
+                response,
+                revoke_lambda_arn,
+                scheduler_role_arn,
+                payload_data,
+                fire_at,
+            )
+        except ValueError:
+            current_end = _end_of_schedule_with_other_duration(
+                response, revoke_lambda_arn, scheduler_role_arn, payload_data
+            )
+            if current_end is None:
+                raise
+            if current_end <= _utc_now() + timedelta(seconds=MIN_SCHEDULE_DELAY_SECONDS):
+                # About to fire: rewriting it could only push the end later.
+                return response["Arn"], current_end.isoformat()
+            logger.info("Re-timing a revocation schedule recorded with a different duration")
+            return update_revocation_schedule(
+                request_id,
+                account_id,
+                user_email,
+                role_name,
+                cloud_provider,
+                duration_hours,
+                revoke_lambda_arn,
+                scheduler_role_arn,
+                min(current_end, fire_at),
+                provider_principal_id,
+                provider_permission_id,
+            )
         logger.info("Recovered deterministic revocation schedule")
         return arn, expires_at
 

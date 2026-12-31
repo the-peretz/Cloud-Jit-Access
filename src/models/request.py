@@ -27,7 +27,15 @@ def _optional_int(value) -> Optional[int]:
         if not value.is_finite() or value != value.to_integral_value():
             return None
         return int(value)
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        return int(value)
     return None
+
+
+def chosen_duration_hours(request: "AccessRequest") -> Optional[int]:
+    """The shortest time asked for or approved on the request, or None when neither was chosen."""
+    values = (_optional_int(request.requested_duration_hours), _optional_int(request.approved_duration_hours))
+    return min((hours for hours in values if hours is not None and hours >= 1), default=None)
 
 
 @dataclass

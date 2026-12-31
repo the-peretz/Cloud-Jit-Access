@@ -37,6 +37,12 @@ The scan reports all severities and fails on high or critical findings. The imag
 
 Scan the Terraform CLI, each unpacked provider and CI scanners separately with `trivy rootfs --scanners vuln --ignorefile /dev/null <directory>`. Record the platform, binary version, affected component, advisory and available fixes. A clean Lambda scan covers only the contents of that image.
 
+## Workflow rules take effect as stored
+
+This release applies each stored workflow's priority, time limit and requested-duration conditions. A rule that was skipped or ran in a different order before can now approve requests, or approve them for a different time. Before upgrading, review every enabled workflow: its priority, conditions and duration. Disable any you do not intend to apply. A rule whose stored duration is not a whole number from 1 to 720 approves nothing.
+
+Grants already scheduled keep their old end time. If such a grant is retried after the upgrade and the new duration differs, its schedule is rewritten and can only end earlier.
+
 ## Prepare a release
 
 Use a full, reviewed local checkout of main with all release tags. Reserve v-prefixed tags for stable vMAJOR.MINOR.PATCH releases. The default increments the highest patch in the latest series, starting at v0.0.1. A divergent highest tag, malformed version, empty range or shallow history blocks generation.
